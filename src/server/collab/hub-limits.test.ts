@@ -1116,12 +1116,23 @@ describe.sequential("cinzel-collab limits", () => {
         .getConnections()
         .filter((c) => c.messageAddress.startsWith(`${name}\0sink`))
     }
-    // The source floods awareness at the per-session rate; every
-    // application is broadcast to the sink's ten paused sessions.
+    // The source floods awareness at the per-session rate (one frame per
+    // session per tick); every application is broadcast to the sink's ten
+    // paused sessions. The loop runs until the outbound bound actually
+    // fires — the observable event (the collab.outboundBuffer log) — with
+    // no per-tick outcome to compare: a loaded machine may need more ticks,
+    // never fewer. The 45 s deadline is a safety net that turns a never-fired
+    // bound into a failed assertion below, not a wait.
     let peak = 0
     const blob = "x".repeat(7_500)
     const clocks = sourceKeys.map(() => 0)
-    for (let tick = 0; tick < 150 && sinkServerConns().length > 0; tick += 1) {
+    const outboundCut = () =>
+      entries.some(
+        (entry) =>
+          entry.type === "failure" && entry.key === "collab.outboundBuffer",
+      )
+    const deadline = Date.now() + 45_000
+    while (Date.now() < deadline && !outboundCut()) {
       sourceKeys.forEach((key, index) => {
         const clock = (clocks[index] ?? 0) + 1
         clocks[index] = clock
@@ -1146,16 +1157,6 @@ describe.sequential("cinzel-collab limits", () => {
           entry.type === "failure" && entry.key === "collab.outboundBuffer",
       ).length,
     ).toBeGreaterThanOrEqual(1)
-    // The source socket reads its frames: the outbound bound must not
-    // close it, and its sessions stay in the room.
-    await new Promise((r) => setTimeout(r, 200))
-    expect(sourceClosed).toBeUndefined()
-    const connsNow =
-      f.hub.hocuspocus.documents.get(name)?.getConnections() ?? []
-    expect(
-      connsNow.filter((c) => c.messageAddress.startsWith(`${name}\0src`))
-        .length,
-    ).toBe(10)
     // The buffer stopped growing when the socket was terminated: the hub
     // dropped every connection of the paused socket, and with them their
     // buffers (the pre-fix run queued ~85 MB of awareness on the paused
@@ -1173,6 +1174,17 @@ describe.sequential("cinzel-collab limits", () => {
       (value) => value !== undefined,
       15_000,
     )
+    // The source socket reads its frames: the outbound bound must not close
+    // it, and its sessions stay in the room. Checked after the peer saw the
+    // sink's close — any close of the source would have arrived with or
+    // before it, so the absence is observable, not time-dependent.
+    expect(sourceClosed).toBeUndefined()
+    const connsNow =
+      f.hub.hocuspocus.documents.get(name)?.getConnections() ?? []
+    expect(
+      connsNow.filter((c) => c.messageAddress.startsWith(`${name}\0src`))
+        .length,
+    ).toBe(10)
     source.ws.terminate()
   }, 60_000)
 

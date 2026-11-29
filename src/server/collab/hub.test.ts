@@ -1803,6 +1803,18 @@ test("shutdown tears down all rooms and the listener when the first store fails"
   appendText(bad.document, "x".repeat(20_001))
   await waitFor(() => invalid, Boolean)
   appendText(good.document, " survives")
+  // The good room's edit reaches the server asynchronously: the onChange
+  // hook marks the room dirty fire-and-forget, so the shutdown below can
+  // otherwise run before this room is dirty and the explicit store would
+  // be a no-op. The debounced store is the observable proof that the hook
+  // ran; the shutdown still performs the store itself.
+  await waitFor(
+    () =>
+      f.hub.hocuspocus.debouncer.isDebounced(
+        `onStoreDocument-issue:${created.id}`,
+      ),
+    (pending) => pending === true,
+  )
   bad.socket.shouldConnect = false
   good.socket.shouldConnect = false
   try {
