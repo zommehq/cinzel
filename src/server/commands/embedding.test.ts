@@ -20,7 +20,7 @@ import {
   loadMigrationSql,
   seedOwner,
 } from "@/server/test/memory-db"
-import { createArtifact } from "./artifact"
+import { createArtifact, updateArtifact } from "./artifact"
 import {
   EMBEDDINGS_REFRESH_CHUNK_CHARS,
   EMBEDDINGS_REFRESH_CHUNK_MAX,
@@ -28,6 +28,7 @@ import {
   lazyRefreshInFlightFor,
   refreshChunks,
   refreshWorkspaceEmbeddings,
+  refreshWorkspaceEmbeddingsForWorkspace,
   type SemanticIssueHit,
   searchRelatedTargets,
   searchSemanticDocuments,
@@ -652,6 +653,167 @@ describe("refreshWorkspaceEmbeddings", () => {
       "autenticação e-mail senha",
     )
     expect(hits).toEqual([])
+  })
+
+  test("recent sweep re-embeds an issue edited in the same millisecond as its embedding", async () => {
+    // CIN-127: the clock is pinned, so the edit rides the same millisecond as
+    // the embedding write — only a `>=` comparison (with the content hash as
+    // the tiebreak) can catch it.
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      const description = "Tela de login com autenticação por e-mail."
+      const created = await createIssue(db, {
+        actor: owner.actor,
+        description,
+        teamId: owner.teamId,
+        title: "Tela de login",
+      })
+      // The full sweep writes the vector at the pinned instant.
+      await refreshWorkspaceEmbeddings(db, fakeEnv, owner.actor, { limit: 64 })
+      await updateIssueContent(db, {
+        actor: owner.actor,
+        description: "Tela de login com autenticação por senha.",
+        issueId: created.id,
+      })
+      // The target is no longer strictly past the vector — it ties it.
+      const [vectorRow] = await db
+        .select({ updatedAt: schema.embedding.updatedAt })
+        .from(schema.embedding)
+        .where(eq(schema.embedding.targetId, created.id))
+      const [issueRow] = await db
+        .select({ updatedAt: schema.issue.updatedAt })
+        .from(schema.issue)
+        .where(eq(schema.issue.id, created.id))
+      expect(issueRow?.updatedAt.getTime()).toBe(vectorRow?.updatedAt.getTime())
+
+      const recent = await refreshWorkspaceEmbeddingsForWorkspace(
+        db,
+        fakeEnv,
+        owner.actor.workspaceId,
+        { sweep: "recent" },
+      )
+      expect(recent).toEqual({ embedded: 1, pending: 0 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("recent sweep keeps an untouched target that ties the embedding's updatedAt", async () => {
+    // The same-millisecond tie is only a candidate; the content hash is the
+    // tiebreak, so an unchanged target must not be re-embedded.
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      await createIssue(db, {
+        actor: owner.actor,
+        description: "Tela de login com autenticação por e-mail.",
+        teamId: owner.teamId,
+        title: "Tela de login",
+      })
+      await refreshWorkspaceEmbeddings(db, fakeEnv, owner.actor, { limit: 64 })
+
+      const recent = await refreshWorkspaceEmbeddingsForWorkspace(
+        db,
+        fakeEnv,
+        owner.actor.workspaceId,
+        { sweep: "recent" },
+      )
+      expect(recent).toEqual({ embedded: 0, pending: 0 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("recent sweep re-embeds an artifact edited in the same millisecond as its embedding", async () => {
+    // CIN-127: the clock is pinned, so the edit rides the same millisecond
+    // as the embedding write — only a `>=` comparison (with the content hash
+    // as the tiebreak) can catch it. The artifact update bumps updatedAt to
+    // current + 1, so the creation is one millisecond behind the pinned
+    // sweep and the edit lands on the sweep's instant.
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      const created = await createArtifact(db, owner.actor, {
+        bodyMarkdown:
+          "Fluxo de autenticação por e-mail com validação de senha em dois fatores.",
+        kind: "doc",
+        now: new Date(Date.now() - 1),
+        title: "Autenticação por e-mail",
+      })
+      // The full sweep writes the vector at the pinned instant.
+      await refreshWorkspaceEmbeddings(db, fakeEnv, owner.actor, { limit: 64 })
+      await updateArtifact(db, owner.actor, {
+        artifactId: created.id,
+        bodyMarkdown:
+          "Fluxo de autenticação por e-mail com validação de senha e dispositivo.",
+      })
+      // The target is no longer strictly past the vector — it ties it.
+      const [vectorRow] = await db
+        .select({ updatedAt: schema.embedding.updatedAt })
+        .from(schema.embedding)
+        .where(eq(schema.embedding.targetId, created.id))
+      const [artifactRow] = await db
+        .select({ updatedAt: schema.artifact.updatedAt })
+        .from(schema.artifact)
+        .where(eq(schema.artifact.id, created.id))
+      expect(artifactRow?.updatedAt.getTime()).toBe(
+        vectorRow?.updatedAt.getTime(),
+      )
+
+      const recent = await refreshWorkspaceEmbeddingsForWorkspace(
+        db,
+        fakeEnv,
+        owner.actor.workspaceId,
+        { sweep: "recent" },
+      )
+      expect(recent).toEqual({ embedded: 1, pending: 0 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("recent sweep keeps an untouched artifact that ties the embedding's updatedAt", async () => {
+    // The same-millisecond tie is only a candidate; the content hash is the
+    // tiebreak, so an unchanged artifact must not be re-embedded.
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      const created = await createArtifact(db, owner.actor, {
+        bodyMarkdown:
+          "Fluxo de autenticação por e-mail com validação de senha em dois fatores.",
+        kind: "doc",
+        title: "Autenticação por e-mail",
+      })
+      await refreshWorkspaceEmbeddings(db, fakeEnv, owner.actor, { limit: 64 })
+      // The target ties the vector's write time: only the hash skip can keep
+      // the refresh from re-embedding it.
+      const [vectorRow] = await db
+        .select({ updatedAt: schema.embedding.updatedAt })
+        .from(schema.embedding)
+        .where(eq(schema.embedding.targetId, created.id))
+      const [artifactRow] = await db
+        .select({ updatedAt: schema.artifact.updatedAt })
+        .from(schema.artifact)
+        .where(eq(schema.artifact.id, created.id))
+      expect(artifactRow?.updatedAt.getTime()).toBe(
+        vectorRow?.updatedAt.getTime(),
+      )
+
+      const recent = await refreshWorkspaceEmbeddingsForWorkspace(
+        db,
+        fakeEnv,
+        owner.actor.workspaceId,
+        { sweep: "recent" },
+      )
+      expect(recent).toEqual({ embedded: 0, pending: 0 })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
@@ -2558,53 +2720,68 @@ describe("semantic read: independent refresh, deadline and dedup", {
 
 describe("lazy refresh: full sweep once, then only recent changes", () => {
   test("after a clean full sweep the lazy refresh skips untouched rows and still re-embeds an edited target", async () => {
-    const db = createMemoryDb()
-    const owner = await seedOwner(db)
-    const description = "Tela de login com autenticação por e-mail."
-    const created = await createIssue(db, {
-      actor: owner.actor,
-      description,
-      teamId: owner.teamId,
-      title: "Tela de login",
-    })
-    const currentHash = await contentHash(
-      contentFor({ description, title: "Tela de login" }),
-    )
-    const storedHash = async () =>
-      (
-        await db
-          .select({ contentHash: schema.embedding.contentHash })
-          .from(schema.embedding)
-          .where(eq(schema.embedding.targetId, created.id))
-      )[0]?.contentHash
-    // `searchRelatedTargets` awaits the shared lazy refresh, so each call
-    // below settles one refresh. First: the full sweep embeds the missing
-    // row. Second: a full sweep with nothing to do marks the key swept.
-    await searchRelatedTargets(db, fakeEnv, owner.actor, "login")
-    expect(await storedHash()).toBe(currentHash)
-    await searchRelatedTargets(db, fakeEnv, owner.actor, "login")
+    // Pinned clock: creation, the full sweep and the lazy refresh run at
+    // defined instants, so the untouched row is strictly older than the
+    // vector write time — a recent sweep cannot reach it and only a full
+    // sweep sees it (CIN-127: a tie would make it a candidate).
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      const createdAt = new Date("2026-11-29T10:00:00.000Z")
+      const sweepAt = new Date("2026-11-29T10:00:01.000Z")
+      vi.setSystemTime(createdAt)
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      const description = "Tela de login com autenticação por e-mail."
+      const created = await createIssue(db, {
+        actor: owner.actor,
+        description,
+        teamId: owner.teamId,
+        title: "Tela de login",
+      })
+      const currentHash = await contentHash(
+        contentFor({ description, title: "Tela de login" }),
+      )
+      const storedHash = async () =>
+        (
+          await db
+            .select({ contentHash: schema.embedding.contentHash })
+            .from(schema.embedding)
+            .where(eq(schema.embedding.targetId, created.id))
+        )[0]?.contentHash
+      // `searchRelatedTargets` awaits the shared lazy refresh, so each call
+      // below settles one refresh. The sweep runs one second past the
+      // creation instant, so the row is strictly older than its vector.
+      // First: the full sweep embeds the missing row. Second: a full sweep
+      // with nothing to do marks the key swept.
+      vi.setSystemTime(sweepAt)
+      await searchRelatedTargets(db, fakeEnv, owner.actor, "login")
+      expect(await storedHash()).toBe(currentHash)
+      await searchRelatedTargets(db, fakeEnv, owner.actor, "login")
 
-    // A stale hash on a target that did not move: only a full sweep would
-    // see it, and this process already swept the workspace clean.
-    await db
-      .update(schema.embedding)
-      .set({ contentHash: "stale" })
-      .where(eq(schema.embedding.targetId, created.id))
-    await searchRelatedTargets(db, fakeEnv, owner.actor, "login")
-    expect(await storedHash()).toBe("stale")
+      // A stale hash on a target that did not move: only a full sweep would
+      // see it, and this process already swept the workspace clean.
+      await db
+        .update(schema.embedding)
+        .set({ contentHash: "stale" })
+        .where(eq(schema.embedding.targetId, created.id))
+      await searchRelatedTargets(db, fakeEnv, owner.actor, "login")
+      expect(await storedHash()).toBe("stale")
 
-    // A target that moves past its vector is still re-embedded.
-    const [vector] = await db
-      .select({ updatedAt: schema.embedding.updatedAt })
-      .from(schema.embedding)
-      .where(eq(schema.embedding.targetId, created.id))
-    if (!vector) throw new Error("embedding row missing")
-    await db
-      .update(schema.issue)
-      .set({ updatedAt: new Date(vector.updatedAt.getTime() + 1_000) })
-      .where(eq(schema.issue.id, created.id))
-    await searchRelatedTargets(db, fakeEnv, owner.actor, "login")
-    expect(await storedHash()).toBe(currentHash)
+      // A target that moves past its vector is still re-embedded.
+      const [vector] = await db
+        .select({ updatedAt: schema.embedding.updatedAt })
+        .from(schema.embedding)
+        .where(eq(schema.embedding.targetId, created.id))
+      if (!vector) throw new Error("embedding row missing")
+      await db
+        .update(schema.issue)
+        .set({ updatedAt: new Date(vector.updatedAt.getTime() + 1_000) })
+        .where(eq(schema.issue.id, created.id))
+      await searchRelatedTargets(db, fakeEnv, owner.actor, "login")
+      expect(await storedHash()).toBe(currentHash)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   test("a fresh database state sweeps fully again and reaches the stale row", async () => {
