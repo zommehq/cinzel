@@ -19,6 +19,30 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+/** The text the client actually renders: the concatenated TEXT_MESSAGE_CONTENT deltas. */
+function visibleText(body: string): string {
+  return body
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => {
+      try {
+        return JSON.parse(line.slice("data: ".length)) as {
+          type?: string
+          delta?: unknown
+        }
+      } catch {
+        return null
+      }
+    })
+    .filter(
+      (event): event is { type?: string; delta?: unknown } => event !== null,
+    )
+    .filter((event) => event.type === "TEXT_MESSAGE_CONTENT")
+    .map((event) => (typeof event.delta === "string" ? event.delta : ""))
+    .join("")
+}
+
 describe("runAgentChat", () => {
   test.each(["responses", "chat-completions"] as const)(
     "completes a fake run and stores its draft and skill for %s",
@@ -54,7 +78,7 @@ describe("runAgentChat", () => {
 
       expect(result.response.status).toBe(200)
       expect(result.response.headers.get("x-agent-run-id")).toBe(result.runId)
-      expect(streamText).toContain("Rascunho pronto para revisão.")
+      expect(visibleText(streamText)).toContain("Rascunho pronto para revisão.")
       expect(run).toMatchObject({ provider: "fake", status: "completed" })
       expect(run?.resultText).toContain("Rascunho pronto para revisão.")
       expect(drafts).toHaveLength(1)
@@ -687,7 +711,7 @@ describe("Vercel AI Gateway chat", () => {
         url: "https://ai-gateway.vercel.sh/v1/chat/completions",
       })),
     )
-    expect(body).toContain("Gateway answer")
+    expect(visibleText(body)).toContain("Gateway answer")
     expect(body).not.toContain(defaultModels[0])
     expect(row).toMatchObject({ model: defaultModels[1], status: "completed" })
     expect(
@@ -774,7 +798,7 @@ describe("Vercel AI Gateway chat", () => {
         { error: { code: "llm_capacity", message: "late capacity error" } },
       ),
     )
-    expect(body).toContain("Committed answer")
+    expect(visibleText(body)).toContain("Committed answer")
     expect(body).toContain("errors.ai.capacity")
     expect(calls.map(({ model }) => model)).toEqual(["fixture/committed-a"])
     expect(row).toMatchObject({
@@ -1038,29 +1062,6 @@ describe("hostile provider output", () => {
 
   function frame(value: unknown): string {
     return `data: ${JSON.stringify(value)}\n\n`
-  }
-
-  function visibleText(body: string): string {
-    return body
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.startsWith("data: "))
-      .map((line) => {
-        try {
-          return JSON.parse(line.slice("data: ".length)) as {
-            type?: string
-            delta?: unknown
-          }
-        } catch {
-          return null
-        }
-      })
-      .filter(
-        (event): event is { type?: string; delta?: unknown } => event !== null,
-      )
-      .filter((event) => event.type === "TEXT_MESSAGE_CONTENT")
-      .map((event) => (typeof event.delta === "string" ? event.delta : ""))
-      .join("")
   }
 
   function sseOf(...frames: unknown[]): string {
@@ -1463,4 +1464,181 @@ describe("hostile provider output", () => {
       expect(JSON.stringify(run.drafts)).not.toContain(KEY)
     },
   )
+
+  // The F5 scenarios: a key split across a boundary event (a new TOOL_CALL_START of
+  // another call, a TOOL_CALL_END that restarts the call, a REASONING_MESSAGE_END
+  // followed by a continuation with the same id) must never reach the client, in any
+  // per-id concatenation the client does.
+  function toolFrame(index: number, id: string, name: string, args: string) {
+    return {
+      choices: [
+        {
+          delta: {
+            tool_calls: [
+              {
+                index,
+                id,
+                type: "function",
+                function: { name, arguments: args },
+              },
+            ],
+          },
+        },
+      ],
+    }
+  }
+
+  function sseEvents(body: string): Array<Record<string, unknown>> {
+    return body
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("data: "))
+      .flatMap((line) => {
+        try {
+          const parsed = JSON.parse(line.slice("data: ".length)) as {
+            type?: string
+          }
+          return parsed.type ? [parsed] : []
+        } catch {
+          return []
+        }
+      })
+  }
+
+  function argsById(body: string): Record<string, string> {
+    const byId = new Map<string, string>()
+    for (const event of sseEvents(body)) {
+      if (event.type !== "TOOL_CALL_ARGS") continue
+      const id = String(event.toolCallId ?? "<none>")
+      const delta = typeof event.delta === "string" ? event.delta : ""
+      byId.set(id, (byId.get(id) ?? "") + delta)
+    }
+    return Object.fromEntries(byId)
+  }
+
+  function reasoningById(body: string): Record<string, string> {
+    const byId = new Map<string, string>()
+    for (const event of sseEvents(body)) {
+      if (
+        event.type !== "REASONING_MESSAGE_CONTENT" &&
+        event.type !== "REASONING_MESSAGE_CHUNK"
+      )
+        continue
+      const id = String(event.messageId ?? "<none>")
+      const delta = typeof event.delta === "string" ? event.delta : ""
+      byId.set(id, (byId.get(id) ?? "") + delta)
+    }
+    return Object.fromEntries(byId)
+  }
+
+  async function runWithFrames(frames: unknown[], answer = "done") {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const answerSse = sseOf({
+      choices: [{ delta: { content: answer } }],
+    })
+    let calls = 0
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1
+      return new Response(calls === 1 ? sseOf(...frames) : answerSse, {
+        headers: { "content-type": "text/event-stream" },
+        status: 200,
+      })
+    }
+    const result = await runAgentChat(
+      {
+        actor: owner.actor,
+        db,
+        env: keyedEnv(),
+        input: {
+          contextType: "none",
+          fetchImpl,
+          locale: "en",
+          prompt: "Prepare a plan",
+        },
+      },
+      { heartbeatIntervalMs: 0 },
+    )
+    const streamText = await result.response.text()
+    const run = await getAgentRun(db, owner.actor, result.runId)
+    return { streamText, run }
+  }
+
+  // Assert the client's per-id concatenation carries neither the key nor a
+  // piece of it (an overlap of >= 5 characters): the client must never be able
+  // to reassemble the key from the safe parts.
+  function noKeyPiece(key: string, text: string) {
+    expect(text).not.toContain(key)
+    const overlaps: string[] = []
+    for (let index = 0; index + 5 <= key.length; index += 1) {
+      if (text.includes(key.slice(index, index + 5)))
+        overlaps.push(key.slice(index, index + 5))
+    }
+    expect(overlaps).toEqual([])
+  }
+
+  test("holds a key split across a TOOL_CALL_START of another call", async () => {
+    const full = JSON.stringify({
+      bodyMarkdown: `secret ${KEY} body`,
+      kind: "spec",
+      title: "probe",
+    })
+    const cut = full.indexOf(KEY) + 5
+    const { streamText } = await runWithFrames([
+      toolFrame(0, "call_A", "propose_artifact", full.slice(0, cut)),
+      toolFrame(1, "call_B", "list_projects", '{"query":"x"}'),
+      toolFrame(0, "call_A", "propose_artifact", full.slice(cut)),
+      { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+    ])
+    const byId = argsById(streamText)
+    noKeyPiece(KEY, byId.call_A ?? "")
+  })
+
+  test("holds a key split across a TOOL_CALL_END that restarts the call", async () => {
+    const full = JSON.stringify({
+      bodyMarkdown: `secret ${KEY} body`,
+      kind: "spec",
+      title: "probe",
+    })
+    const cut = full.indexOf(KEY) + 5
+    const { streamText } = await runWithFrames([
+      toolFrame(0, "call_A", "propose_artifact", full.slice(0, cut)),
+      { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+      toolFrame(0, "call_A", "propose_artifact", full.slice(cut)),
+      { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+    ])
+    const byId = argsById(streamText)
+    noKeyPiece(KEY, byId.call_A ?? "")
+  })
+
+  test("holds a key split across a REASONING_MESSAGE_END then a continuation", async () => {
+    const { streamText } = await runWithFrames(
+      [
+        {
+          choices: [{ delta: { reasoning_content: "thought opaque-gatew" } }],
+        },
+        { choices: [{ delta: { content: "x" } }] },
+        {
+          choices: [{ delta: { reasoning_content: "ay-key-12345 inner" } }],
+        },
+        { choices: [{ delta: { content: "done" }, finish_reason: "stop" }] },
+      ],
+      "done",
+    )
+    const byId = reasoningById(streamText)
+    for (const value of Object.values(byId)) {
+      noKeyPiece(KEY, value)
+    }
+  })
+
+  test("emits ordinary text ending in a key-prefix character unchanged at the end of the stream", async () => {
+    const ordinary = "the quick brown fox jumps over the lazy dog "
+    const text = `${ordinary}o`
+    const { streamText, run } = await runWithFrames(
+      [{ choices: [{ delta: { content: text } }] }],
+      "done",
+    )
+    expect(visibleText(streamText)).toBe(text)
+    expect(run.resultText).toBe(text)
+  })
 })

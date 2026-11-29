@@ -514,11 +514,16 @@ export async function runAgentChat(
     }
     // Tool-argument fragments carry the provider's arguments, so they get the
     // same retention as the visible text (key-prefix hold-back + tail buffer),
-    // held per toolCallId. The retained tail is released redacted at the next
-    // fragment of the same call (the push), at the TOOL_CALL_END of it, or
-    // before any event that ends the call (a new TOOL_CALL_START, the stream
-    // end). The client concatenates only the safe parts and the redacted tail,
-    // so it never sees the key.
+    // held per toolCallId. The state of a call lives for the whole stream: no
+    // event zeroes it — a new TOOL_CALL_START of another call never ends the
+    // state of an in-flight call, and a TOOL_CALL_END followed by a continuation
+    // with the same id does not restart it with an empty state. At a boundary
+    // event the tail's safe part goes out redacted (the key-prefix part is
+    // kept in the id's state, so a continuation that completes the key resolves
+    // it); only the end of the stream releases everything that is still
+    // retained, with every key prefix replaced by `[redacted]`. The client
+    // concatenates only the safe parts and the redacted tails, so it never
+    // sees the key.
     const argsRedactors = new Map<string, AiSecretStreamRedactor>()
     const argsRedactorFor = (id: string): AiSecretStreamRedactor => {
       let redactor = argsRedactors.get(id)
@@ -532,17 +537,22 @@ export async function runAgentChat(
       typeof (chunk as { toolCallId?: unknown }).toolCallId === "string"
         ? (chunk as { toolCallId: string }).toolCallId
         : "<unknown>"
-    const flushArgsTail = (id: string): StreamChunk | undefined => {
-      const redactor = argsRedactors.get(id)
-      if (!redactor) return undefined
-      argsRedactors.delete(id)
-      const tail = redactor.flush()
+    const argsTailEvent = (
+      redactor: AiSecretStreamRedactor,
+      id: string,
+      tail: string,
+    ): StreamChunk | undefined => {
       if (!tail) return undefined
       return {
         delta: tail,
         toolCallId: id,
         type: EventType.TOOL_CALL_ARGS,
       } as StreamChunk
+    }
+    const flushArgsTail = (id: string): StreamChunk | undefined => {
+      const redactor = argsRedactors.get(id)
+      if (!redactor) return undefined
+      return argsTailEvent(redactor, id, redactor.flush())
     }
     const flushAllArgsTails = (): StreamChunk[] => {
       const tails: StreamChunk[] = []
@@ -552,12 +562,19 @@ export async function runAgentChat(
       }
       return tails
     }
+    const flushArgsBoundaryTail = (id: string): StreamChunk | undefined => {
+      const redactor = argsRedactors.get(id)
+      if (!redactor) return undefined
+      return argsTailEvent(redactor, id, redactor.flushForBoundary())
+    }
     // Reasoning messages get the same retention as the tool arguments: a
     // key split across reasoning deltas must never reach the client, and the
     // client concatenates the deltas of a reasoning message in arrival order.
-    // The retained tail is released redacted at the next delta of the same
-    // message (the push), at the end of the message, or before any event that
-    // ends it.
+    // The state of a message lives for the whole stream — the same rule as
+    // the tool-argument retention: a boundary event emits the safe part of
+    // the tail and keeps the key-prefix part, the end of the stream releases
+    // everything still retained, with every key prefix replaced by
+    // `[redacted]`.
     const reasoningRedactors = new Map<string, AiSecretStreamRedactor>()
     const reasoningRedactorFor = (id: string): AiSecretStreamRedactor => {
       let redactor = reasoningRedactors.get(id)
@@ -571,17 +588,22 @@ export async function runAgentChat(
       typeof (chunk as { messageId?: unknown }).messageId === "string"
         ? (chunk as { messageId: string }).messageId
         : "<unknown>"
-    const flushReasoningTail = (id: string): StreamChunk | undefined => {
-      const redactor = reasoningRedactors.get(id)
-      if (!redactor) return undefined
-      reasoningRedactors.delete(id)
-      const tail = redactor.flush()
+    const reasoningTailEvent = (
+      redactor: AiSecretStreamRedactor,
+      id: string,
+      tail: string,
+    ): StreamChunk | undefined => {
       if (!tail) return undefined
       return {
         delta: tail,
         messageId: id,
         type: EventType.REASONING_MESSAGE_CONTENT,
       } as StreamChunk
+    }
+    const flushReasoningTail = (id: string): StreamChunk | undefined => {
+      const redactor = reasoningRedactors.get(id)
+      if (!redactor) return undefined
+      return reasoningTailEvent(redactor, id, redactor.flush())
     }
     const flushAllReasoningTails = (): StreamChunk[] => {
       const tails: StreamChunk[] = []
@@ -590,6 +612,13 @@ export async function runAgentChat(
         if (tail) tails.push(tail)
       }
       return tails
+    }
+    const flushReasoningBoundaryTail = (
+      id: string,
+    ): StreamChunk | undefined => {
+      const redactor = reasoningRedactors.get(id)
+      if (!redactor) return undefined
+      return reasoningTailEvent(redactor, id, redactor.flushForBoundary())
     }
     const sanitizeChunk = (chunk: StreamChunk): StreamChunk => {
       const next: Record<string, unknown> = {}
@@ -743,29 +772,29 @@ export async function runAgentChat(
             secretKeys,
           )
         }
-        // An event that ends a call (TOOL_CALL_END ends its call, TOOL_CALL_START
-        // ends every call still in flight) flushes the retained tail redacted
-        // before the event goes out. Same for the reasoning events that end a
-        // message (REASONING_MESSAGE_END closes that message, REASONING_END /
-        // REASONING_START / REASONING_MESSAGE_START close every message still
-        // in flight). The retained tail is held inside the same buffering as
-        // the event, so it never overtakes the text tail.
+        // An event that ends a call (TOOL_CALL_END ends its call) or a message
+        // (REASONING_MESSAGE_END / REASONING_END close that message) releases
+        // the retained tail's safe part redacted before the event goes out; the
+        // key-prefix part of the tail stays in that id's state and is released
+        // — with every key prefix replaced by `[redacted]` — only at the end of
+        // the stream. A new TOOL_CALL_START or a REASONING_START /
+        // REASONING_MESSAGE_START of another call or message never ends the
+        // state of any in-flight one, so no tail is flushed for it. The events
+        // are held inside the same buffering as the event, so they never
+        // overtake the text tail.
         const tails: StreamChunk[] = []
         if (chunk.type === EventType.TOOL_CALL_END) {
-          const tail = flushArgsTail(toolCallIdOf(sanitized))
+          const tail = flushArgsBoundaryTail(toolCallIdOf(sanitized))
           if (tail) tails.push(tail)
-        } else if (chunk.type === EventType.TOOL_CALL_START) {
-          tails.push(...flushAllArgsTails())
         }
-        if (chunk.type === EventType.REASONING_MESSAGE_END) {
-          const tail = flushReasoningTail(reasoningMessageIdOf(sanitized))
-          if (tail) tails.push(tail)
-        } else if (
-          chunk.type === EventType.REASONING_END ||
-          chunk.type === EventType.REASONING_START ||
-          chunk.type === EventType.REASONING_MESSAGE_START
+        if (
+          chunk.type === EventType.REASONING_MESSAGE_END ||
+          chunk.type === EventType.REASONING_END
         ) {
-          tails.push(...flushAllReasoningTails())
+          const tail = flushReasoningBoundaryTail(
+            reasoningMessageIdOf(sanitized),
+          )
+          if (tail) tails.push(tail)
         }
         if (textRedactor.hasPending()) {
           buffered.push(...tails)

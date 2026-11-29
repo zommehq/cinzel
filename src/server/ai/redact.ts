@@ -138,8 +138,18 @@ export interface AiSecretStreamRedactor {
    * The tail that may still carry a prefix of a key is held back.
    */
   push: (delta: string) => string
-  /** End of the stream: returns everything still held back, fully redacted. */
+  /**
+   * End of the stream: returns everything still held back, fully redacted —
+   * every key prefix (length two or more) goes out as `[redacted]`.
+   */
   flush: () => string
+  /**
+   * Boundary: returns the safe part of the tail that may be emitted now —
+   * the text before the earliest key prefix — and keeps the rest in the
+   * state, so a continuation of the same id that completes a key resolves
+   * it. The client never sees anything that could still be a key start.
+   */
+  flushForBoundary: () => string
   /** True while the tail that may still carry a key prefix is held back. */
   hasPending: () => boolean
 }
@@ -153,6 +163,13 @@ export interface AiSecretStreamRedactor {
  * length two or more; shorter prefixes can only ever be the first character
  * of an ordinary word and are left alone (one such character is the only
  * residue left after the hold-back ends).
+ *
+ * Two releases of the retained tail exist. `push` emits the safe part of
+ * every delta and keeps the rest. `flushForBoundary` emits the safe part of
+ * the retained tail at a boundary event and keeps the rest, so a continuation
+ * of the same id can still resolve a key that is in flight; `flush` is only
+ * for the end of the stream, and emits the whole retained tail with every
+ * key prefix replaced by `[redacted]`.
  */
 export function createAiSecretStreamRedactor(
   keys: readonly string[],
@@ -176,6 +193,39 @@ export function createAiSecretStreamRedactor(
     return -1
   }
 
+  const longestPrefixAt = (text: string, index: number): number => {
+    for (const key of active) {
+      const limit = Math.min(key.length, text.length - index)
+      for (let length = limit; length >= 2; length -= 1) {
+        if (text.slice(index, index + length) === key.slice(0, length)) {
+          return length
+        }
+      }
+    }
+    return 0
+  }
+
+  // The emission of a retained tail that no longer needs to be kept: every
+  // key prefix (length two or more) goes out as `[redacted]`, everything
+  // else goes out unchanged, with full keys redacted. Ordinary text is
+  // never lost — only characters that could be the start of a key are
+  // replaced.
+  const redactedRetained = (text: string): string => {
+    let emission = ""
+    let index = 0
+    while (index < text.length) {
+      const start = earliestPrefixStart(text.slice(index), text.length - index)
+      if (start < 0) {
+        emission += redactAiSecrets(text.slice(index), active)
+        break
+      }
+      emission += redactAiSecrets(text.slice(index, index + start), active)
+      emission += "[redacted]"
+      index += start + longestPrefixAt(text, index + start)
+    }
+    return emission
+  }
+
   return {
     push(delta: string): string {
       pending += delta
@@ -188,9 +238,21 @@ export function createAiSecretStreamRedactor(
       return redactAiSecrets(emission, active)
     },
     flush(): string {
-      const redacted = redactAiSecrets(pending, active)
+      const redacted = redactedRetained(pending)
       pending = ""
       return redacted
+    },
+    flushForBoundary(): string {
+      if (!pending) return ""
+      const start = earliestPrefixStart(pending, pending.length)
+      if (start < 0) {
+        const emission = redactAiSecrets(pending, active)
+        pending = ""
+        return emission
+      }
+      const emission = redactAiSecrets(pending.slice(0, start), active)
+      pending = pending.slice(start)
+      return emission
     },
     hasPending(): boolean {
       return pending.length > 0
