@@ -21,7 +21,12 @@ import {
   type AgentRunStatus,
 } from "@/lib/agent-fields"
 import { parseAgentContexts } from "@/server/ai/contexts"
-import { redactForAudit, truncateForAudit } from "@/server/ai/redact"
+import {
+  redactAiSecrets,
+  redactForAudit,
+  redactProviderValues,
+  truncateForAudit,
+} from "@/server/ai/redact"
 import { generateId } from "@/server/db/id"
 import {
   agentDraft,
@@ -90,9 +95,13 @@ function decodeCursor(value: string) {
   }
 }
 
-function redactText(value: string, max: number) {
+function redactText(value: string, max: number, keys: readonly string[] = []) {
   const redacted = redactForAudit(value)
-  return truncateForAudit(typeof redacted === "string" ? redacted : "", max)
+  const text = redactAiSecrets(
+    typeof redacted === "string" ? redacted : "",
+    keys,
+  )
+  return truncateForAudit(text, max)
 }
 
 interface RunContextPair {
@@ -548,6 +557,12 @@ export async function startAgentRun(
 }
 
 export interface AppendAgentRunEventInput {
+  /**
+   * The exact AI credential values configured for this request, redacted from
+   * the serialized payload before it is persisted. Empty/omitted keeps the
+   * audit redaction only.
+   */
+  keys?: readonly string[]
   name?: string
   now?: Date
   payload: unknown
@@ -564,8 +579,14 @@ export async function appendAgentRunEvent(
   }
   const now = input.now ?? new Date()
   const id = generateId()
+  // The exact keys are redacted from the payload's string values before the
+  // JSON is built, so a key never rides in a serialized payload (and never
+  // matches only its escaped form). The audit redaction stays as the outer
+  // shape pass.
   const payload = truncateForAudit(
-    JSON.stringify(redactForAudit(input.payload)) ?? "null",
+    JSON.stringify(
+      redactProviderValues(redactForAudit(input.payload), input.keys ?? []),
+    ) ?? "null",
     MAX_EVENT_LENGTH,
   )
   const inserted = await db
@@ -590,6 +611,12 @@ export async function appendAgentRunEvent(
 
 export interface FinishAgentRunInput {
   errorKey?: string | null
+  /**
+   * The exact AI credential values configured for this request, redacted from
+   * the persisted result text before the write. Empty/omitted keeps the audit
+   * redaction only.
+   */
+  keys?: readonly string[]
   now?: Date
   resultText?: string | null
   status: AgentRunStatus
@@ -614,7 +641,7 @@ export async function finishAgentRun(
       resultText:
         input.resultText == null
           ? null
-          : redactText(input.resultText, MAX_RESULT_LENGTH),
+          : redactText(input.resultText, MAX_RESULT_LENGTH, input.keys ?? []),
       status: input.status,
     })
     .where(eq(agentRun.id, runId))

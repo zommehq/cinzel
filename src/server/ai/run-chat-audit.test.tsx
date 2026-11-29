@@ -24,6 +24,27 @@ function sse(...frames: unknown[]) {
 function fail(status: number) {
   return Response.json({ error: { message: "fixture refusal" } }, { status })
 }
+
+/** The text the client actually renders: the concatenated TEXT_MESSAGE_CONTENT deltas. */
+function visibleText(body: string): string {
+  return body
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => {
+      try {
+        return JSON.parse(line.slice(6)) as { type?: string; delta?: unknown }
+      } catch {
+        return null
+      }
+    })
+    .filter(
+      (event): event is { type?: string; delta?: unknown } => event !== null,
+    )
+    .filter((event) => event.type === "TEXT_MESSAGE_CONTENT")
+    .map((event) => (typeof event.delta === "string" ? event.delta : ""))
+    .join("")
+}
 async function fixture(kind: string) {
   const { db, close } = createFileDb(":memory:")
   try {
@@ -212,7 +233,7 @@ test("a successful fallback remains an informational note and leaves tool tracin
   const { calls, models, body, run, markup } =
     await fixture("success-with-tool")
   expect(calls).toEqual([models[0], models[1], models[1]])
-  expect(body).toContain("Recovered answer")
+  expect(visibleText(body)).toContain("Recovered answer")
   expect(run.status).toBe("completed")
   expect(markup).not.toContain('role="alert"')
   expect(markup).toContain(`O modelo ${models[0]} falhou.`)
@@ -227,7 +248,7 @@ test("a successful fallback remains an informational note and leaves tool tracin
 test("a rejected audit insert does not block the next model or change the run status", async () => {
   const { calls, models, body, run } = await fixture("audit-write-fails")
   expect(calls).toEqual(models)
-  expect(body).toContain("Recovered answer")
+  expect(visibleText(body)).toContain("Recovered answer")
   expect(run.status).toBe("completed")
   expect(run.events.map((event) => event.type)).toEqual(["text"])
   expect(console.error).toHaveBeenCalledWith(
