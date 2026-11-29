@@ -134,21 +134,39 @@ test("em workflow de PR, passo com segredo ou que escreve no PR só roda no pró
   expect(guarded).toBeGreaterThanOrEqual(5)
 })
 
-// Mutation captured: release flow (rule of 2026-11-29). Issue pull requests target
-// a release/** branch and must still run CI; the e2e jobs run only on the release
-// pull request into main. Dropping release/** from the trigger, or the base_ref
-// condition from either e2e job, must fail.
-test("o CI roda em PR para release/** e os jobs e2e só em PR com base main", () => {
+// Mutation captured: release flow (rule of 2026-11-29, draft amendment). Issue
+// pull requests target a release/** branch and still run CI; the e2e jobs run on
+// the release pull request into main only when it is not a draft (ready_for_review
+// starts them), and on the push to main. Dropping release/** or ready_for_review
+// from the trigger, the draft or base_ref condition, the push branch, or the
+// per-shard concurrency group must fail.
+test("o CI roda em PR para release/** e os jobs e2e só fora do draft com base main, ou no push na main", () => {
   const { workflow } = parse("ci.yml")
   const on = (workflow.on ?? workflow.true) as Record<
     string,
-    { branches?: string[] }
+    { branches?: string[]; types?: string[] }
   >
   expect(on.pull_request?.branches).toEqual(["main", "release/**"])
-  const jobs = workflow.jobs as Record<string, { if?: string }>
+  expect(on.pull_request?.types).toEqual([
+    "opened",
+    "synchronize",
+    "reopened",
+    "ready_for_review",
+  ])
+  expect(on.push?.branches).toEqual(["main"])
+  const jobs = workflow.jobs as Record<
+    string,
+    {
+      if?: string
+      concurrency?: { group?: string; "cancel-in-progress"?: boolean }
+    }
+  >
   for (const name of ["e2e", "edger-smoke"]) {
     expect(jobs[name]?.if, name).toBe(
-      "github.event_name == 'pull_request' && github.base_ref == 'main'",
+      "github.event_name == 'push' || (github.event.pull_request.draft == false && github.base_ref == 'main')",
     )
+    expect(jobs[name]?.concurrency?.["cancel-in-progress"], name).toBe(true)
   }
+  // The four e2e shards must not share one group, or they cancel each other.
+  expect(jobs.e2e?.concurrency?.group).toContain("${{ matrix.shard }}")
 })
