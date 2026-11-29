@@ -1,5 +1,12 @@
 import { describe, expect, test } from "vitest"
-import { redactForAudit, truncateForAudit } from "./redact"
+import {
+  createAiSecretStreamRedactor,
+  redactAiSecrets,
+  redactForAudit,
+  sanitizeDiagnosticText,
+  sanitizeSseModel,
+  truncateForAudit,
+} from "./redact"
 
 describe("audit redaction", () => {
   test("redacts URLs and secrets recursively without changing ordinary text", () => {
@@ -225,5 +232,113 @@ describe("audit redaction", () => {
     expect(result.length).toBe(20)
     expect(result).toMatch(/^abcdefgh…\[truncated\]$/)
     expect(truncateForAudit("short", 20)).toBe("short")
+  })
+})
+
+describe("exact configured-secret redaction", () => {
+  const KEY = "opaque-gateway-key-12345"
+
+  test("redacts a whole key and leaves the surrounding text alone", () => {
+    expect(redactAiSecrets(`answer ${KEY} end`, [KEY])).toBe(
+      "answer [redacted] end",
+    )
+    expect(redactAiSecrets("no secret here", [KEY])).toBe("no secret here")
+  })
+
+  test("redacts two distinct keys in one text", () => {
+    const other = "legacy-secret-value-999"
+    expect(redactAiSecrets(`a ${KEY} b ${other} c`, [KEY, other])).toBe(
+      "a [redacted] b [redacted] c",
+    )
+  })
+
+  test("does not redact a key shorter than eight characters", () => {
+    expect(redactAiSecrets("x ab12cd3", ["ab12cd3"])).toBe("x ab12cd3")
+  })
+
+  test("skips the redaction entirely when no key is configured", () => {
+    expect(redactAiSecrets("x opaque-gateway-key-12345", [])).toBe(
+      "x opaque-gateway-key-12345",
+    )
+  })
+
+  test("redacts a key split across two chunks without leaking it", () => {
+    const redactor = createAiSecretStreamRedactor([KEY])
+    const first = redactor.push("preface ")
+    const second = redactor.push(KEY.slice(0, 12))
+    const third = redactor.push(KEY.slice(12) + " tail")
+    const flushed = redactor.flush()
+    const clientText = first + second + third + flushed
+
+    expect(flushed).toBe("[redacted] tail")
+    expect(clientText).not.toContain(KEY)
+    expect(clientText).not.toContain(KEY.slice(0, 2))
+    expect(clientText).toContain("[redacted] tail")
+  })
+
+  test("redacts a key split across many small chunks", () => {
+    const redactor = createAiSecretStreamRedactor([KEY])
+    const halves = [
+      "preface ",
+      KEY.slice(0, 5),
+      KEY.slice(5, 10),
+      KEY.slice(10),
+      " tail",
+    ]
+    const out =
+      halves.map((part) => redactor.push(part)).join("") + redactor.flush()
+    expect(out).not.toContain(KEY)
+    expect(out).not.toContain(KEY.slice(0, 2))
+    expect(out).toContain("[redacted] tail")
+  })
+
+  test("redacts ordinary text unchanged as it streams", () => {
+    const redactor = createAiSecretStreamRedactor([KEY])
+    const out =
+      redactor.push("hello") +
+      redactor.push(" world") +
+      redactor.push(" from the assistant") +
+      redactor.flush()
+    expect(out).toBe("hello world from the assistant")
+  })
+
+  test("redacts a whole key already present in the first delta", () => {
+    const redactor = createAiSecretStreamRedactor([KEY])
+    const emitted = redactor.push(`answer ${KEY} end`) + redactor.flush()
+    expect(emitted).not.toContain(KEY)
+    expect(emitted).toContain("[redacted]")
+  })
+})
+
+describe("SSE model cap", () => {
+  test("caps the model at 200 characters", () => {
+    const model = `x${"y".repeat(10_000)}`
+    const capped = sanitizeSseModel(model, [])
+    expect(capped.length).toBeLessThanOrEqual(200)
+    expect(capped).not.toContain("y".repeat(200))
+  })
+
+  test("strips the key before capping the model", () => {
+    const key = "opaque-gateway-key-12345"
+    const capped = sanitizeSseModel(`${key} ${"z".repeat(10_000)}`, [key])
+    expect(capped).not.toContain(key)
+    expect(capped).toContain("[redacted]")
+    expect(capped.length).toBeLessThanOrEqual(200)
+  })
+})
+
+describe("diagnostic argument sanitizer", () => {
+  test("escapes CR and LF", () => {
+    expect(sanitizeDiagnosticText("line one\r\nline two\nline three")).toBe(
+      "line one\\r\\nline two\\nline three",
+    )
+  })
+
+  test("caps the argument at 2,000 characters", () => {
+    const message = `before\n${"x".repeat(20_000)}`
+    const sanitized = sanitizeDiagnosticText(message)
+    expect(sanitized.length).toBeLessThanOrEqual(2_000)
+    expect(sanitized).not.toContain("\r")
+    expect(sanitized).not.toContain("\n")
   })
 })

@@ -27,6 +27,7 @@ import {
 } from "./fallback"
 import { buildSystemPrompt } from "./prompt"
 import {
+  aiSecretKeys,
   CAPACITY_ERROR_KEY,
   createSafeAiLogger,
   createTextAdapter,
@@ -35,7 +36,13 @@ import {
   redactConfiguredSecrets,
   resolveAiConfig,
 } from "./provider"
-import { redactForAudit } from "./redact"
+import {
+  createAiSecretStreamRedactor,
+  redactAiSecrets,
+  redactForAudit,
+  sanitizeDiagnosticText,
+  sanitizeSseModel,
+} from "./redact"
 import { resolveSkillsForRun } from "./skill-resolution"
 import { createAgentTools } from "./tools"
 
@@ -168,6 +175,7 @@ export async function runAgentChat(
   dependencies: RunAgentChatDependencies = {},
 ): Promise<{ response: Response; runId: string }> {
   const config = resolveAiConfig(input.env)
+  const secretKeys = aiSecretKeys(input.env)
   if (config.state === "disabled") {
     throw new AppError("errors.ai.notConfigured", "NOT_CONFIGURED", 503)
   }
@@ -268,7 +276,7 @@ export async function runAgentChat(
         typeof redacted === "string"
           ? redactConfiguredSecrets(redacted, input.env)
           : undefined
-      if (safeMessage) console.error(safeMessage)
+      if (safeMessage) console.error(sanitizeDiagnosticText(safeMessage))
     }
     const attempt =
       gatewayFailure ??
@@ -297,6 +305,7 @@ export async function runAgentChat(
     })
     await finishAgentRun(input.db, run.id, {
       errorKey: key,
+      keys: secretKeys,
       now: now(),
       resultText,
       status: "failed",
@@ -486,6 +495,49 @@ export async function runAgentChat(
   async function* trackedStream(): AsyncGenerator<StreamChunk> {
     let finalized = false
     let failedErrorKey: string | undefined
+    const textRedactor = createAiSecretStreamRedactor(secretKeys)
+    let lastTextMessageId: string | undefined
+    const model = (value: string) => sanitizeSseModel(value, secretKeys)
+    const sanitizeMetadataModel = (metadata: unknown): unknown => {
+      if (
+        !metadata ||
+        typeof metadata !== "object" ||
+        Array.isArray(metadata)
+      ) {
+        return metadata
+      }
+      const record = metadata as Record<string, unknown>
+      const tanstack = record.tanstack
+      if (
+        !tanstack ||
+        typeof tanstack !== "object" ||
+        Array.isArray(tanstack)
+      ) {
+        return metadata
+      }
+      const tanstackModel = (tanstack as { model?: unknown }).model
+      if (typeof tanstackModel !== "string") return metadata
+      return {
+        ...record,
+        tanstack: { ...tanstack, model: model(tanstackModel) },
+      }
+    }
+    const tailEvent = (): StreamChunk | undefined => {
+      const tail = textRedactor.flush()
+      if (!tail || lastTextMessageId === undefined) return undefined
+      return {
+        delta: tail,
+        messageId: lastTextMessageId,
+        type: EventType.TEXT_MESSAGE_CONTENT,
+      } as StreamChunk
+    }
+    const yieldTailThen = async function* (
+      runError: StreamChunk,
+    ): AsyncGenerator<StreamChunk> {
+      const tail = tailEvent()
+      if (tail) yield tail
+      yield runError
+    }
     try {
       for await (const chunk of stream) {
         if (chunk.type === EventType.RUN_ERROR) {
@@ -494,11 +546,13 @@ export async function runAgentChat(
           } else if (responseController.signal.aborted) {
             await cancelRun()
             finalized = true
-            yield runErrorEvent("errors.common.unknown", {
-              model: activeModel,
-              runId: run.id,
-              threadId,
-            })
+            yield* yieldTailThen(
+              runErrorEvent("errors.common.unknown", {
+                model: model(activeModel),
+                runId: run.id,
+                threadId,
+              }),
+            )
             return
           } else {
             const providerError = {
@@ -520,23 +574,72 @@ export async function runAgentChat(
             failedErrorKey = failedKey
           }
           finalized = true
-          yield runErrorEvent(failedErrorKey ?? PROVIDER_FAILED_KEY, {
-            model: activeModel,
-            runId: run.id,
-            threadId,
-          })
+          yield* yieldTailThen(
+            runErrorEvent(failedErrorKey ?? PROVIDER_FAILED_KEY, {
+              model: model(activeModel),
+              runId: run.id,
+              threadId,
+            }),
+          )
           return
         }
         const delta = textDelta(chunk)
-        if (delta) resultText += delta
+        if (delta) {
+          resultText += delta
+          lastTextMessageId =
+            (chunk as { messageId?: string }).messageId ?? lastTextMessageId
+        }
         usage = finishedUsage(chunk) ?? usage
-        yield chunk
+        // A non-text-delta event closes a text segment: the tail that may still
+        // hide a split key is delivered first, so the visible answer keeps its
+        // order relative to the rest of the stream (RUN_FINISHED, tool
+        // tracing, and reasoning do not consume the text stream).
+        const isReasoningDelta =
+          !delta &&
+          chunk.type === EventType.REASONING_MESSAGE_CONTENT &&
+          "delta" in chunk &&
+          typeof chunk.delta === "string"
+        if (!delta && !isReasoningDelta) {
+          const tail = tailEvent()
+          if (tail) yield tail
+        }
+        const rawModel = (chunk as { model?: unknown }).model
+        const rawMetadata = (chunk as { metadata?: unknown }).metadata
+        let sanitized: StreamChunk =
+          typeof rawModel === "string" || rawMetadata !== undefined
+            ? ({
+                ...chunk,
+                metadata: sanitizeMetadataModel(rawMetadata),
+              } as StreamChunk)
+            : chunk
+        if (typeof rawModel === "string") {
+          sanitized = { ...sanitized, model: model(rawModel) } as StreamChunk
+        }
+        if (delta) {
+          sanitized = {
+            ...sanitized,
+            delta: textRedactor.push(delta),
+          } as StreamChunk
+        } else if (isReasoningDelta) {
+          // Reasoning deltas travel on their own stream and are never part of
+          // the visible answer; a key can still ride in here, so exact keys are
+          // stripped per chunk. A key split across reasoning deltas is not
+          // caught (no cross-chunk buffer here: text deltas carry the run's
+          // visible answer).
+          sanitized = {
+            ...sanitized,
+            delta: redactAiSecrets(chunk.delta, secretKeys),
+          } as StreamChunk
+        }
+        yield sanitized
       }
+      const tail = tailEvent()
+      if (tail) yield tail
       if (timedOut) {
         await failRun()
         finalized = true
         yield runErrorEvent(PROVIDER_FAILED_KEY, {
-          model: gatewayFailure?.model ?? activeModel,
+          model: model(gatewayFailure?.model ?? activeModel),
           runId: run.id,
           threadId,
         })
@@ -546,12 +649,14 @@ export async function runAgentChat(
       } else {
         if (resultText) {
           await appendAgentRunEvent(input.db, run.id, {
+            keys: secretKeys,
             now: now(),
             payload: { text: resultText },
             type: "text",
           })
         }
         await finishAgentRun(input.db, run.id, {
+          keys: secretKeys,
           now: now(),
           resultText,
           status: "completed",
@@ -563,28 +668,34 @@ export async function runAgentChat(
       if (timedOut) {
         await failRun()
         finalized = true
-        yield runErrorEvent(PROVIDER_FAILED_KEY, {
-          model: gatewayFailure?.model ?? activeModel,
-          runId: run.id,
-          threadId,
-        })
+        yield* yieldTailThen(
+          runErrorEvent(PROVIDER_FAILED_KEY, {
+            model: model(gatewayFailure?.model ?? activeModel),
+            runId: run.id,
+            threadId,
+          }),
+        )
       } else if (responseController.signal.aborted) {
         await cancelRun()
         finalized = true
-        yield runErrorEvent("errors.common.unknown", {
-          model: activeModel,
-          runId: run.id,
-          threadId,
-        })
+        yield* yieldTailThen(
+          runErrorEvent("errors.common.unknown", {
+            model: model(activeModel),
+            runId: run.id,
+            threadId,
+          }),
+        )
       } else {
         const failedKey = errorKeyFor(error)
         await failRun(error)
         finalized = true
-        yield runErrorEvent(failedKey, {
-          model: gatewayFailure?.model ?? activeModel,
-          runId: run.id,
-          threadId,
-        })
+        yield* yieldTailThen(
+          runErrorEvent(failedKey, {
+            model: model(gatewayFailure?.model ?? activeModel),
+            runId: run.id,
+            threadId,
+          }),
+        )
       }
     } finally {
       if (timeoutId !== undefined) clearTimeout(timeoutId)

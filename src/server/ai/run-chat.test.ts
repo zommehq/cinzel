@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm"
 import { afterEach, describe, expect, test, vi } from "vitest"
+import { getAgentRun } from "@/server/commands/agent-run"
 import { createSkill } from "@/server/commands/skill"
 import { agentDraft, agentRun, agentRunEvent, team } from "@/server/db/schema"
 import { createMemoryDb, seedOwner } from "@/server/test/memory-db"
@@ -863,5 +864,163 @@ describe("Vercel AI Gateway chat", () => {
     const { calls, run } = await setup("fixture/no-budget")
     expect((await run(answer, { timeoutMs: 0 })).row?.status).toBe("failed")
     expect(calls).toEqual([])
+  })
+})
+
+describe("provider output hardening", () => {
+  const KEY = "opaque-gateway-key-12345"
+
+  test("hides the configured key from the client stream and the persisted run", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const sse = [
+      `data: {"choices":[{"delta":{"content":"answer ${KEY} here"}}]}\n\n`,
+      "data: [DONE]\n\n",
+    ].join("")
+    const fetchImpl: typeof fetch = async () =>
+      new Response(sse, {
+        headers: { "content-type": "text/event-stream" },
+        status: 200,
+      })
+    const result = await runAgentChat({
+      actor: owner.actor,
+      db,
+      env: {
+        AI_API: "chat-completions",
+        AI_API_KEY: KEY,
+        APP_URL: "http://localhost:3000",
+        BETTER_AUTH_SECRET: "test-secret-not-used-for-authentication",
+        ENV: "test",
+      },
+      input: {
+        contextType: "none",
+        fetchImpl,
+        locale: "en",
+        prompt: "Prepare a plan",
+      },
+    })
+    const streamText = await result.response.text()
+    const run = await getAgentRun(db, owner.actor, result.runId)
+
+    expect(streamText).toContain("[redacted]")
+    expect(streamText).not.toContain(KEY)
+    expect(run.resultText).toContain("[redacted]")
+    expect(run.resultText).not.toContain(KEY)
+    const textEvents = run.events.filter((event) => event.type === "text")
+    expect(textEvents.length).toBeGreaterThan(0)
+    for (const event of textEvents) {
+      expect(event.payload).toContain("[redacted]")
+      expect(event.payload).not.toContain(KEY)
+    }
+  })
+
+  test("caps a 10,000-character model in the SSE stream at 200 characters", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const longModel = `vendor/${"x".repeat(10_000)}`
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        [
+          'data: {"choices":[{"delta":{"content":"short answer"}}]}\n\n',
+          "data: [DONE]\n\n",
+        ].join(""),
+        { headers: { "content-type": "text/event-stream" }, status: 200 },
+      )
+    const result = await runAgentChat({
+      actor: owner.actor,
+      db,
+      env: {
+        AI_API: "chat-completions",
+        AI_MODEL: longModel,
+        AI_PROVIDER: "fake",
+        APP_URL: "http://localhost:3000",
+        BETTER_AUTH_SECRET: "test-secret-not-used-for-authentication",
+        ENV: "test",
+      },
+      input: {
+        contextType: "none",
+        fetchImpl,
+        locale: "en",
+        prompt: "Prepare a plan",
+      },
+    })
+    const streamText = await result.response.text()
+    const models = streamText
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => {
+        try {
+          return JSON.parse(line.slice("data: ".length)) as {
+            metadata?: { tanstack?: { model?: unknown } }
+            model?: unknown
+          }
+        } catch {
+          return null
+        }
+      })
+      .filter(
+        (
+          event,
+        ): event is {
+          metadata?: { tanstack?: { model?: unknown } }
+          model?: unknown
+        } => event !== null,
+      )
+      .flatMap((event) => {
+        const values: string[] = []
+        if (typeof event.model === "string") values.push(event.model)
+        const tanstackModel = event.metadata?.tanstack?.model
+        if (typeof tanstackModel === "string") values.push(tanstackModel)
+        return values
+      })
+
+    expect(models.length).toBeGreaterThan(0)
+    for (const model of models) expect(model.length).toBeLessThanOrEqual(200)
+  })
+
+  test("caps and escapes a 20,000-character provider error in the server log", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const logs: string[] = []
+    const capture = (...args: unknown[]) =>
+      logs.push(args.map(String).join(" "))
+    const spy = vi.spyOn(console, "error").mockImplementation(capture)
+    const fetchImpl: typeof fetch = async () =>
+      Response.json(
+        {
+          error: {
+            message: `provider failure\n${"y".repeat(20_000)}\r\nmore`,
+          },
+        },
+        { status: 500 },
+      )
+    const result = await runAgentChat({
+      actor: owner.actor,
+      db,
+      env: {
+        AI_API: "chat-completions",
+        AI_API_KEY: "fixture-key",
+        APP_URL: "http://localhost:3000",
+        BETTER_AUTH_SECRET: "test-secret-not-used-for-authentication",
+        ENV: "test",
+      },
+      input: {
+        contextType: "none",
+        fetchImpl,
+        locale: "en",
+        prompt: "Prepare a plan",
+      },
+    })
+    await result.response.text()
+
+    const capped = logs.filter((line) => line.length > 0)
+    expect(capped.length).toBeGreaterThan(0)
+    for (const line of capped) {
+      expect(line.length).toBeLessThanOrEqual(2_200)
+      expect(line).not.toContain("\r")
+      expect(line).not.toContain("\n")
+    }
+    spy.mockRestore()
   })
 })

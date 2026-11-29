@@ -98,3 +98,127 @@ export function truncateForAudit(json: string, max: number): string {
   }
   return `${json.slice(0, limit - TRUNCATION_MARKER.length)}${TRUNCATION_MARKER}`
 }
+
+/**
+ * Minimum length for an exact-match key to be treated as a credential.
+ * Shorter values are treated as ordinary text: too short to carry one
+ * replacement marker without rewriting unrelated prose.
+ */
+export const MIN_REDACTABLE_KEY_LENGTH = 8
+
+/**
+ * Distinct, longest-first list of keys long enough to guard. The longest key
+ * is tried first so a key that contains another cannot mask it.
+ */
+function activeKeyValues(keys: readonly string[]): string[] {
+  const active = [
+    ...new Set(keys.filter((key) => key.length >= MIN_REDACTABLE_KEY_LENGTH)),
+  ]
+  active.sort((a, b) => b.length - a.length)
+  return active
+}
+
+/**
+ * Replaces every literal occurrence of a configured AI key with a fixed marker.
+ * Pure: the keys are injected, never read from the environment.
+ */
+export function redactAiSecrets(text: string, keys: readonly string[]): string {
+  const active = activeKeyValues(keys)
+  if (active.length === 0) return text
+  let redacted = text
+  for (const key of active) {
+    redacted = redacted.split(key).join("[redacted]")
+  }
+  return redacted
+}
+
+export interface AiSecretStreamRedactor {
+  /**
+   * Feed a text delta; returns the safe part of it that may be emitted now.
+   * The tail that may still carry a prefix of a key is held back.
+   */
+  push: (delta: string) => string
+  /** End of the stream: returns everything still held back, fully redacted. */
+  flush: () => string
+}
+
+/**
+ * Streaming exact-key redaction. Holds back the tail buffer of the largest
+ * key minus one character so a key split across chunks (or arriving inside a
+ * single delta) never reaches the client unredacted; the final flush is
+ * immediate, so the stream is not delayed by the buffer. The buffer also
+ * refuses to emit any character that could be the start of a key prefix of
+ * length two or more; shorter prefixes can only ever be the first character
+ * of an ordinary word and are left alone (one such character is the only
+ * residue left after the hold-back ends).
+ */
+export function createAiSecretStreamRedactor(
+  keys: readonly string[],
+): AiSecretStreamRedactor {
+  const active = activeKeyValues(keys)
+  const maxKeyLength = active.reduce((max, key) => Math.max(max, key.length), 0)
+  const tailLength = Math.max(0, maxKeyLength - 1)
+  let pending = ""
+
+  const earliestPrefixStart = (text: string, boundary: number): number => {
+    for (let index = 0; index < boundary; index += 1) {
+      for (const key of active) {
+        const limit = Math.min(key.length, text.length - index)
+        for (let length = 2; length <= limit; length += 1) {
+          if (text.slice(index, index + length) === key.slice(0, length)) {
+            return index
+          }
+        }
+      }
+    }
+    return -1
+  }
+
+  return {
+    push(delta: string): string {
+      pending += delta
+      if (pending.length <= tailLength) return ""
+      let boundary = Math.max(0, pending.length - tailLength)
+      const prefixStart = earliestPrefixStart(pending, boundary)
+      if (prefixStart >= 0) boundary = prefixStart
+      const emission = pending.slice(0, boundary)
+      pending = pending.slice(boundary)
+      return redactAiSecrets(emission, active)
+    },
+    flush(): string {
+      const redacted = redactAiSecrets(pending, active)
+      pending = ""
+      return redacted
+    },
+  }
+}
+
+const SSE_MODEL_MAX = 200
+
+/**
+ * The `model` field of an SSE chunk: stripped of the configured key values
+ * and capped at 200 characters so a hostile or misconfigured model string
+ * cannot bloat or leak into the stream.
+ */
+export function sanitizeSseModel(
+  model: string,
+  keys: readonly string[],
+  max = SSE_MODEL_MAX,
+): string {
+  return truncateForAudit(redactAiSecrets(model, keys), max)
+}
+
+const DIAGNOSTIC_ARGUMENT_MAX = 2_000
+
+/**
+ * A diagnostic argument for the console: capped at `max` characters with CR
+ * and LF escaped, so a provider error cannot smuggle raw line breaks into
+ * the log and an unbounded body cannot drown the line.
+ */
+export function sanitizeDiagnosticText(
+  text: string,
+  max = DIAGNOSTIC_ARGUMENT_MAX,
+): string {
+  const escaped = text.replace(/\r/g, "\\r").replace(/\n/g, "\\n")
+  return truncateForAudit(escaped, max)
+}

@@ -5,6 +5,7 @@ import { getEnv } from "@/server/env"
 import { AppError } from "@/server/errors"
 import { fakeAiFetch } from "./fake-fetch"
 import {
+  aiSecretKeys,
   CAPACITY_ERROR_CODE,
   CAPACITY_ERROR_KEY,
   createSafeAiLogger,
@@ -479,4 +480,75 @@ test("redacts the Gateway key before encoding nested logger metadata", () => {
   } finally {
     spy.mockRestore()
   }
+})
+
+describe("aiSecretKeys", () => {
+  test("keeps configured keys of eight characters or more, longest first", () => {
+    expect(
+      aiSecretKeys({
+        AI_GATEWAY_API_KEY: "fixture-gateway-key-12345",
+        AI_API_KEY: "short",
+        OPENCODE_CINZEL_API_KEY: "legacy-secret-value-999",
+        ENV: "test",
+      }),
+    ).toEqual(["fixture-gateway-key-12345", "legacy-secret-value-999"])
+  })
+
+  test("returns an empty list when no key is configured", () => {
+    expect(aiSecretKeys({ ENV: "test" })).toEqual([])
+  })
+})
+
+describe("safe logger diagnostics", () => {
+  test("caps the message and meta at 2,000 characters with CR and LF escaped", () => {
+    const logs: unknown[] = []
+    const spy = vi.spyOn(console, "error").mockImplementation((...args) => {
+      logs.push(...args)
+    })
+    try {
+      const logger = createSafeAiLogger({
+        AI_API_KEY: "opaque-gateway-key-12345",
+        ENV: "test",
+        OPENCODE_CINZEL_API_KEY: undefined,
+      })
+      logger.error(
+        `provider echoed opaque-gateway-key-12345\n${"x".repeat(20_000)}`,
+        {
+          detail: "a\nmuch longer meta\n" + "b".repeat(20_000),
+        },
+      )
+      const flat = logs.flat().map(String)
+      expect(flat.length).toBeGreaterThan(0)
+      for (const line of flat) {
+        expect(line.length).toBeLessThanOrEqual(2_000)
+        expect(line).not.toContain("\r")
+        expect(line).not.toContain("\n")
+      }
+      expect(flat.join(" ")).toContain("[redacted]")
+      expect(flat.join(" ")).not.toContain("opaque-gateway-key-12345")
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  test("caps the clean message even without secrets configured", () => {
+    const logs: unknown[] = []
+    const spy = vi.spyOn(console, "error").mockImplementation((...args) => {
+      logs.push(...args)
+    })
+    try {
+      const logger = createSafeAiLogger({
+        AI_API_KEY: undefined,
+        ENV: "test",
+        OPENCODE_CINZEL_API_KEY: undefined,
+      })
+      logger.error("line one\n" + "y".repeat(20_000))
+      const flat = logs.flat().map(String)
+      expect(flat[0]?.length).toBeLessThanOrEqual(2_000)
+      expect(flat[0]).not.toContain("\r")
+      expect(flat[0]).not.toContain("\n")
+    } finally {
+      spy.mockRestore()
+    }
+  })
 })
