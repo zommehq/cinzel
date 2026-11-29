@@ -28,6 +28,7 @@ import {
   lazyRefreshInFlightFor,
   refreshChunks,
   refreshWorkspaceEmbeddings,
+  refreshWorkspaceEmbeddingsForWorkspace,
   type SemanticIssueHit,
   searchRelatedTargets,
   searchSemanticDocuments,
@@ -652,6 +653,78 @@ describe("refreshWorkspaceEmbeddings", () => {
       "autenticação e-mail senha",
     )
     expect(hits).toEqual([])
+  })
+
+  test("recent sweep re-embeds an issue edited in the same millisecond as its embedding", async () => {
+    // CIN-127: the clock is pinned, so the edit rides the same millisecond as
+    // the embedding write — only a `>=` comparison (with the content hash as
+    // the tiebreak) can catch it.
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      const description = "Tela de login com autenticação por e-mail."
+      const created = await createIssue(db, {
+        actor: owner.actor,
+        description,
+        teamId: owner.teamId,
+        title: "Tela de login",
+      })
+      // The full sweep writes the vector at the pinned instant.
+      await refreshWorkspaceEmbeddings(db, fakeEnv, owner.actor, { limit: 64 })
+      await updateIssueContent(db, {
+        actor: owner.actor,
+        description: "Tela de login com autenticação por senha.",
+        issueId: created.id,
+      })
+      // The target is no longer strictly past the vector — it ties it.
+      const [vectorRow] = await db
+        .select({ updatedAt: schema.embedding.updatedAt })
+        .from(schema.embedding)
+        .where(eq(schema.embedding.targetId, created.id))
+      const [issueRow] = await db
+        .select({ updatedAt: schema.issue.updatedAt })
+        .from(schema.issue)
+        .where(eq(schema.issue.id, created.id))
+      expect(issueRow?.updatedAt.getTime()).toBe(vectorRow?.updatedAt.getTime())
+
+      const recent = await refreshWorkspaceEmbeddingsForWorkspace(
+        db,
+        fakeEnv,
+        owner.actor.workspaceId,
+        { sweep: "recent" },
+      )
+      expect(recent).toEqual({ embedded: 1, pending: 0 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("recent sweep keeps an untouched target that ties the embedding's updatedAt", async () => {
+    // The same-millisecond tie is only a candidate; the content hash is the
+    // tiebreak, so an unchanged target must not be re-embedded.
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      await createIssue(db, {
+        actor: owner.actor,
+        description: "Tela de login com autenticação por e-mail.",
+        teamId: owner.teamId,
+        title: "Tela de login",
+      })
+      await refreshWorkspaceEmbeddings(db, fakeEnv, owner.actor, { limit: 64 })
+
+      const recent = await refreshWorkspaceEmbeddingsForWorkspace(
+        db,
+        fakeEnv,
+        owner.actor.workspaceId,
+        { sweep: "recent" },
+      )
+      expect(recent).toEqual({ embedded: 0, pending: 0 })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
