@@ -133,3 +133,22 @@ test("em workflow de PR, passo com segredo ou que escreve no PR só roda no pró
   // ci.yml tem quatro uploads com segredo e design.yml um comentário no PR
   expect(guarded).toBeGreaterThanOrEqual(5)
 })
+
+// Mutation captured: release flow (rule of 2026-11-29). Issue pull requests target
+// a release/** branch and must still run CI; the e2e jobs run only on the release
+// pull request into main. Dropping release/** from the trigger, or the base_ref
+// condition from either e2e job, must fail.
+test("o CI roda em PR para release/** e os jobs e2e só em PR com base main", () => {
+  const { workflow } = parse("ci.yml")
+  const on = (workflow.on ?? workflow.true) as Record<
+    string,
+    { branches?: string[] }
+  >
+  expect(on.pull_request?.branches).toEqual(["main", "release/**"])
+  const jobs = workflow.jobs as Record<string, { if?: string }>
+  for (const name of ["e2e", "edger-smoke"]) {
+    expect(jobs[name]?.if, name).toBe(
+      "github.event_name == 'pull_request' && github.base_ref == 'main'",
+    )
+  }
+})
