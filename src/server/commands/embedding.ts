@@ -212,8 +212,10 @@ export async function refreshWorkspaceEmbeddingsForWorkspace(
     // DJA-182 task prefixes, obsoletes rows of untouched targets). The
     // keyset cursor sweeps the whole index, skipping the no-ops, so the
     // pass terminates and every obsolete row is reached gradually. Recent
-    // sweep: only targets that moved past the vector, or a vector of
-    // another dimension count.
+    // sweep: targets that moved past the vector or tied its write time, or
+    // a vector of another dimension count. A tie is a candidate whose
+    // content the hash check below still arbitrates — a target whose
+    // content matches the stored vector is not re-embedded.
     for (const phase of ["missing", "changed"] as const) {
       let cursor: { id: string; updatedAt: number } | null = null
       for (;;) {
@@ -247,7 +249,7 @@ export async function refreshWorkspaceEmbeddingsForWorkspace(
                   ? and(
                       isNotNull(embedding.id),
                       or(
-                        sql`${updatedAtColumn} > ${embedding.updatedAt}`,
+                        sql`${updatedAtColumn} >= ${embedding.updatedAt}`,
                         sql`${embedding.dimensions} <> ${config.dimensions}`,
                       ),
                     )
