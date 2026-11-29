@@ -1,0 +1,42 @@
+# Rota pública do hub: https://cinzel.app/collab — fora da kustomization
+# de propósito: a base sobe, o pod fica Ready e o /collab/health passa
+# internamente, e só então o certificado e a rota pública.
+#
+# O mesmo host já é atendido pela rota pública do app. No Traefik v3, sem
+# prioridade explícita a prioridade padrão é o TAMANHO DA REGRA EM
+# CARACTERES; a regra desta IngressRoute tem menos que 1000 caracteres e
+# PERDERIA a disputa com uma regra curta do app — por isso a prioridade
+# explícita 1000.
+#
+# O match é Path(`/collab`) OU PathPrefix(`/collab/`) — o exato mais o
+# prefixo com barra — de modo que /collaborators (ou qualquer outro nome
+# começando com "collab") não cai na rota do hub: PathPrefix(`/collab`)
+# sozinho os pegaria.
+#
+# Sem middleware de reescritura: o caminho chega intacto ao hub (a sonda
+# exige o caminho exato /collab/health e o hub recusa com 404 o upgrade fora
+# de /collab — src/server/collab/transport.ts compara o caminho (query à
+# parte) com "/collab"; o documento vem do query `document`). O WebSocket
+# (101) é proxied nativamente pelo Traefik, sem configuração extra.
+#
+# tls.secretName resolve no namespace desta IngressRoute: o Certificate
+# próprio (certificate.yaml, mesmo host cinzel.app, emissor letsencrypt-dns)
+# evita conflito com o certificado da rota do app.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: cinzel-collab
+  namespace: cinzel
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: Host(`cinzel.app`) && (Path(`/collab`) || PathPrefix(`/collab/`))
+      priority: 1000
+      middlewares:
+        - name: cloudflare-only
+      services:
+        - name: cinzel-collab
+          port: 8080
+  tls:
+    secretName: cinzel-collab-tls

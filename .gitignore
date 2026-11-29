@@ -1,0 +1,97 @@
+# Dependencies
+node_modules
+.pnp/
+.pnp.*
+
+# Build outputs
+dist/
+dist-ssr/
+build/
+.output/
+.nitro/
+.tanstack/
+.vinxi/
+.vercel/
+.netlify/
+__unconfig*
+
+# Runtime and caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+.cache/
+.parcel-cache/
+.vite/
+.turbo/
+.next/
+.nuxt/
+coverage/
+*.tsbuildinfo
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+bun-debug.log*
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+.dev.vars
+
+# Databases and local storage
+.planner/
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.local
+
+# Test/browser artifacts
+test-results/
+playwright-report/
+blob-report/
+.playwright-mcp/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+.soho/
+# legacy name, kept as a symlink (to .soho/) so historical evidence paths resolve
+.herdr-agents
+
+# Agent and editor configuration is local to each contributor.
+.agents/
+.claude/
+.codex/
+.cursor/
+.grok/
+.pi/
+.omp/
+.ai-memory.toml
+
+# herdr-agents worktrees
+.worktrees/
+
+# Local SQLite files (node provider: dev, e2e, pilot import)
+.data/
+
+# Playwright screenshots written by specs
+output/

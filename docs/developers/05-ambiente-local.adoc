@@ -1,0 +1,238 @@
+[#eng-ambiente-local]
+=== Ambiente local
+
+Runtime local padrão: provedor Node/Bun com Vite e SQLite via libSQL
+(`vite.config.node.ts`; o `getEnv` lê `process.env`). O caminho EdgeR é a
+outra variante testada (ver link:../local-dev.md[docs/local-dev.md]).
+
+==== Pré-requisitos
+
+[cols="1,3",options="header"]
+|===
+| Dependência | Para quê
+
+| Bun (pin `1.4.2` no `Dockerfile` e no `.github/workflows/ci.yml`)
+| Todos os scripts: `dev`, testes, builds e migrações
+
+| Playwright (devDependency `@playwright/test` em `package.json`)
+| `test:e2e` e `test:e2e:edger`; browsers instalados com
+  `bunx playwright install`
+
+| Deno e `sqld` 0.24.x no `PATH` (somente para `edger:dev`)
+| O EdgeR executa o worker com Deno e o `sqld` é o libSQL local
+|===
+
+==== Setup
+
+[source,bash]
+----
+bun install
+cp .env.example .env
+mkdir -p .data
+bun run db:migrate:libsql
+bun run dev
+----
+
+O app responde em `http://localhost:3000` e o banco fica em
+`file:.data/cinzel-dev.db` (`.data/` é gitignored). `BETTER_AUTH_SECRET`
+exige 32+ caracteres; o processo recusa subir com o valor vazio
+(`.env.example`).
+
+==== `edger:dev` e segredos locais
+
+`bun run edger:dev` inicia seu próprio `sqld` e EdgeR local com portas
+dedicadas (por padrão, 8081 e 19080). O ambiente dos filhos é uma allowlist
+(`runtimeEnvAllowlist`, `scripts/lib/child-env.ts`) — tudo que não é necessário
+— inclusive segredos carregados do `.env` — fica fora do processo iniciado.
+Para manter o fluxo local funcionando, o script usa um manifesto de worker
+somente em `.data/edger-workers/cinzel`: quando o cofre local não está
+disponível, remove `secrets:` dessa cópia e grava os valores locais
+necessários em `env:`. Essa cópia e esses valores são locais, privados e
+descartáveis; não alteram `edger/manifest.yaml` nem o zip de produção.
+
+O fallback é exclusivo de `edger:dev` e só pode ser usado quando o admin
+local é HTTP em `127.0.0.1`/`localhost` e `ENV=local`. A entrada explícita
+desse caminho é o comando `edger:dev`; não há flag de fallback no instalador. O instalador de produção nunca transforma os nomes de
+`secrets:` em entradas de `env:` e nunca usa esse fallback.
+
+Nomes de ambiente documentados em `.env.example` (valores ficam fora do
+repositório):
+
+[cols="1,3",options="header"]
+|===
+| Nome | Função
+
+| `APP_URL`, `BETTER_AUTH_URL`
+| URL pública do app (padrão local `http://localhost:3000`)
+
+| `BETTER_AUTH_SECRET`
+| Segredo do Better Auth (32+ caracteres)
+
+| `ENV`
+| Ambiente do processo; `local` libera provider fake de IA e OTP de
+  desenvolvimento
+
+| `CINZEL_ENABLE_DEV_AUTH_SEED`
+| Liga o `db:seed-dev` (com `ENV=local`)
+
+| `DATABASE_URL`
+| URL libSQL (`file:` local, ou `http(s):`/`libsql:` remota)
+
+| `AI_BASE_URL`, `AI_MODEL`, `AI_API`, `AI_PROVIDER`
+| Gateway compatível com OpenAI (opção de hospedagem própria);
+  `AI_PROVIDER=fake` só com `ENV=local` ou em teste
+
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_EMAIL_API_TOKEN`, `AUTH_EMAIL_FROM`
+| E-mail OTP via Cloudflare Email Service (obrigatórias fora de
+  `ENV=local`)
+
+| `AUTH_SIGNUP`, `AUTH_IP_HEADERS`, `CINZEL_ROOT_TOKEN`
+| Cadastro `open`/`invite`, cabeçalhos de IP do cliente e break-glass
+  interno (valores só em ambiente/Secret, nunca no repositório)
+|===
+
+==== Migrações e seeds
+
+[source,bash]
+----
+bun run db:migrate:libsql               # journal em ordem de idx, grava __migrations
+bun run db:migrate:libsql -- --baseline # só para bancos importados no schema da 0041
+----
+
+O script aplica os tags de `drizzle/meta/_journal.json` na ordem do
+journal, nunca pela numeração dos arquivos (`scripts/migrate-libsql.ts:84`);
+`--baseline` não lê os `.sql` — registra os tags até `0041_project_lifecycle`
+quando o schema importado tem o índice sentinela dessa migration
+(`scripts/migrate-libsql.ts`).
+
+Seeds:
+
+[source,bash]
+----
+# Conta piloto (fail-closed: só com ENV=local E a flag; e-mail de CINZEL_SEED_EMAIL,
+# padrão owner@cinzel.local; workspace "Acme Engineering" com 4 times)
+CINZEL_ENABLE_DEV_AUTH_SEED=true bun run db:seed-dev
+
+# Dono único de um host fechado (senha aleatória descartada; login pelo fluxo
+# "Esqueci minha senha")
+bun run db:seed-owner -- --email <e-mail> [--name "Seu Nome"]
+----
+
+Guarantias desta seção:
+
+[cols="1,2,2,2",options="header"]
+|===
+| Garantia | O que checa | Quando roda | Janela aberta / escrita anterior
+
+| `db:seed-dev` não escreve fora do local
+| `scripts/seed-dev.ts:39` (`ENV` ≠ `local` → `exit(1)`) e
+  `:45` (`CINZEL_ENABLE_DEV_AUTH_SEED` ≠ `true` → `exit(1)`)
+| Início do script, no topo do módulo, antes de abrir o banco
+| Nenhuma: as verificações antecedem qualquer write
+
+| `test:e2e` não roda duas suítes no mesmo servidor/banco
+| Lock exclusivo por `mkdir` atômico em `.playwright-mcp/e2e.lock`
+  (`scripts/e2e.ts:42,58`); espera até 15 min (`:43`) e trata lock com
+  mais de 20 min como stale (`:44`)
+| Antes de o Playwright subir
+| Checkouts *diferentes* podem disputar a porta 3000: o wrapper só reusa
+  ou para listeners cuja árvore de comando contenha `vite` e cujo cwd seja
+  este checkout (`scripts/e2e.ts:168-173`)
+|===
+
+==== Rodando
+
+[cols="1,3",options="header"]
+|===
+| Comando | O que sobe
+
+| `bun run dev`
+| Vite node em `http://localhost:3000`, SSR no mesmo processo, banco
+  `file:.data/cinzel-dev.db`
+
+| `bun run edger:dev`
+| EdgeR local + `sqld` em `127.0.0.1:8081`; app no vhost
+  `http://cinzel.localhost:19080/`. Flags: `--no-build`, `--port 19080`,
+  `--db-port 8081`, `--host cinzel.localhost`
+
+| `bun run build` + `bun run start`
+| Servidor de produção node (`dist/node`), migração no arranque,
+  `GET /health` (`docs/local-dev.md`)
+
+| `docker compose -f compose.example.yaml up --build`
+| Container node com `DATABASE_URL=file:/data/cinzel.db`; o compose exige
+  `BETTER_AUTH_SECRET` no ambiente e é um exemplo, não o deploy
+  (`docs/local-dev.md`)
+|===
+
+==== IA local
+
+Fora de `ENV=local`, com `AI_GATEWAY_API_KEY` a IA usa o Vercel AI Gateway;
+sem ela, o caminho genérico compatível com OpenAI (`AI_API_KEY`) serve
+chat, embeddings e transcrição; sem nenhuma chave a IA fica desligada e o
+resto do app segue funcionando. Em local (ou testes), sem chave, o provider
+fake determinístico de `src/server/ai/fake-fetch.ts` atende as duas APIs
+(`responses` e `chat-completions`); `AI_PROVIDER=fake` só é válido com
+`ENV=local` ou em teste — fora do local a configuração falha com `invalid
+AI_PROVIDER` (`AGENTS.md`, «AI»).
+
+==== MCP local
+
+O servidor MCP em `http://localhost:3000/mcp` autentica com uma chave de
+API por usuário, emitida no banco local (UI em `/settings/api-keys`). O
+catálogo atual tem 160 ferramentas
+(`src/server/mcp-tools.ts`, `src/server/mcp/tools/`); cada ferramenta só é
+registrada quando a chave carrega o escopo dela, então uma chave restrita
+não enxerga as demais em `tools/list` (`src/server/mcp-server.ts`).
+Emissão e configuração: link:09-mcp-toolsets.adoc[docs/developers/09-mcp-toolsets.adoc].
+
+==== Testes
+
+[cols="1,3",options="header"]
+|===
+| Comando | Escopo
+
+| `bun run test` / `bun run test:unit`
+| Vitest; os testes de comando usam SQLite em memória carregado de
+  `drizzle/*.sql` (`src/server/test/memory-db.ts`)
+
+| `bun run test:e2e`
+| Playwright no provedor node (`scripts/e2e.ts`): lock exclusivo, migra
+  `file:.data/cinzel-e2e.db`, sobe/reusa o Vite em :3000 e força
+  `AI_PROVIDER=fake`. Aceita spec avulsa:
+  `bun run test:e2e -- tests/e2e/auth-lifecycle.e2e.test.ts`.
+  `E2E_KEEP_SERVER=1` pula o start/stop
+
+| `bun run test:e2e:edger`
+| Smoke EdgeR (`playwright.edger.config.ts` +
+  `tests/e2e/edger-smoke.e2e.test.ts`); não usa `scripts/e2e.ts`, não pega
+  o lock e não mexe na porta 3000
+|===
+
+`bun run typecheck` roda `tsc --noEmit` (`package.json`).
+
+==== Lint e design
+
+* `bun run lint` — Biome + o lint de design (`package.json`).
+* `bun run lint:design` — três passadas: `DESIGN.md` contra a spec; tokens
+  de `DESIGN.md` contra `src/styles.css` (`:root`, `.dark`, `@theme`,
+  `--radius-*` precisam bater e nada extra); e `src/**` contra os tokens
+  (sem hex literais, sem tamanhos fora da escala, ícones no limite exato de 16px)
+  (`AGENTS.md`, «Stack»).
+* `bun run design:diff [ref]` — diff de tokens de `DESIGN.md` contra um ref
+  de git (padrão `origin/main`; `scripts/design-diff.ts`).
+
+==== Builds
+
+[cols="1,3",options="header"]
+|===
+| Comando | Artefato
+
+| `bun run build`
+| Node: Vite + `check-client-secrets` sobre `dist/node/client`
+  (`package.json`)
+
+| `bun run build:edger`
+| `dist/cinzel-edger.zip` com o template de manifesto; limite de 64 MiB
+  (`scripts/build-edger.ts:106`)
+|===

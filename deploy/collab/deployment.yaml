@@ -1,0 +1,215 @@
+# Hub cinzel-collab — Deployment (namespace cinzel).
+#
+# Uma réplica (decisão do operador, 2026-10-30): as salas vivem em memória
+# e não há pub/sub; strategy: Recreate porque não há estado a dividir entre
+# réplicas. Sem PVC: o estado durável está no banco (sqld, migration 0038
+# `collab_document`).
+#
+# Imagem: ghcr.io/zommehq/cinzel-collab (privada), publicada pelo CI
+# (.github/workflows/collab-image.yml). A TAG `ci` abaixo é placeholder:
+# o digest do build é fixado via images: da kustomization.yaml (o
+# quem opera preenche o digest no momento do corte). O initContainer usa
+# a MESMA imagem.
+#
+# Segredos: padrão JWT de ServiceAccount projetado + leitura + revogação. O initContainer bao-init loga no OpenBao com o
+# JWT do ServiceAccount projetado (audience do cluster, TTL 600 s), lê o
+# registro do hub (role e caminho KV vêm do env — sem default privado) e
+# escreve /bao-env/collab.env (0600, formato KEY='value') no emptyDir
+# Memory; o container do app lê as 3 chaves por fileKeyRef e NÃO monta o
+# volume. Nenhum valor de segredo vive neste arquivo.
+#
+# Ambiente fixo (nada de segredo):
+#   APP_URL=https://cinzel.app  — trusted origin de fallback
+#     (src/lib/trusted-origins.ts); cobre o Origin das conexões wss.
+#   ENV=production              — src/server/env.node.ts
+#   COLLAB_PORT=8080            — obrigatório; src/server/collab/main.ts
+#   COLLAB_HOST=0.0.0.0         — o default do código é 127.0.0.1
+#   COLLAB_IP_HEADER=cf-connecting-ip — desde 2026-11-16 a produção fica
+#     atrás do Cloudflare Tunnel: o X-Real-Ip é o IP do Pod do cloudflared,
+#     igual para todos, e o CF-Connecting-IP traz o IP do cliente. Só o
+#     cloudflared chega ao Traefik. O hub lê o header indicado
+#     (src/server/collab/transport.ts)
+# Variáveis de ajuste (COLLAB_REVALIDATE_MS, COLLAB_IDLE_FINALIZE_MS,
+# COLLAB_MAX_CONNECTIONS, COLLAB_INVALID_ROOM_TTL_MS,
+# COLLAB_EXTERNAL_POLL_MS, COLLAB_MAX_STATE_BYTES) ficam sem definir:
+# defaults no código. COLLAB_ENABLED NÃO é lida pelo caminho do hub
+# (decisão do operador: nada liga o hub no app neste corte).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cinzel-collab
+  namespace: cinzel
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cinzel-collab
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cinzel-collab
+    spec:
+      serviceAccountName: cinzel-collab
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        # node:22-alpine roda como o usuário node (uid/gid 1000)
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        # seccomp do pod (os containers mantêm o próprio)
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Bootstrap dos segredos: MESMA IMAGEM do hub (o script vive em
+        # /app/deploy/collab/bao-init.mjs dentro da imagem), Node puro,
+        # sem dependências. Escreve /bao-env/collab.env (0600); falha com
+        # exit 1 e motivo fixo (result=FAIL reason=<código>) e o pod não
+        # sobe (fail closed).
+        - name: bao-init
+          image: ghcr.io/zommehq/cinzel-collab:ci
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/app/deploy/collab/bao-init.mjs"]
+          env:
+            # OpenBao: endereço do vault (https: ou http: com host terminando
+            # em .svc.cluster.local — ver bao-init.mjs, que recusa qualquer
+            # outro http:), role de delegação e caminho KV do registro.
+            # BAO_ADDR, BAO_ROLE e BAO_KV_PATH são obrigatórias, sem default
+            # privado: sem uma delas, o script aborta com erro que nomeia
+            # a variável. Recusa BAO_TOKEN no ambiente.
+            - name: BAO_ADDR
+              value: https://bao.example.com
+            - name: BAO_ROLE
+              value: cinzel-collab
+            - name: BAO_KV_PATH
+              value: secret/data/cinzel/collab
+            # Mesmos defaults do script; fixados para o manifest ser
+            # autoexplicável.
+            - name: JWT_PATH
+              value: /var/run/secrets/bao/token
+            - name: ENV_PATH
+              value: /bao-env/collab.env
+          volumeMounts:
+            - name: bao-env
+              mountPath: /bao-env
+            - name: bao-jwt
+              mountPath: /var/run/secrets/bao
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            # nenhum capability
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+      containers:
+        - name: cinzel-collab
+          image: ghcr.io/zommehq/cinzel-collab:ci
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          # Sonda: GET /collab/health responde 200 "ok" (src/server/
+          # collab/hub.ts). Startup tolera o boot do Node + a primeira
+          # abertura do driver libSQL HTTP (5 s x 30 = 150 s).
+          startupProbe:
+            httpGet:
+              path: /collab/health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /collab/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /collab/health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          env:
+            # Fixos (sem segredo):
+            - name: APP_URL
+              value: https://cinzel.app
+            - name: ENV
+              value: production
+            - name: COLLAB_PORT
+              value: "8080"
+            - name: COLLAB_HOST
+              value: 0.0.0.0
+            - name: COLLAB_IP_HEADER
+              value: cf-connecting-ip
+            # Segredos (do env file /bao-env/collab.env escrito pelo
+            # initContainer; nenhum valor neste manifest). O kubelet lê o
+            # env file do volume e injeta cada chave; o container não
+            # monta o volume.
+            - name: BETTER_AUTH_SECRET
+              valueFrom:
+                fileKeyRef:
+                  path: collab.env
+                  volumeName: bao-env
+                  key: BETTER_AUTH_SECRET
+                  optional: false
+            - name: DATABASE_URL
+              valueFrom:
+                fileKeyRef:
+                  path: collab.env
+                  volumeName: bao-env
+                  key: DATABASE_URL
+                  optional: false
+            - name: DATABASE_AUTH_TOKEN
+              valueFrom:
+                fileKeyRef:
+                  path: collab.env
+                  volumeName: bao-env
+                  key: DATABASE_AUTH_TOKEN
+                  optional: false
+          volumeMounts:
+            # /tmp descartável: o rootfs é somente leitura.
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            # nenhum capability
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+      volumes:
+        # emptyDir em memória (tmpfs): o env file com os segredos jamais
+        # toca disco. O volume é montado SÓ no initContainer.
+        - name: bao-env
+          emptyDir:
+            medium: Memory
+        - name: tmp
+          emptyDir: {}
+        # JWT projetado: o shortest TTL permitido pela API (600 s); a
+        # audience é a do auth Kubernetes do OpenBao.
+        - name: bao-jwt
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: https://kubernetes.default.svc.cluster.local
+                  expirationSeconds: 600
+                  path: token

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="title">
+  <title id="title">Cinzel</title>
+  <!-- One tile for both themes: primary #007595, the C in primary-foreground
+       #ecfeff (5.07:1). Corner radius 14/64 = 21.9% of the side. -->
+  <rect width="64" height="64" rx="14" fill="#007595" />
+  <path fill="#ecfeff" d="M47.43 13.61 A24 24 0 1 0 47.43 50.39 L40.81 42.49 A13.7 13.7 0 1 1 44.10 25.57 Z" />
+</svg>

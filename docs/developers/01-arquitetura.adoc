@@ -1,0 +1,274 @@
+[#eng-arquitetura]
+=== Arquitetura
+
+==== Visão de 30 segundos
+
+Cinzel é um app web de gestão de projetos no estilo Linear, com assistência
+de IA. É um único repositório, um processo por provider:
+
+* *UI e SSR:* TanStack Start (trilha React 19) com TanStack Router;
+  rotas em `src/routes/` e estado de navegação em `src/router.tsx`.
+* *Backend:* funções de servidor (server functions, `src/server/fns.ts`) e
+  comandos de domínio (`src/server/commands/*`) sobre SQLite via Drizzle
+  (`src/server/db/schema.ts`); Better Auth montado em `/auth/*`; servidor
+  MCP em `/mcp`; camada de IA em `src/server/ai/*` (TanStack AI, provider
+  OpenAI-compatible).
+* *Provider escolhido no build:* o mesmo código compila para Node/Bun
+  (`vite.config.node.ts`) e EdgeR (`vite.config.edger.ts`) através dos
+  aliases `@/server/env-provider` e `@/server/db-provider`. Domínio nunca
+  importa driver: o alias resolve o driver em cada build.
+
+[NOTE]
+====
+O código do app é um só: o que muda entre providers é o runtime que serve o
+bundle e a forma do cliente libSQL. Os aliases (`src/server/env-provider.ts`
+e `src/server/db-provider.ts`) resolvem para `./env.node`/`./db/client.libsql`
+em ambos os builds; no EdgeR o build troca `@libsql/client` pelo cliente HTTP
+(`lib-esm/http.js`) para `sqld`.
+====
+
+==== Providers e builds
+
+[cols="1,1,1,1",options="header"]
+|===
+| Provider | Config de build | Runtime | Banco
+
+| Node/Bun (default)
+| `vite.config.node.ts` (outDir `dist/node`)
+| `bun server/index.ts` (`bun run start`) ou Docker (`Dockerfile`, `compose.example.yaml`)
+| libSQL: `DATABASE_URL=file:...` (arquivo) ou `http(s):`/`libsql:`
+
+| EdgeR
+| `vite.config.edger.ts` (base node; `@libsql/client` trocado pelo build
+  HTTP `lib-esm/http.js`; `minify: true`)
+| worker Deno/EdgeR (manifesto `edger/manifest.yaml`, `adapter: tanstack`)
+| libSQL remoto (`sqld`); o endpoint vem de `DATABASE_URL`
+|===
+
+Detalhes relevantes dos dois configs node (`vite.config.node.ts`):
+
+* Os plugins do Vite seguem a ordem `tanstackStart()`, `viteReact()`
+  (`@vitejs/plugin-react`) e `Icons({ compiler: "jsx", jsx: "react" })`
+  (`unplugin-icons`, coleção Tabler) — os ícones `~icons/tabler/*` só
+  compilam com esse plugin na cadeia.
+* No build, `ssr.noExternal` inlines as dependências, exceto `libsql`
+  (CommonJS); no `vite dev` o SSR usa dependências externas
+  (`bundleDependencies === false`), porque o React é CommonJS: servidor e
+  cliente compartilham uma única cópia do React (hydration com chaves
+  iguais).
+* `dedupe: ["react", "react-dom"]` mantém uma única cópia do runtime no
+  worker e nos chunks divididos.
+
+==== Camadas e fluxo de request
+
+[source,text]
+----
+Browser (React 19 + TanStack Router)
+  │  1. navegação: beforeLoad dos loaders (server functions)
+  │  2. SSR: <html> traduzido no servidor (locale por cookie/Accept-Language)
+  ▼
+TanStack Start (vite build do provider escolhido)
+  ├─ rotas src/routes/**.tsx ── SSR + server handlers
+  │     ├─ / (redirect /issues | /sign-in | /onboarding)
+  │     ├─ /_app/* (layout pathless; antes de tudo: loadAppShell)
+  │     ├─ /auth/* ─► handleAuthRequest (src/server/auth-http.ts)
+  │     ├─ /mcp    ─► handleMcpRequest (src/server/mcp-http.ts)
+  │     └─ /ai/chat ─► handleAiChatRequest (src/server/ai/chat-http.ts)
+  ▼
+server functions (src/server/fns.ts; createServerFn + zod)
+  ▼
+comandos de domínio (src/server/commands/*) — assinatura (db, actor)
+  ▼
+Drizzle (src/server/db/schema.ts) → SQLite (libSQL)
+----
+
+[cols="1,2,3",options="header"]
+|===
+| Camada | Onde | Papel
+
+| Rotas
+| `src/routes/`
+| UI React 19 renderizada no servidor; `src/routes/_app.tsx` é o layout
+  pathless da área logada (`/issues`, `/projects`, `/settings/...`, como no
+  Linear, sem prefixo `/app`); `src/routes/auth/$.ts` encaminha `GET`/`POST`
+  de `/auth/*` para o Better Auth; `src/routes/mcp.ts` e
+  `src/routes/ai/chat.ts` são handlers HTTP crus
+
+| Server functions
+| `src/server/fns.ts`
+| 172 funções `createServerFn` com validação zod; recebem sessão/cookies,
+  resolvem o `actor` e chamam comandos; erros cruzam a fronteira como
+  `AppError` com chave i18n (ver <<eng-contratos-http>>)
+
+| Comandos
+| `src/server/commands/*`
+| Lógica de domínio; sempre `(db, actor)`; autorização por `actor.role`
+  (`assertWorkspaceAdmin`/`assertWorkspaceWrite`, `src/server/commands/actor.ts`)
+  e isolamento por `actor.workspaceId` em todas as consultas; transações com
+  `runAtomic` (`src/server/db/transaction.ts`)
+
+| Banco
+| `src/server/db/*`
+| Schema Drizzle dialeto SQLite; migrations `drizzle/*.sql` (ver
+  <<eng-modelo-dados>>)
+
+| Auth
+| `src/server/auth*`
+| Better Auth (`basePath: "/auth"`, `src/server/auth/index.ts:66`), sessões,
+  OTP, política de sign-up, rate limit, chaves de agente e break-glass
+  (ver <<eng-seguranca>>)
+
+| AI
+| `src/server/ai/*`
+| Runs auditados, drafts com decisão humana, skills versionadas, redaction
+  (ver <<eng-seguranca>>)
+
+| MCP
+| `src/server/mcp*`
+| Um servidor MCP por request, ferramentas mapeadas 1:1 para comandos
+  (ver <<eng-contratos-http>>)
+|===
+
+`runAtomic` roda as declarações como uma unidade: se o driver expõe `batch`,
+um único lote vira uma transação all-or-nothing (sem `BEGIN`); nos drivers
+em memória dos testes, sem `batch`, as mesmas declarações rodam entre `BEGIN`
+e `COMMIT` numa conexão única, encadeadas para nunca aninhar transações.
+
+==== Sessão, workspace ativo e i18n
+
+* Sessão: Better Auth com cookie prefix `cinzel`
+  (`src/server/auth/index.ts:61`); `requireWorkspaceMember`
+  (`src/server/session.ts`) resolve o workspace ativo pelo cookie
+  `cinzel_active_workspace_id` (legado `planner_active_workspace_id`) e
+  devolve `{ actor, user, workspace, workspaces }`; sem workspace, o layout
+  redireciona para `/onboarding`.
+* i18n: `src/server/locale.ts` resolve no servidor (cookie explícito →
+  `Accept-Language` → `pt-BR`) para o SSR já sair traduzido; o `beforeLoad`
+  da rota raiz (`src/routes/__root.tsx`) carrega o locale por
+  `cachedLocale(loadLocale)`.
+
+==== Navegação no cliente: caches e chunks
+
+* *Cache de dados de rota* (`src/lib/router-data-cache.ts`): no cliente, o
+  locale fica em cache até `clearLocaleCache()` (chamado pelo handler de
+  `/settings/preferences`), e o shell do `_app` fica em cache com TTL de
+  30 s (`SHELL_TTL_MS`, `src/lib/router-data-cache.ts:24`) — somente shells
+  logados com workspace; preloads (hover/focus, `defaultPreload: "intent"`
+  em `src/router.tsx`) reaproveitam o cache. Um contador de geração descarta
+  respostas de preloads em voo que morrem após invalidação (mudança de
+  workspace ou logout); `resetSessionCaches` limpa tudo na fronteira de
+  auth; `getRouter()` envolve `router.invalidate()` com
+  `invalidateShellCache()` (`src/router.tsx:20`), então toda mutação que
+  invalida também refresca o shell. Durante SSR nada é lido nem gravado.
+* *Sidebar* (`src/lib/sidebar-reload-policy.ts`): views, contador de não lidas
+  e ciclos da barra lateral recarregam apenas (a) no primeiro load,
+  (b) quando a geração de invalidação mudou (uma escrita) ou (c) quando o
+  último load tem 30 s ou mais (`SIDEBAR_TTL_MS`,
+  `src/lib/sidebar-reload-policy.ts:14`; `shouldReloadSidebar` em `:27`).
+  Navegação simples dentro da janela TTL não recarrega; falha preserva o
+  último valor conhecido.
+* *Split de chunks de rota* (`routeChunkSplitting()` em `vite.config.node.ts`
+  e `vite.config.ts`): sem o plugin, a entrada importava estáticamente a tree
+  de rotas e cada página pré-carregava um chunk minúsculo por definição de
+  rota (~80 requests). O plugin define dois grupos só no build do cliente:
+  `routes` (prioridade 20: tudo em `/src/routes/` sem `?tsr-split=`) e
+  `shared` (prioridade 10, `minShareCount: 2`: módulos de
+  `/src/components/` ou `/src/lib/` usados por dois ou mais componentes de
+  rota lazy). Componentes de rota (`?tsr-split=`) e dependências usadas só
+  por eles (ex.: o cliente de IA) permanecem lazy; não há grupo `vendor`
+  (puxaria dependências só-lazy para o grafo de startup). Medição no código:
+  7 arquivos JS por página (antes 19/16/7) e closure estático da entrada em
+  2 arquivos (comentário em `vite.config.node.ts`).
+* *Sprite de ícones* (`src/components/app/icon-sprite.tsx`): o `AppShell`
+  monta um `<svg>` oculto com `<symbol>` (`IconSpriteProvider`,
+  `src/components/app/app-shell.tsx:565`) e os ícones dentro da shell
+  renderizam `<use>`; fora da shell (páginas de auth, composer) não há
+  sprite e a geometria fica inline, então um `<use>` nunca referencia um
+  symbol ausente do documento.
+
+==== Camada de IA
+
+* *Integração:* TanStack AI no servidor (`@tanstack/ai`) e
+  `@tanstack/ai-client` no cliente (`src/lib/ai/chat-client.ts`), que fala
+  SSE com `POST /ai/chat` (`src/routes/ai/chat.ts` →
+  `handleAiChatRequest`, `src/server/ai/chat-http.ts`).
+* *Provider:* OpenAI-compatible (`@tanstack/ai-openai/compatible`,
+  `src/server/ai/provider.ts`). Sem `AI_GATEWAY_API_KEY`, o caminho genérico
+  usa a API `responses` (`AI_API`), uma base URL configurável (`AI_BASE_URL`)
+  e um modelo configurável (`AI_MODEL`). Com `AI_GATEWAY_API_KEY`, chat e
+  embeddings rodam no Vercel AI Gateway (`AI_CHAT_BASE_URL`, padrão
+  `https://ai-gateway.vercel.sh/v1`) com a cadeia `AI_CHAT_MODELS`.
+* *Chave de provider:* `AI_GATEWAY_API_KEY` no Gateway; no caminho genérico,
+  `AI_API_KEY` (nunca versionada).
+* *Estados* (`resolveAiConfig`, `src/server/ai/provider.ts`): `remote`
+  (chave presente — Gateway ou caminho genérico); `fake` (`AI_PROVIDER=fake`,
+  somente com `ENV=local` ou `test`, ou sem chave com `ENV=local` — provider
+  determinístico `src/server/ai/fake-fetch.ts`); `disabled` (sem chave fora
+  do local → `503` com chave `errors.ai.notConfigured`). `AI_PROVIDER` com
+  qualquer outro valor é erro no boot da configuração.
+* *Auditoria:* cada run grava `agent_run` + eventos ordenados
+  (`agent_run_event`, payload redacionado) + drafts (`agent_draft`); a
+  aplicação ou rejeição é decisão humana (ver <<eng-seguranca>>).
+
+==== Runtime do worker: EdgeR
+
+* O worker `cinzel` roda no EdgeR (`kind: fullstack`, `adapter: tanstack`,
+  `ssrEntrypoint: server/server.js` em `edger/manifest.yaml`), com um
+  libSQL remoto (`sqld`) atrás de `DATABASE_URL`. O manifesto fixa a
+  admissão finita (`queueLimit: 32`, `maxProcesses: 2`, `queueTimeout: "5s"`) —
+  um segundo processo isola streams longos (IA) de
+  rajadas de navegação; o manifesto rotula a configuração como experimento
+  de rajada, não capacidade validada.
+* *Egress:* `allowNet` (`edger/manifest.yaml`) restringe a saída do worker
+  aos hosts que o app precisa (libSQL remoto, e-mail OTP, gateway de IA e
+  o endpoint S3-compatível de anexos); a entrega de webhook sai pelo guard
+  de egress (`egress:` do manifesto), que revalida o destino a cada envio e
+  recusa redes privadas e de cluster.
+* *Docker* (alternativa): `Dockerfile` (Bun, `DATABASE_URL=file:/data/cinzel.db`,
+  healthcheck em `/health`) e `compose.example.yaml`; o runtime Node
+  (`server/index.ts`) migra o banco libSQL no boot e responde `/health`
+  sem tocar o banco.
+
+==== Hub de edição colaborativa
+
+* O hub de edição colaborativa (Hocuspocus 4.7.1 + Yjs) roda FORA do EdgeR —
+  decisão de arquitetura (ADR 0006): o Hocuspocus não funciona em Bun (importa
+  `crossws/adapters/node`, que recusa o Bun) e o EdgeR não tem WebSocket.
+  Runtime Node >= 22; a imagem é construída e publicada pelo CI
+  (`.github/workflows/collab-image.yml`) e pinada por digest.
+* *Manifests:* `deploy/collab/` — Service ClusterIP, NetworkPolicy e uma
+  IngressRoute que mapeia `/collab` para o hub; o hub é uma réplica (`strategy: Recreate`; as salas vivem em memória e o estado durável está no banco).
+* *Segredos:* o hub recebe `BETTER_AUTH_SECRET`, `DATABASE_URL` e
+  `DATABASE_AUTH_TOKEN` no ambiente (o init lê do cofre do ambiente e escreve um env file 0600; as credenciais nunca entram em argv).
+* *Banco:* o mesmo libSQL do EdgeR (quando hospedado no mesmo ambiente), migration `0038_collab_document`; o cache Yjs vive no banco e o Markdown segue canônico (ADR 0006).
+* *Sondas:* `GET /collab/health` responde `ok` (caminho exato; o restante do HTTP sem upgrade responde 404) — startup/readiness/liveness e o healthcheck do Docker usam esse caminho.
+* `COLLAB_ENABLED` fica desligado no app até o corte de ativação: a rota e o hub existem, mas a UI não oferece o modo colaborativo.
+
+==== Diagrama
+
+[source,text]
+----
+                      navegador (React 19, TanStack Router)
+                      locale + shell em cache no cliente (TTL 30 s)
+                                    │
+                                    ▼  SSR + server functions (zod, AppError)
+┌───────────────────── app (um processo, provider por build) ─────────────┐
+│  src/routes: /_app/* (layout) · /auth/* · /mcp · /ai/chat               │
+│    │                │          │           │                            │
+│    ▼                ▼          ▼           ▼                            │
+│  fns.ts        auth-http  mcp-http   chat-http (SSE, TanStack AI)       │
+│  (172 SrvFns)  (Better     (MCP por  (runs auditados, drafts, redact)   │
+│                 Auth)      request)                                     │
+│    └──────┬─────────────┴───────────┘                                   │
+│           ▼  comandos (db, actor) — roles + workspaceId em tudo         │
+│     src/server/commands/* ── runAtomic (batch = 1 transação)            │
+│           │                                                             │
+│           ▼  Drizzle (dialeta SQLite)                                   │
+└───────────┼─────────────────────────────────────────────────────────────┘
+            │  alias @/server/db-provider (no build)
+            ├─ libSQL file:……   (Node/Bun, Docker)
+            └─ libSQL http:……   (EdgeR → cinzel-sqld no k3s, JWT)
+            ▼
+     SQLite (system of record)
+     egress do worker EdgeR: libSQL (sqld) · e-mail OTP · gateway de IA · S3/R2 de anexos
+----

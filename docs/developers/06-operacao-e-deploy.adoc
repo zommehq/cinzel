@@ -1,0 +1,181 @@
+[#eng-operacao-deploy]
+=== Operação e deploy
+
+Guia de *hospedagem própria* do Cinzel: o que construir, quais ambientes
+obrigar, como preparar o banco e como provar um backup antes de qualquer
+release. Este documento é genérico — nada aqui aponta para uma infraestrutura
+específica; os valores ficam no ambiente do provedor, nunca no repositório.
+
+==== Build e alvos
+
+Dois alvos de runtime para o mesmo código:
+
+| Alvo | Comando | O que produz |
+|---|---|---|
+| Node (Bun ou Docker) | `bun run build` → `bun run start` | `dist/node` com SSR; migração no boot e `GET /health` |
+| EdgeR | `bun run build:edger` | `dist/cinzel-edger.zip` (manifesto-template + artefato; teto de 64 MiB) |
+
+* *Node/Docker:* o `Dockerfile` empacota o app e um SQLite local
+  (`DATABASE_URL=file:/data/cinzel.db`); `compose.example.yaml` é um exemplo
+  de ambiente com `BETTER_AUTH_SECRET` no ambiente — não serve de deploy.
+* *EdgeR:* runtime do worker Deno atrás de um libSQL remoto (`sqld`); o
+  artefato é o zip do `edger/manifest.yaml` com `hosts` comentado, `env:` e
+  `secrets:` sem valores. O EdgeR é o alvo de produção dos mantenedores;
+  ver https://github.com/djalmajr/edger (binário e API de admin). O zip
+  não tem `hosts` por padrão; quem hospeda passa o domínio da rota por nome
+  ou pelo vhost da política do seu provedor (`edger:install` com `--host` ou
+  `--no-host`).
+
+O instalador (`bun run edger:install -- --url <url> --no-host|--host <host> --version <x.y.z> --root-key-file <arquivo>`)
+envia o zip à Admin API do EdgeR; o manifesto preenchido existe só em
+diretório temporário `0600` e é apagado ao terminar, inclusive em erro.
+O `--version` é obrigatório: escolha o número segundo as convenções do
+EdgeR; `--no-host` é o modo de produção (rota por nome), `--host` grava o
+vhost.
+
+==== Admissão do worker
+
+O manifesto fixa uma admissão finita (`queueLimit: 32`, `maxProcesses: 2`,
+`queueTimeout: "5s"`): um segundo processo isola streams longos (IA) de
+rajadas de navegação. O comentário do manifesto rotula a configuração como
+experimento de rajada, não capacidade validada. O egress do worker é
+limitado pelo `allowNet` (libSQL remoto, e-mail, gateway de IA, S3/R2 de
+anexos) e webhooks saem pelo guard de egress, que revalida o destino a cada
+envio.
+
+O `allowNet` versionado traz os hosts da instância dos mantenedores (o
+libSQL interno e o endpoint do R2), e o `edger:install` não os troca. Antes
+do install, troque essas duas linhas pelo host e porta do seu libSQL
+(`DATABASE_URL`) e do seu endpoint S3-compatível (`ATTACHMENTS_S3_ENDPOINT`),
+como descreve `deploy/edger/README.md`.
+
+==== Variáveis de ambiente
+
+Obrigatórias no ambiente de execução:
+
+* `ENV` — `local` habilita o seed e as origens locais; qualquer outro
+  valor é produção
+* `APP_URL` — URL pública (ex.: `https://app.example.com`); links, chunkUrlTemplate dos anexos
+* `BETTER_AUTH_SECRET` — 32+ caracteres; nunca versionado
+* `DATABASE_URL` — `file:` para SQLite local ou `http(s):`/`libsql:` para libSQL remoto
+
+Opcionais:
+
+* `DATABASE_AUTH_TOKEN` — token do libSQL remoto (`sqld`/Turso)
+* `TRUSTED_ORIGINS` — origens extras (além do default); sem valor, o default é a origem do `APP_URL`
+* `AUTH_EMAIL_FROM` — remetente (ex.: `Cinzel <no-reply@example.com>`)
+* `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_EMAIL_API_TOKEN` — OTP de verificação/reset via Cloudflare Email Service (obrigatórias fora de `ENV=local`)
+* `AUTH_SIGNUP` — `open` (default em `local`) ou `invite` (default fora de `local`)
+* `AUTH_IP_HEADERS` — cabeçalhos de IP do cliente, separados por vírgula (default `cf-connecting-ip,x-forwarded-for`)
+* `AI_GATEWAY_API_KEY` — gateway Vercel AI (chat, embeddings e transcrição)
+* `AI_CHAT_BASE_URL`, `AI_CHAT_MODELS` — configuração do Gateway (URL e cadeia de modelos)
+* `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_API` — caminho genérico compatível com OpenAI (hospedagem própria)
+* `AI_EMBEDDINGS_MODEL`, `AI_EMBEDDINGS_DIMENSIONS` — embeddings (padrão `256` dimensões)
+* `AI_TRANSCRIPTION_MODEL`, `AI_TRANSCRIPTION_MODELS` — transcrição
+* `AI_PROVIDER` — somente `fake` (local/testes); qualquer outro valor falha no boot
+* `CINZEL_ROOT_TOKEN` — break-glass (`POST /auth/root-token/sign-in`); 32+ caracteres; ausente → rota 404
+* `CINZEL_MCP_API_KEY` — variável do worker listada no manifesto do EdgeR
+* `WEBHOOK_ALLOWED_HOSTS` — hosts que webhooks podem usar (só `ENV=local`; fora de `local`, qualquer host público `https:` é aceito)
+* `ATTACHMENTS_S3_ENDPOINT`, `ATTACHMENTS_S3_BUCKET`, `ATTACHMENTS_S3_REGION`, `ATTACHMENTS_S3_ACCESS_KEY_ID`, `ATTACHMENTS_S3_SECRET_ACCESS_KEY` — anexos no S3/R2 (ver abaixo)
+* `COLLAB_ENABLED` — `true` liga a edição colaborativa (hub same-origin `/collab`)
+
+Valores nunca vão para o repositório: `.env` local, shell ou ambiente do
+container mantêm os valores; o manifesto EdgeR versionado lista só os nomes.
+
+==== Migrations
+
+`bun run db:migrate:libsql` aplica `drizzle/*.sql` em ordem do journal
+(`drizzle/meta/_journal.json`), registrando na tabela `__migrations`;
+`--baseline` só registra os tags para bancos importados cujo schema já
+chegou a `0041_project_lifecycle` (exige `__migrations` vazia e o índice
+sentinela `project_workspace_deleted_idx`); o que vier depois disso (hoje
+`0042_attachment_blob_chunk`) é aplicado pelo `db:migrate:libsql` seguinte.
+
+Antes de aplicar em um banco de produção: faça um *backup* (abaixo) e
+confira a prova de dump; depois use `--baseline` apenas para imports cujo
+schema já chegou a `0041_project_lifecycle`. A migration não deve rodar antes de o código que a usa estar
+no ar.
+
+==== Backup e prova de dump
+
+Backup de um banco em porta de rede (`sqld` ou Turso): use a ferramenta do
+provedor para gerar o dump (por exemplo, o dump do `sqld`). Para carregar um
+dump num SQLite local ou remoto vazio, use `bun run db:restore`; ele recusa
+um destino que já tenha tabelas.
+
+Prova de um dump antes de qualquer release ou restauração:
+
+--------------------------------------------------------------------
+bun run db:restore-test -- ./<arquivo>
+--------------------------------------------------------------------
+
+O comando imprime integridade, contagens por tabela e total de linhas; o
+início e o `COMMIT;` final são conferidos antes de ter confiança no arquivo.
+Use um checkout cujo journal corresponda ao dump (o `--check` compara o
+último tag de migration do dump com o último do journal do checkout).
+
+==== Anexos no S3/R2
+
+A migration `0042_attachment_blob_chunk` só acrescenta referências (não copia
+os bytes de `attachment_chunk`): o leitor procura a referência no blob
+primeiro e os chunks antigos no banco depois. Configure os cinco nomes
+`ATTACHMENTS_S3_*` juntos (endpoint, bucket e região — opcional, padrão
+`auto` — mais as duas credenciais; qualquer um dos três publicados exige os
+quatro valores). Endpoint e bucket são públicos e podem ir em `env:`; as
+credenciais ficam fora e no cofre do provedor — nunca em `env:`, nem em
+arquivo versionado. Referências já migradas exigem a configuração para
+leitura; desligar o armazenamento não restaura bytes antigos.
+
+Backfill de bytes do banco legado para o blob (`bun scripts/attachments-to-blob.ts`):
+
+--------------------------------------------------------------------
+bun scripts/attachments-to-blob.ts --dry-run   # padrão: só conta
+bun scripts/attachments-to-blob.ts --copy      # PUT condicional + confirmação
+bun scripts/attachments-to-blob.ts --flip      # exige aprovação da revisão; insere referência e apaga o chunk
+--------------------------------------------------------------------
+
+`--dry-run` não grava nada; `--copy` recusa sobrescrever bytes diferentes do
+banco (o banco manda); `--flip` exige o objeto já confirmado. O cron interno
+roda a cada hora e apaga objetos sem linha no banco e mais velhos que 24 h.
+
+==== Hub de edição colaborativa
+
+O hub (Hocuspocus 4.7.1 + Yjs, runtime Node >= 22) roda FORA do EdgeR — o
+EdgeR não tem WebSocket. Manifests em `deploy/collab/` (Service, Deployment
+com `strategy: Recreate`, NetworkPolicy e uma IngressRoute mapeando
+`/collab` para o hub); a imagem é construída e publicada pelo CI e pinada
+por digest. O hub recebe `BETTER_AUTH_SECRET`, `DATABASE_URL` e
+`DATABASE_AUTH_TOKEN` no ambiente (fonte de segredos do ambiente — ler em
+memória, nunca em argv nem em arquivos versionados). O `COLLAB_ENABLED` do
+app fica desligado até a ativação do modo colaborativo.
+
+==== Seed do dono e recuperação
+
+Host fechado (`AUTH_SIGNUP=invite`): a **primeira conta** é criada pelo seed:
+
+--------------------------------------------------------------------
+bun run db:seed-owner -- --email <e-mail> [--name <nome>]
+--------------------------------------------------------------------
+
+Cria um usuário verificado com senha aleatória **descartada** (nunca
+impressa); não cria workspace — o onboarding o cria no primeiro acesso. O
+usuário entra pelo fluxo "Esqueci minha senha".
+
+Se o dono de um workspace existir como usuário mas não tiver a role de
+owner (p.ex. após uma mudança de plano), `db:recover-owner` é o caminho de
+recuperação offline:
+
+--------------------------------------------------------------------
+bun run db:recover-owner -- --workspace <slug|id> --email <e-mail> [--apply]
+--------------------------------------------------------------------
+
+Sem `--apply` é só preview de leitura; com `--apply` cria um root audit
+event e promove o usuário existente a owner — sem alterar credenciais.
+
+==== Sessão de agentes (break-glass)
+
+`bun run root:session` troca `CINZEL_ROOT_TOKEN` por um storage state do
+Playwright (`.data/root-storage-state.json`) — não há tela de login com
+token. O script exige um `--url` de loopback (ou `--allow-remote`), um
+`--host` e um `--origin`; o cookie é reescrito para o `--origin`. O valor do
+token e do cookie nunca são impressos.

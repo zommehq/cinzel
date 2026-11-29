@@ -1,0 +1,112 @@
+[#prod-visao-geral]
+=== Visão geral
+
+==== O que é
+
+*Cinzel* é um sistema de gestão de projetos no estilo Linear para times de
+desenvolvimento de software, fortemente assistido por IA (`AGENTS.md`, seção *Product*). O comportamento desejado do produto é que os usuários
+*monitorem, revisem, aprovem e corrijam exceções*, enquanto humanos e IA
+criam e evoluem os mesmos registros: intakes, iniciativas, projetos,
+milestones, issues, artefatos, updates, comentários e eventos de atividade.
+
+Em uma frase: _o time planeja e executa com a superfície do Linear; a IA
+propõe registros e artefatos completos; todos escrevem pelo mesmo caminho, e
+cada ação fica registrada como humana ou de agente._
+
+O produto roda publicamente em `https://cinzel.app`.
+
+==== O problema que resolve
+
+[cols="1,3",options="header"]
+|===
+| Sem Cinzel | Com Cinzel
+
+| Backlog espalhado entre planilhas, chat e ferramentas que não conversam
+| Um workspace por time: issues, projetos, iniciativas, ciclos e documentos
+  na mesma base, com papéis `owner`/`admin`/`member`
+
+| Triagem de demanda vive na memória de quem recebeu
+| `Intake` por time: fila, esclarecimentos, snooze, duplicate e promoção
+  para initiative, project, milestone ou issue
+
+| Progresso reportado em e-mail ou status informal
+| Updates com health (`on_track`/`at_risk`/`off_track`) em projetos e
+  iniciativas, feed de atividade e inbox por evento
+
+| Automação de IA fora do produto, sem rastro
+| Runs auditados (prompt, provedor/modelo, tokens) e drafts que só viram
+  registro quando um humano aplica ou rejeita
+
+| Agente externo integrando por gambiarras
+| MCP em `/mcp` com chaves de API por usuário, escopos fechados e auditoria
+  de uso da chave
+|===
+
+==== Quem usa
+
+* *Membros de times de software* — papel `member`: criam e movem issues,
+  executam ciclos, publicam updates e decidem os drafts do assistente.
+* *Administradores* — papéis `owner`/`admin`: administram workspace, times,
+  membros, convites, labels, chaves de API e skills
+  (`src/lib/roles.ts:1`).
+* *Agentes* — atuam com chaves de API `cnz_agent_…` emitidas por um usuário,
+  pelo MCP ou por HTTP, com exatamente as permissões do dono da chave
+  (`src/server/mcp-tools.ts`).
+
+==== Princípios de produto
+
+. *IA sem caminho privilegiado* — qualquer ação disponível à IA está
+  disponível a um humano com as mesmas permissões; MCP e UI chamam os
+  mesmos domain commands (`src/server/mcp-tools.ts`: "One tool = one domain
+  command").
+. *Humano decide o que o assistente propõe* — um draft do assistente só
+  vira registro quando um usuário o aplica; a rejeição fica registrada com
+  motivo, e o evento de auditoria marca quem decidiu.
+. *Auditoria append-only* — o feed de atividade não aceita UPDATE nem
+  DELETE (triggers em `drizzle/0025_activity_event_append_only.sql`); updates de
+  projeto/iniciativa não têm caminho de edição nem de exclusão
+  (`src/server/db/schema.ts`); versões de artefato e de skill são snapshots
+  imutáveis.
+. *Registro e decisão separados* — o registro guarda *o que* existe; *quem*
+  agiu aparece no evento (`actorKind` `human`/`ai_agent`, e a id da chave
+  do agente quando há).
+. *Workspace é a fronteira* — toda leitura e escrita passa por workspace e
+  papel; chaves de API são vinculadas a um único workspace na emissão
+  (`src/server/commands/api-key.ts`).
+. *Produto internacionalizado* — UI, erros de domínio e datas formatados;
+  catálogos `pt-BR` e `en` em `src/lib/i18n/messages/`.
+
+==== A superfície entregue
+
+* *Autenticação e onboarding* — Better Auth em `/auth/*`, verificação e
+  reset de senha por e-mail OTP, política de sign-up `open`/`invite`
+  (`src/server/auth/signup-policy.ts`) e onboarding de workspace em
+  `/onboarding`.
+* *Planejamento e execução* — issues (lista densa, board com drag and
+  drop, lixeira e arquivamento), edição/exclusão de comentários,
+  projetos, iniciativas, milestones, ciclos com burn-up, views salvas e
+  roadmap (timeline de iniciativas e projetos).
+* *Intake/triagem* — captura, fila por time, esclarecimentos e decisão de
+  promoção em `/intakes`.
+* *Assistente de IA* — runs auditados (prompt, provedor/modelo, tokens,
+  eventos do stream), drafts aplicados/rejeitados por humanos e streaming
+  via SSE. O provider é o Vercel AI Gateway quando `AI_GATEWAY_API_KEY`
+  está configurado, ou o gateway compatível com OpenAI do caminho genérico
+  (`AI_BASE_URL`/`AI_API_KEY`) em hospedagem própria (`src/server/env.ts`).
+* *MCP* — endpoint `/mcp` (Streamable HTTP) com chaves `cnz_agent_…`; o
+  catálogo do código atual tem 160 ferramentas (`src/server/mcp-tools.ts`).
+* *Banco* — SQLite (libSQL) como sistema de registro, com migrations em
+  `drizzle/*.sql` aplicadas em ordem de journal (`bun run db:migrate:libsql`).
+
+==== Onde as pessoas tocam o sistema
+
+[source,text]
+----
+Membro       ── browser ──► https://cinzel.app  (login e-mail + senha)
+                 ├── /issues · /board · /projects · /initiatives · /roadmap
+                 ├── /cycles · /views · /documents · /activity · /inbox
+                 ├── /intakes · /assistant · /my-issues · /settings/*
+                 └── /onboarding · /auth/*
+Agente (MCP) ── chave cnz_agent_… ──► https://cinzel.app/mcp
+Gestor       ── docs ──► este manual (Business) — não precisa de terminal
+----

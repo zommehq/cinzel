@@ -1,0 +1,74 @@
+# Rede do hub cinzel-collab (namespace cinzel).
+#
+# Ingress: só do Traefik (namespace traefik), na 8080. Egress: DNS do
+# cluster, o banco (sqld) e o OpenBao (porta 8200), todos via rota interna.
+#
+# Nota sobre probes: o Deployment tem startup/readiness/liveness httpGet
+# (kubelet -> pod:8080) e a política de ingress só lista o pod do Traefik.
+# É o mesmo desenho do sqld em produção (probes httpGet + ingress restrito).
+# Teste em cluster real: o tráfego do kubelet não é bloqueado por essa política.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cinzel-collab-net
+  namespace: cinzel
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cinzel-collab
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Traefik do cluster: namespace `traefik`, pods com o rótulo
+    # app.kubernetes.io/name: traefik
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # DNS do cluster (kube-dns em kube-system, 53/UDP e 53/TCP) — o mesmo
+    # padrão da política ensaio do EdgeR e da ci-internet-only do Cinzel.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Banco `cinzel` do sqld compartilhado: Service `cinzel` do namespace
+    # `edger` resolve para o pod sqld (rótulo app.kubernetes.io/name: sqld),
+    # porta 8080. O DATABASE_URL aponta para esse Service.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: edger
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sqld
+      ports:
+        - protocol: TCP
+          port: 8080
+    # OpenBao in-cluster (rota interna, sem TLS — tls_disable): usado só
+    # pelo initContainer bao-init (login + leitura do KV). Namespace
+    # `openbao`, pods com o rótulo `app: openbao`, porta 8200. O `http:` que
+    # o script aceita é exatamente a origem dessa rota.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openbao
+          podSelector:
+            matchLabels:
+              app: openbao
+      ports:
+        - protocol: TCP
+          port: 8200

@@ -1,0 +1,119 @@
+name: cinzel
+version: "0.0.0"
+kind: fullstack
+adapter: tanstack
+ssrEntrypoint: server/server.js
+clientDir: client
+# Root files of `client/` that the SSR page references; `/assets/` is the
+# adapter default and must stay listed once the key is set.
+assetPrefixes:
+  - /assets/
+  - /favicon.ico
+  - /favicon.svg
+  - /apple-touch-icon.png
+  - /logo192.png
+  - /logo512.png
+  - /robots.txt
+  - /manifest.json
+  - /theme-boot.js
+# The public path is `/` on both routes: on a vhost (`--host`) and on the
+# name route `/cinzel/*` behind Traefik's `addPrefix: /cinzel` in
+# production (`--no-host`). With `auto`, the name route would hand the app
+# `/cinzel/...` paths and a `/cinzel/` base.
+basePath: "/"
+# Finite admission for the client-side navigation burst (opening a project
+# fires ~13 parallel RPCs; the EdgeR rc3 default queue of 8 answers the peak
+# with 429 WORKER_QUEUE_FULL). Two processes, 32-deep queue, 5s wait deadline:
+# the public replay confirmed WORKER_QUEUE_TIMEOUT at 1s, and the staged
+# replay showed a 12.2s AI stream holding the only slot until the SSE body
+# ended, timing out a concurrent navigation burst at the 5s deadline. The
+# second process isolates long streams from navigation RPCs; the OTP send
+# throttle claims in a single conditional upsert (decision and reservation
+# in one statement), so its per-e-mail cooldown and daily budget hold
+# across both processes. Other per-request state was not audited for
+# multi-process use in this cut. Burst experiment, not validated capacity
+# for arbitrary traffic.
+queueLimit: 32
+maxProcesses: 2
+# EdgeR rc.11 keeps this minimum alive through idle TTL and replenishes it
+# after recycling. The floor is included in maxProcesses; the second process
+# may expire under the default TTL. Preserve the finite admission above.
+minProcesses: 1
+queueTimeout: "5s"
+# EdgeR rc.13 (EDG-16) ends any response stream after 120 s with a clean
+# cancel + drain, so a heartbeat stream can no longer hold a slot (on
+# 2026-10-10 an MCP `subscriptions/listen` with keepalive held both for
+# 50 min). Cinzel's own streams fit: AI chat ~25 s, MCP 25 s deadline.
+streamTimeout: "120s"
+# EDG-15: one synthetic GET right after a prewarm/floor spawn, so the first
+# user request does not pay the first SSR execution. Not counted as a
+# request; a failed warmup ends that process without replenishment.
+warmup:
+  path: /sign-in
+# Webhook delivery (DJA-383): the default version drains due deliveries
+# every 15 s. EdgeR runs the request in-process with `x-edger-internal: true`
+# (stripped from every non-root caller), the only header the route accepts;
+# a non-2xx answer counts as a failed run and is not retried, the next tick
+# picks the work up again from the database queue.
+cron:
+  - schedule: "@every 15s"
+    path: /_internal/webhooks/deliver
+    method: POST
+  - schedule: "@every 1h"
+    path: /_internal/attachments/gc
+    method: POST
+# DJA-612: webhook deliveries leave through the EdgeR egress guard, which
+# refuses private, cluster and metadata destinations and revalidates every
+# redirect hop (up to five). The app fails closed without the guard, so
+# these bounds keep a delivery run under the worker's request timeout.
+egress:
+  enabled: true
+  connectTimeout: 3s
+  headersTimeout: 3500ms
+  totalTimeout: 5s
+# The persistent EdgeR worker needs only the database, OTP mail API and AI
+# provider. EdgeR also grants its internal Unix socket separately. The AI
+# provider is the Vercel AI Gateway; a generic compatible OpenAI gateway
+# stays as a self-hosting option but is no longer the production target.
+# Webhook destinations are not listed here: since DJA-612 they leave through
+# the egress guard, which revalidates each on every send. (Deno takes no
+# wildcard.)
+allowNet:
+  - cinzel.edger.svc.cluster.local:8080
+  - api.cloudflare.com:443
+  - ai-gateway.vercel.sh:443
+  - 1427e570ac9806fcc2626c20e0d38b3d.r2.cloudflarestorage.com:443
+# hosts:
+#   - cinzel.app
+secrets:
+  - BETTER_AUTH_SECRET
+  - DATABASE_AUTH_TOKEN
+  - CLOUDFLARE_EMAIL_API_TOKEN
+  - AI_GATEWAY_API_KEY
+  - CINZEL_ROOT_TOKEN
+  - ATTACHMENTS_S3_ACCESS_KEY_ID
+  - ATTACHMENTS_S3_SECRET_ACCESS_KEY
+env:
+  ATTACHMENTS_S3_ENDPOINT: ""
+  ATTACHMENTS_S3_BUCKET: ""
+  ATTACHMENTS_S3_REGION: ""
+  ENV: ""
+  APP_URL: ""
+  DATABASE_URL: ""
+  TRUSTED_ORIGINS: ""
+  CLOUDFLARE_ACCOUNT_ID: ""
+  AUTH_EMAIL_FROM: ""
+  AUTH_IP_HEADERS: ""
+  AUTH_SIGNUP: ""
+  COLLAB_ENABLED: ""
+  CINZEL_MCP_API_KEY: ""
+  AI_BASE_URL: ""
+  AI_CHAT_BASE_URL: ""
+  AI_CHAT_MODELS: ""
+  AI_MODEL: ""
+  AI_TRANSCRIPTION_MODEL: ""
+  AI_TRANSCRIPTION_MODELS: ""
+  AI_PROVIDER: ""
+  AI_API: ""
+  AI_EMBEDDINGS_MODEL: ""
+  AI_EMBEDDINGS_DIMENSIONS: ""

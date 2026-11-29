@@ -1,0 +1,439 @@
+[#eng-seguranca]
+=== Segurança
+
+Autor, auditoria e segredo seguem uma regra única: *humano e IA passam pelos
+mesmos comandos* — `WorkspaceActor` carrega `kind: "human" | "ai_agent"`
+(`src/server/commands/actor.ts`), e a auditoria (`activity_event.actorKind`)
+é o lugar que distingue os dois. Não há caminho de escrita privilegiado
+para a IA.
+
+==== Autenticação
+
+* *Better Auth* em `/auth/*` com cookie prefix `cinzel`
+  (`src/server/auth/index.ts:61`); e-mail + senha com verificação obrigatória
+  (`requireEmailVerification: true`) e reset de senha por OTP
+  (`revokeSessionsOnPasswordReset: true`, `src/server/auth/index.ts:97` — o
+  reset invalida todas as outras sessões).
+* *OTP* do plugin `email-otp`: 6 dígitos, 3 tentativas, expira em 5 min,
+  `resendStrategy: "reuse"`, storage cifrado (`storeOTP: "encrypted"`,
+  `src/server/auth/index.ts:108-125`); em `ENV=local` o e-mail não é
+  enviado (no-op, `src/server/auth/email.ts:132`) e o código sai pela
+  `loadDevEmailVerificationCode` (`src/server/fns.ts:351-360`), que só
+  devolve o código em `ENV=local`.
+* *Segredo:* `BETTER_AUTH_SECRET` é obrigatório fora de `ENV=local`
+  (`resolveAuthSecret`, `src/server/auth/secret.ts`); em local existe um
+  segredo de desenvolvimento fixo no código.
+* *Origens confiáveis:* `trustedOrigins` vem de `TRUSTED_ORIGINS`/`APP_URL`;
+  os wildcards de localhost/LAN só entram em `ENV=local`
+  (`src/lib/trusted-origins.ts`).
+
+==== Autorização e isolamento de workspace
+
+* *Roles:* `owner` | `admin` | `member` (`src/lib/roles.ts`);
+  `canAdministerWorkspace` = owner/admin; `canWriteWorkspace` = todos.
+  Guarda nos comandos: `assertWorkspaceAdmin`/`assertWorkspaceWrite`
+  (`src/server/commands/actor.ts:24-31`); `assertAccountableActor`
+  (`:46`) aceita humanos e agentes com `credentialId` para as ações que
+  exigem responsável (decidir draft, capturar intake).
+* *Ator:* sessões passam por `requireWorkspaceMember`
+  (`src/server/session.ts`); chaves de agente por `resolveApiActor`
+  (`src/server/api-actor.ts:83`), que reconstrói a membership *ao vivo* a
+  cada request — remover o membro revoga todas as chaves que ele emitiu
+  para aquele workspace.
+* *Isolamento:* todo comando filtra por `actor.workspaceId` (FKs
+  `ON DELETE CASCADE` + unique compostos no schema, ver
+  <<eng-modelo-dados>>); `requireActor` (`src/server/commands/workspace.ts:196`)
+  rejeita quem não tem membership válida no workspace.
+
+Garantia — *um request nunca lê/escreve fora do workspace do ator*:
+
+[cols="1,2,2,2",options="header"]
+|===
+| O que checa (código) | Quando roda | Janela aberta | Escrita antes da checagem
+
+| `requireActor` (`src/server/commands/workspace.ts:196`) + filtro
+  `eq(x.workspaceId, actor.workspaceId)` em cada consulta de comando
+| Todo comando, antes de qualquer leitura/escrita de domínio
+| Nenhuma dentro do comando: a resolução do ator precede o primeiro
+  statement; a FK composta `(childId, workspaceId)` cobre o schema
+| Nenhuma — a checagem é o primeiro passo do comando
+|===
+
+==== API keys de agente
+
+Emissão, listagem e revogação só pelos comandos de
+`src/server/commands/api-key.ts` (os endpoints HTTP do plugin são 404,
+ver <<eng-contratos-http>>):
+
+* *Por usuário, um workspace:* a chave pertence ao usuário emissor
+  (`referenceId`) e fica presa a um workspace do qual ele é membro —
+  `createApiKeyFor` roda `requireActor` antes de emitir
+  (`src/server/commands/api-key.ts:221`); o `metadata.workspaceId` é a
+  fonte que `resolveApiActor` lê em todo request.
+* *Expiração obrigatória:* 1–365 dias
+  (`normalizeExpiresInDays`, `src/server/commands/api-key.ts:152-156`);
+  `expiresAt` nulo não é emitido pelos caminhos do app.
+* *Scopes:* catálogo fechado de 22
+  (`src/server/api-scopes.ts:9-31`); desconhecidos são descartados na
+  leitura (`fromStoredPermissions`, `src/server/api-scopes.ts:59-63`) — um
+  scope que sai do catálogo para de autorizar chaves antigas em vez de
+  conceder algo que o código não interpreta mais.
+* *Sem escalonamento:* a emissão por chave de outra chave
+  (`issueApiKeyFromKey`, `src/server/commands/api-key.ts:289`) recusa
+  `api_keys:write` e `workspaces:write` (`PROTECTED_CHILD_SCOPES`,
+  `src/server/commands/api-key.ts:47`), exige todo scope pedido dentro dos
+  scopes do chamador e ancora a validade do filho à do pai
+  (`src/server/commands/api-key.ts:328`).
+
+Garantia — *uma chave filha nunca excede o poder do emissor*:
+
+[cols="1,2,2,2",options="header"]
+|===
+| O que checa (código) | Quando roda | Janela aberta | Escrita antes da checagem
+
+| Recusa de scopes protegidos e de scope fora dos do chamador
+  (`src/server/commands/api-key.ts:303-310`); clamp de expiração à
+  validade restante do pai (`:328`)
+| Emissão por chave (`issueApiKeyFromKey`), antes do insert do filho
+| Entre a leitura do pai e o insert, o pai pode ser revogado/vencer:
+  o emissor *re-lê* o pai depois do insert (`:362`) e, se não está mais
+  válido, revoga o filho na hora e falha com 401 *sem devolver o segredo*;
+  o clamp condicional (`:391`) só toca a linha que acabou de persistir e,
+  se não casa com nenhuma linha, também revoga e não devolve o segredo
+| Nenhuma — as recusas precedem o insert; o insert do filho é a primeira
+  escrita
+|===
+
+* *Falha de credencial sem oráculo:* todo fracasso (desconhecida,
+  revogada, expirada, prefixo alheio, metadata ausente, dono banido,
+  membership perdida) responde o mesmo 401 `errors.common.unauthorized`
+  (`src/server/api-actor.ts:57-59`); tokens fora da forma emitida
+  (`[prefix]` + 64–80 alfa, `AGENT_API_KEY_BODY`, `src/server/api-actor.ts:45`)
+  são recusados antes de gastar hash + lookup + log do plugin.
+* *Auditoria privada:* criação/revogação de chave `agent` escrevem
+  `api_key_audit_event` por trigger na mesma transação (0026); o registro
+  guarda só id opaco/ação/hora — sem valor, hash, prefixo, nome ou scopes —
+  e é visível só ao dono, por workspace (`listApiKeyAuditEventsFor`).
+
+==== Política de sign-up (`AUTH_SIGNUP`)
+
+`open` | `invite` (`src/server/auth/signup-policy.ts`):
+
+* `AUTH_SIGNUP` setado vence; sem valor, `ENV=local` fica `open` e o resto
+  `invite` (`resolveSignupPolicy`, `src/server/auth/signup-policy.ts:21-25`);
+  valor desconhecido *falha fechado* no boot do env
+  (`src/server/env.node.ts:15-23`).
+* Em `invite`, o gate roda em `databaseHooks.user.create.before`
+  (`src/server/auth/index.ts:74`) — *toda* criação de usuário (sign-up por
+  senha e auto-criação do OTP sign-in) funila pelo adapter, então nenhum
+  endpoint do Better Auth contorna: só e-mail com convite pendente, sem
+  expirar e não revogado passa; a recusa é a chave estática
+  `errors.auth.signupClosed` (nunca diz se o e-mail existe).
+* O OTP sign-in também tem `disableSignUp` em `invite`
+  (`src/server/auth/index.ts:111`) — o código não cria conta para qualquer
+  e-mail que o receba.
+* `root@cinzel.local` é reservado: só o endpoint break-glass (token
+  configurado) pode criá-lo (`allowRootUserCreate`,
+  `src/server/auth/signup-policy.ts:43-49`).
+
+==== Envio de OTP sem sessão (throttle + não-enumeration)
+
+Todo envio público passa por `sendThrottledOtp`
+(`src/server/auth/otp-send-throttle.ts:122`):
+
+* *Throttle por e-mail:* cooldown de 60 s e no máximo 10 envios por dia UTC
+  (`OTP_SEND_COOLDOWN_MS`, `src/server/auth/otp-send-throttle.ts:10`;
+  `OTP_SEND_DAILY_MAX`, `:13`); known e unknown e-mails recebem a mesma
+  resposta `{ ok: true }` após um piso de 1,5 s
+  (`OTP_SEND_RESPONSE_FLOOR_MS`, `:104`) — falha de entrega parece sucesso.
+* *Atomicidade:* decisão e reserva são *um* upsert condicional
+  (`claimOtpSend`, `src/server/auth/otp-send-throttle.ts:67`,
+  `INSERT … ON CONFLICT DO UPDATE … WHERE`): cooldown e orçamento do dia
+  são re-checados contra a linha no momento do statement, e só um claim
+  aprovado escreve; dois processos no mesmo instante não passam ambos.
+  O contador diário avança do estado do banco na mesma expressão (sem
+  read-then-write). A linha existe também para e-mails desconhecidos, e o
+  namespace `invite:` separa o orçamento de invites (`inviteSendKey`).
+
+Garantia — *o budget de OTP se mantém entre os dois processos do EdgeR*:
+
+[cols="1,2,2,2",options="header"]
+|===
+| O que checa (código) | Quando roda | Janela aberta | Escrita antes da checagem
+
+| Upsert condicional em `otp_send_throttle`
+  (`src/server/auth/otp-send-throttle.ts:80-95`); `WHERE` só passa com
+  cooldown respeitado *e* `day != hoje` ou `dayCount < 10`
+| Em todo envio público de OTP (reset, verificação resend, invite),
+  antes de qualquer chamada ao e-mail
+| Nenhuma: checagem e reserva são o mesmo statement atômico no SQLite
+  (um único escritor por conexão do banco; `runAtomic` é transacional)
+| Um `DELETE` de linhas de throttle com mais de 2 dias na mesma tabela
+  (`:74-75`) — inofensivo ao orçamento, pois o upsert recria a linha
+|===
+
+==== Rate limit por IP e `AUTH_IP_HEADERS`
+
+* Fora de `ENV=local`, o Better Auth limita `/auth/*` por IP + caminho,
+  com bucket *no banco* (`storage: "database"`, tabela `rate_limit`) —
+  multi-instance seguro. Default 100/60 s; pins mais duros em endpoints de
+  credential/código (`authRateLimitPaths`, `src/server/auth/rate-limit.ts:46`):
+  ex. `/sign-in/email` 10/60 s, `/email-otp/check-verification-otp`
+  10/300 s, `/root-token/sign-in` 10/60 s. Em `local` está desligado
+  (seed/e2e compartilham um IP de loopback).
+* *IP do cliente:* `AUTH_IP_HEADERS` (minúsculas, separadas por vírgula)
+  precisa ser subconjunto do allowlist `cf-connecting-ip`, `x-real-ip`,
+  `x-forwarded-for`, `true-client-ip`, `x-client-ip` — valor inválido
+  derruba o `createAuth` (`src/server/auth/rate-limit.ts:20-39`). Sem o
+  valor, o default é `cf-connecting-ip,x-forwarded-for`. Escolha o header
+  que o proxy na frente sobrescreve com o IP do cliente (p.ex.
+  `cf-connecting-ip` atrás do Cloudflare, `x-real-ip` atrás de um Traefik
+  com tráfego direto).
+
+==== Break-glass root
+
+`CINZEL_ROOT_TOKEN` (32+ chars) liga `POST /auth/root-token/sign-in`
+(ver contrato em <<eng-contratos-http>>). Resumo das guardas
+(`src/server/auth/root-token.ts`):
+
+* sem token ou token < 32 chars → 404 (rota inexistente);
+* com header de proxy (`cf-connecting-ip`, `x-forwarded-for`,
+  `x-real-ip`, `forwarded`) → 404; só port-forward direto funciona;
+* comparação em tempo constante; falha loga `root-token sign-in denied`
+  sem detalhe;
+* usuário fixo `root@cinzel.local` (verificado, sem senha, sem workspace);
+  uma sessão viva de 12 h, anteriores apagadas; se o user ganhou conta de
+  credencial, o endpoint recusa.
+
+==== Markdown (descrições e documentos)
+
+`src/lib/markdown.ts` é um parser próprio *limitado* (sem HTML bruto):
+
+* Blocos: heading 1–3, parágrafo, lista (GFM task), código, `hr`, tabela;
+  inline: texto, código, strong, em, link. Texto é renderizado por children
+  de texto do React, que escapam o conteúdo (`<span>{text}</span>`,
+  `src/components/ui/markdown.tsx`) — não há `dangerouslySetInnerHTML`
+  em nenhum componente.
+* *Links:* só `http:`/`https:` sem control chars
+  (`isSafeHttpUrl`, `src/lib/markdown.ts:28`); `javascript:`, `data:`,
+  `mailto:` e URLs relativas ficam como texto; `href` sai do parser
+  (validado) e o link abre em `target="_blank" rel="noopener noreferrer"`.
+* *Limites:* 20.000 caracteres renderizados (`MARKDOWN_MAX_LENGTH`,
+  `src/lib/markdown.ts:2`; o resto é cortado) e profundidade inline de 12.
+* Decodificação de entidades restrita (`amp/lt/gt/quot/apos` + numéricos
+  dentro do range `0x10ffff`).
+
+==== Redaction de IA
+
+* *Streams auditados:* todo payload de `agent_run_event` passa por
+  `redactForAudit` (`src/server/ai/redact.ts`): `Bearer <token>` (inclusive
+  com separador `%20`/`+` e continuação após control char), URLs
+  normalizadas por `normalizeExternalUrl` (`src/lib/url-redaction.ts` —
+  URLs com userinfo/query suspeitos viram `[redacted]`), prefixos
+  `sk-…`/`egk_…` e atribuições `key|token|secret|password = valor≥16`
+  (`src/server/ai/redact.ts:53-57`).
+* *Truncamento:* payloads longos são cortados com marcador
+  (`truncateForAudit`); eventos mantêm ordem por `seq`.
+* *Links de artifact:* a URL é guardada *depois* do masking
+  (`artifact_link.url`, `src/server/db/schema.ts`), para segredos não
+  ficarem em registro durável.
+* *Limites conhecidos* (declarados no código): prosa suficientemente
+  codificada, continuação alfabética de 8+ chars após control char além do
+  limite implementado, e URL decoding além do alcance da normalização.
+
+==== Auditoria append-only
+
+[cols="1,2,3",options="header"]
+|===
+| Registro | Guarda (código) | Janela
+
+| `activity_event`
+| Triggers `activity_event_no_delete`, `_no_reinsert`, `_no_update`
+  (`drizzle/0025_activity_event_append_only.sql`); o `no_update` rejeita
+  mudança das colunas protegidas via `WHEN`
+| Nenhuma: é o nível do banco — UPDATE/DELETE/insert com id existente
+  abortam o statement inteiro (rollback do batch)
+
+| `api_key_audit_event`
+| Triggers append-only + triggers de escrita em `apikey`
+  (`drizzle/0026_api_key_audit_event.sql`)
+| Nenhuma: escrita na mesma transação da criação/revogação
+
+| `project_update` / `initiative_update`
+| Sem caminho de edição/exclusão nos comandos
+| Nenhum update/delete chega ao banco
+
+| Decisão de draft de IA
+| CAS `pending → applying` condicionado a workspace
+  (`src/server/commands/agent-draft.ts:475-484`); falha devolve a `pending`
+  (`:596-605`)
+| Se a criação do registro-alvo (`createArtifact`, `createIssue`, …)
+  acontece e um passo seguinte falha, o draft volta a `pending` mas o
+  registro-alvo persiste (cada comando tem transação própria) — o
+  re-apply exige um novo draft/decisão humana, sem efeito duplicado de
+  status
+|===
+
+==== Lixeira de issue como barreira de escrita
+
+`errors.issue.deleted` (“Essa issue está na lixeira”) recusa qualquer
+escrita em issue trashed, em dois níveis (`src/server/commands/issue.ts`):
+
+* *No load:* todo comando de escrita chama `assertIssueNotDeleted`
+  logo após carregar a linha (`:1545`; 11 call sites).
+* *Na escrita, dentro do claim:* o evento que serve de claim (`claimEvent`,
+  `:224`) é inserido por `INSERT … SELECT … WHERE` (`insertWhen`,
+  `src/server/db/transaction.ts:63`) **só enquanto o estado observado
+  segue valendo na linha no momento em que o batch chega a ele** —
+  `deletedAt is null` nas escritas de linha viva, e no par de ciclo de
+  vida `changeIssueLifecycle` (`:2382`) o estado do campo
+  (nulo para entrar, não-nulo para sair) mais, no caso do archive,
+  `isNull(issue.deletedAt)` também (`:2413`). O update do registro é
+  condicionado ao id novo do claim existir (`claim.claimed`; ex.
+  `:2429`). Se a lixeira acontece entre a leitura e o batch, o claim não
+  cai e nada é escrito: nem o evento, nem a mudança (docstring em
+  `:1538-1544`).
+
+Garantia — *uma lixeira que chega entre a leitura e a escrita não deixa
+escrita atrás*:
+
+[cols="1,2,2,2",options="header"]
+|===
+| O que checa (código) | Quando roda | Janela aberta | Escrita antes da checagem
+
+| `assertIssueNotDeleted` no load
+  (`src/server/commands/issue.ts:1545`); na escrita, o `WHERE` do claim
+  (`insertWhen`, `src/server/db/transaction.ts:63`) re-avalia a guarda
+  contra a linha; o update só roda se o claim venceu
+  (`claim.claimed` em `:1432`, `:1663`, `:1816`, `:1911`, `:2098`,
+  `:2209`, `:2429`)
+| Toda mutação, dentro do batch `runAtomic`: o insert do claim é o
+  primeiro statement, o update o segundo
+| Entre o load e o batch a issue pode ir para a lixeira (ou outra
+  mutação pode mover o campo): o claim perde a corrida e a re-leitura
+  classifica — campo já no estado-alvo é no-op idempotente; lixeira que
+  venceu a corrida em um archive responde `errors.issue.deleted`
+  (`:2437-2441`); nunca meia-escrita
+| Nenhuma: o claim (o evento de atividade) é o primeiro statement do
+  batch e o update depende dele; não existe evento sem mudança, nem
+  mudança sem evento
+|===
+
+Semântica (ver <<eng-modelo-dados>>): a lixeira é restaurável
+(`restoreIssue`, sem exclusão permanente) e o arquivo é escondido por
+default mas segue contando no progresso; a lista da lixeira é a mesma de
+issues atrás de `?deleted=true` e a página da issue trashed é somente
+leitura no cliente (o campo é um fieldset, `src/routes/_app/issues.$issueId.tsx:160-162`).
+
+==== Comentários: edição e exclusão
+
+* *Edição* (`editComment`, `src/server/commands/issue.ts:2037`): só o
+  **autor** que ainda é membro — `requireCurrentMember` (`:2022`) re-lê a
+  membership a cada request (perda → 404 `errors.workspace.notFound`) e
+  autor diferente é recusado com 403 `errors.comment.notAuthor`
+  (`:2056`); comentário já excluído → `errors.comment.deleted`; corpo
+  idêntico é no-op (`edited: false`); sem notificação.
+* *Exclusão* (`deleteComment`, `:2146`): o **autor ou um
+  owner/admin** do workspace (o ator age como o dono da chave quando vem
+  de agente), senão 403 `errors.workspace.forbidden` (`:2165`). O corpo é
+  **esvaziado do banco** (`body: ""`, `:2208`) — o texto deixa o
+  banco e a linha preserva o lugar na thread (leituras retornam `'')`.
+  Excluir o que já foi excluído é no-op.
+* *Claim no comentário:* o mesmo padrão evento-como-claim; a guarda
+  re-checa na hora da escrita `deletedAt is null`, que a issue-mãe não
+  está na lixeira (a thread de issue trashed é somente leitura) e — via
+  `EXISTS` em `workspace_membership` dentro do próprio `WHERE` — a
+  membership persistida (na edição) ou a membership persistida e o papel
+  persistido owner/admin (na exclusão, `:2191-2198`): revogação ou
+  downgrade entre a checagem e o batch não escrevem nada
+  (`:2074-2091`, `:2179-2199`).
+* *Classificação do claim perdido* (`:2106-2113`, `:2215-2221`): a
+  re-leitura responde pelo *standing* do ator, nunca pelo comentário (que
+  pode mover o corpo de novo depois do batch): **permissão perdida**
+  (membro revogado, papel rebaixado) é recusa 403
+  `errors.workspace.forbidden` (`mayWriteComment`, `:2121`); o resto
+  (exclusão concorrente que venceu, corpo já igual) é no-op idempotente.
+
+Garantia — *comentário é editado só pelo autor vivo e excluído só pelo
+autor ou por um owner/admin persistido, com no máximo um evento por
+mutação*:
+
+[cols="1,2,2,2",options="header"]
+|===
+| O que checa (código) | Quando roda | Janela aberta | Escrita antes da checagem
+
+| `assertWorkspaceWrite` + checagens de load (autor/membership na edição,
+  `:2050-2056`; autor/owner-admin na exclusão, `:2161-2165`); na escrita,
+  `EXISTS` em `workspace_membership` dentro do `WHERE` do claim (edição:
+  membro; exclusão: membro e autor ou owner/admin persistido,
+  `:2191-2198`)
+| Toda mutação: a checagem de request roda antes; a persistida roda dentro
+  do batch `runAtomic`, contra o estado no momento
+| Entre as checagens a membership/papel pode ser revogado ou rebaixado, ou
+  o comentário pode ser excluído: o claim perde a corrida e a re-leitura
+  classifica — permissão perdida → 403 `errors.workspace.forbidden`
+  (`:2110`, `:2219`); exclusão concorrente ou corpo idêntico → no-op
+| Nenhuma: o claim (`comment.updated`/`comment.deleted`) é o primeiro
+  statement do batch e o update depende dele; o evento não carrega corpo
+|===
+
+==== Segredos
+
+* *Onde ficam (nomes; valores nunca versionados):* `.env`/`.dev.vars`
+  local; `env` e `secrets` do manifesto EdgeR em produção (o
+  `edger/manifest.yaml` versionado lista só os nomes); container env no
+  Docker. O manifesto mantém em `env:` os nomes de configuração e de
+  integração sem cofre, como `ENV`, `APP_URL`, `DATABASE_URL`,
+  `TRUSTED_ORIGINS`, `CLOUDFLARE_ACCOUNT_ID`, `AUTH_EMAIL_FROM`,
+  `AUTH_IP_HEADERS`, `AUTH_SIGNUP`, `AI_BASE_URL`, `AI_MODEL`,
+  `AI_PROVIDER` e `AI_API`. Os sete nomes
+  `BETTER_AUTH_SECRET`, `DATABASE_AUTH_TOKEN`,
+  `CLOUDFLARE_EMAIL_API_TOKEN`, `AI_GATEWAY_API_KEY`, `CINZEL_ROOT_TOKEN`,
+  `ATTACHMENTS_S3_ACCESS_KEY_ID` e
+  `ATTACHMENTS_S3_SECRET_ACCESS_KEY` ficam em `secrets:`; o EdgeR injeta seus
+  valores no processo Deno no spawn (`edger/manifest.yaml`).
+* *Gravação:* valores de `secrets:` são escritos no cofre do provedor, por
+  nome, em memória — o valor nunca entra em argv, logs, documentação ou no
+  manifesto versionado. A lista `secrets:` declara apenas os nomes; quem
+  hospeda provê os valores no ambiente do provedor.
+* *Build gate:* `bun run build` (provider node) escaneia o bundle do
+  cliente procurando os valores de `AI_API_KEY` e `AI_GATEWAY_API_KEY`
+  (`scripts/check-client-secrets.ts`, invocado em `package.json`); match →
+  build falha.
+* *Logs/CLI:* `redactSecrets` (`scripts/lib/redact.ts`) substitui valores
+  conhecidos dos envs antes de qualquer mensagem de erro sair dos scripts
+  (migrations, restore, `edger:dev`); arquivos com segredos nascem modo
+  0600 (`.data/edger-root-key`, `.data/root-storage-state.json` via
+  `bun run root:session`, banco local via `ensurePrivateSqliteFile`).
+* *Chaves de agente:* o banco guarda só o hash e colunas de exibição
+  (`apikey.key`, `apikey.prefix`/`apikey.start`, `src/server/db/schema.ts:122`);
+  o valor em claro existe só no resultado da emissão, uma única vez.
+* *Clientes MCP:* a credencial de agente fica no ambiente do cliente, nunca
+  em arquivo versionado (`Authorization: Bearer ${VAR}` ou `x-api-key`).
+
+==== Egress do worker
+
+O worker EdgeR sai apenas para o allowlist do manifesto (`edger/manifest.yaml`). O manifesto versionado traz os
+hosts da instância dos mantenedores; quem hospeda troca o do libSQL e o do
+S3 pelos seus, como descreve `deploy/edger/README.md`:
+
+[cols="1,3",options="header"]
+|===
+| Host | Para quê
+
+| host do libSQL remoto (`DATABASE_URL`)
+| Banco (libSQL/sqld)
+
+| `api.cloudflare.com:443`
+| Cloudflare Email Service (OTP real)
+
+| `ai-gateway.vercel.sh:443`
+| Vercel AI Gateway (chat, embeddings e transcrição)
+
+| host do endpoint S3-compatível
+| anexos (chunks)
+|===
+
+Qualquer outra saída do worker (ex.: egress de `fetch` para terceiros) não
+passa por esse allowlist; o socket interno do EdgeR é concedido à parte
+(comentário do manifesto).

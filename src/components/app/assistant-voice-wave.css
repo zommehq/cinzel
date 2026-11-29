@@ -1,0 +1,43 @@
+/* The dictation voice bar (Skia's wave, ported). The bar heights/opacities
+   are driven per frame by the dictation controller through the
+   `--voice-bar-height` / `--voice-bar-opacity` variables; nothing here
+   animates state. Heights stay within 3px (idle) … 15px (loud), the same
+   range the controller writes. */
+
+.assistant-voice-wave {
+  align-items: center;
+  display: flex;
+  gap: 2px;
+  height: 16px;
+  width: 100%;
+}
+
+.assistant-voice-bar {
+  background: var(--primary);
+  border-radius: 1px;
+  flex: 1 1 0;
+  height: clamp(3px, var(--voice-bar-height, 3px), 15px);
+  max-width: 3px;
+  min-height: 3px;
+  opacity: var(--voice-bar-opacity, 0.25);
+}
+
+.assistant-voice-wave[data-processing="true"] .assistant-voice-bar {
+  animation: assistant-voice-bar-bounce 900ms ease-in-out infinite alternate;
+  animation-delay: calc(var(--voice-bar-index, 0) * -28ms);
+}
+
+@keyframes assistant-voice-bar-bounce {
+  from {
+    height: 3px;
+  }
+  to {
+    height: 15px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .assistant-voice-wave[data-processing="true"] .assistant-voice-bar {
+    animation: none;
+  }
+}

@@ -1,0 +1,285 @@
+[#eng-webhooks]
+=== Webhooks de workspace
+
+Um owner ou admin registra endpoints HTTPS que recebem eventos de issue do
+workspace, assinados, *pelo menos uma vez*. A entrega nunca
+bloqueia a mudança: o evento e a fila de entrega são gravados no mesmo
+batch da mutação, e um worker drena a fila depois.
+
+==== Eventos
+
+[cols="1,2,2",options="header"]
+|===
+| `type` | Quando | `change`
+
+| `issue.assigned`
+| A issue ganha um responsável (inclusive na criação)
+| `{ "assigneeUserId": "<id>", "previousAssigneeUserId": "<id>" \| null }`
+
+| `issue.unassigned`
+| A issue fica sem responsável (inclusive quando o membro sai do workspace)
+| `{ "assigneeUserId": null, "previousAssigneeUserId": "<id>" \| null }`
+
+| `issue.labels_changed`
+| Labels adicionadas ou removidas
+| `{ "added": ["<labelId>"], "removed": ["<labelId>"] }`
+
+| `issue.status_changed`
+| Mudança de status (inclusive backlog→todo ao entrar num ciclo e
+  →canceled ao virar duplicata)
+| `{ "from": "<status>", "to": "<status>" }`
+
+| `issue.commented`
+| Novo comentário
+| `{}` (o texto do comentário nunca sai)
+|===
+
+Um webhook pode se limitar a um projeto (`projectId`; ele é apagado junto
+com o projeto) e a parte dos eventos (`eventTypes`; ausente = todos).
+
+==== Requisição
+
+`POST <url>` com corpo JSON e os cabeçalhos:
+
+[cols="1,3",options="header"]
+|===
+| Cabeçalho | Valor
+
+| `Content-Type` | `application/json`
+| `User-Agent` | `Cinzel-Webhooks/1`
+| `Cinzel-Webhook-Id` | id da entrega, estável entre tentativas
+| `Idempotency-Key` | o mesmo id da entrega
+| `Cinzel-Event-Id` | id do evento de atividade
+| `Cinzel-Event-Type` | um dos cinco tipos acima
+| `Cinzel-Webhook-Timestamp` | segundos Unix do envio
+| `Cinzel-Webhook-Signature` | `v1=<hex HMAC-SHA256(secret, "<timestamp>.<corpo cru>")>`
+|===
+
+Corpo (só identificadores e metadados; sem título, descrição ou texto de
+comentário):
+
+[source,json]
+----
+{
+  "id": "<activity event id>",
+  "deliveryId": "<delivery id>",
+  "type": "issue.status_changed",
+  "occurredAt": "2026-10-17T12:00:00.000Z",
+  "workspace": { "id": "<workspace id>", "slug": "acme" },
+  "actor": { "kind": "human", "userId": "<user id>" },
+  "issue": {
+    "id": "<issue id>",
+    "key": "PLA-42",
+    "url": "https://cinzel.app/acme/issues/<issue id>",
+    "projectId": null,
+    "teamId": "<team id>",
+    "status": "in_progress",
+    "assigneeUserId": "<user id>",
+    "labels": [{ "id": "<label id>", "name": "Bug" }]
+  },
+  "change": { "from": "todo", "to": "in_progress" }
+}
+----
+
+O corpo é montado na hora do envio: `issue` traz o estado atual da issue,
+`change` traz o que o evento registrou. Numa nova tentativa, depois de outra
+mudança, `issue.status` pode diferir de `change.to`; quem precisa do estado
+no momento do evento usa `change`, e quem precisa do estado atual busca o
+card pela API.
+
+==== Verificação da assinatura
+
+O segredo (`whsec_…`) aparece uma única vez, na resposta da criação; o
+servidor guarda só o texto cifrado (AES-GCM, chave derivada por HKDF do
+`BETTER_AUTH_SECRET`). O receptor:
+
+. lê o corpo *cru*, antes de qualquer parse de JSON;
+. recusa um `Cinzel-Webhook-Timestamp` a mais de 300 s do relógio dele
+  (janela de replay);
+. calcula `hex(HMAC-SHA256(secret, timestamp + "." + corpo))`, com o
+  segredo inteiro (`whsec_…`) em UTF-8 como chave, e compara em tempo
+  constante com cada entrada `v1=` do cabeçalho.
+
+`src/lib/webhook-signature.ts` exporta `verifyCinzelWebhook({ secret,
+rawBody, headers, now, toleranceSeconds })`, que devolve `{ ok: true }` ou
+`{ ok: false, reason: "missing" | "stale" | "bad_signature" }`. O arquivo só
+usa WebCrypto e pode ser copiado pelo receptor.
+
+Como a entrega é *pelo menos uma vez*, o receptor deduplica por
+`Cinzel-Webhook-Id` (ou `Cinzel-Event-Id`).
+
+==== Entrega, retentativas e retenção
+
+* Responder `2xx` em até 4 s conclui a entrega pelo status; o app não lê o
+  corpo da resposta, com uma exceção: quando o header e o status já apontam
+  para uma recusa do guard, o corpo é lido (até 4 KiB) para confirmar o JSON
+  exato (abaixo). **Pelo guard de egress** (EdgeR) a requisição
+  vai para `http://edger-egress.invalid/` sobre o socket Unix do guard, com
+  o destino no cabeçalho `x-edger-egress-url`, e o app não segue nenhum
+  redirecionamento (`redirect: "manual"`): o guard só redireciona para
+  `https:`, até 5 saltos, revalidando cada salto (https, porta permitida,
+  DNS resolvido e todos os IPs classificados; `303` vira GET sem corpo,
+  `301`/`302` de um POST viram GET sem corpo e `307`/`308` repetem o
+  POST). **Sem o guard**, com `ENV=local`, o app faz o fetch direto ao
+  destino e um redirecionamento é erro, como antes.
+* Qualquer outra resposta, erro de rede ou timeout agenda nova tentativa
+  após 30 s, 2 min, 10 min, 30 min, 2 h, 6 h e 12 h; a 8ª falha encerra a
+  entrega como `failed`. `lastError` é um código constante
+  (`http_status`, `network_error`, `timeout`, `url_not_allowed`,
+  `secret_unavailable`, `webhook_disabled`, `issue_missing`,
+  `egress_blocked`, `egress_busy`, `egress_unavailable`). A resposta é
+  recusa do guard só quando três condições do contrato batem juntas — o
+  `x-edger-egress-error` traz um código conhecido, o status é o do
+  contrato para o código e o corpo é exatamente o JSON
+  `{"error": <o mesmo código>, "message": <string>}`; faltando qualquer
+  uma, a resposta é a do destino (2xx ok, senão `http_status`).
+  Mapeamento: `EGRESS_HOST_BLOCKED`/`EGRESS_PORT_BLOCKED`/
+  `EGRESS_BAD_TARGET` viram `egress_blocked` e a entrega encerra na hora
+  como `failed` — o mesmo estado da falha final: a tentativa conta e
+  `nextAttemptAt` fica onde estava; `EGRESS_TIMEOUT` vira `timeout`;
+  `EGRESS_LIMIT` vira `egress_busy`: o guard não tinha vaga para o envio,
+  então **não conta tentativa** — o lease é solto e a entrega é
+  reagendada para 5 a 15 s depois da recusa, com jitter, para o backoff
+  do próprio guard. Como o destino consegue forjar essa recusa, uma entrega
+  que ainda recebe `egress_busy` 24 h depois de enfileirada fecha como
+  `failed`, igual a uma falha final, com a tentativa contada (24 h é mais
+  que o calendário inteiro de retentativas, de cerca de 20,7 h);
+  `EGRESS_DNS_ERROR`, `EGRESS_UPSTREAM_ERROR`, `EGRESS_TOO_MANY_REDIRECTS`,
+  `EGRESS_RESPONSE_TOO_LARGE` e `EGRESS_REQUEST_TOO_LARGE` viram
+  `network_error`. Sem o guard e fora de `ENV=local`, a entrega falha
+  fechada com `egress_unavailable` — sem fetch nenhum — e usa o backoff
+  normal, porque o guard pode voltar.
+* Desativar um webhook encerra as entregas pendentes dele como `failed`
+  (`webhook_disabled`) sem enviar; apagar remove o histórico.
+* **Teto de pendentes:** um webhook com 1.000 entregas `pending`
+  não recebe novas linhas do fan-out, e a rodada do worker que o encontra no
+  teto o desativa sozinha: `disabledAt` e `updatedAt` na hora da rodada e
+  `disabledReason = "backlog"` (o motivo do desligamento; `"manual"` quando o
+  owner/admin desativou, `null` enquanto ativo). As pendentes fecham na mesma
+  rodada, na mesma transação do desligamento, como `failed`/`webhook_disabled`,
+  sem enviar e sem contar tentativa (`attempts` e `nextAttemptAt` intocados);
+  uma entrega que está sendo enviada naquele momento (lease ativo) fica com o
+  envio, que a registra, e uma retentativa dela fecha depois como
+  `webhook_disabled`. O custo da
+  rodada não escala com o backlog — a contagem por webhook é limitada a 1.000
+  entradas e anda pelo índice parcial de pendentes. Desativar manualmente um
+  webhook já no teto não troca o motivo, e religar limpa `disabledAt` e
+  `disabledReason`: o webhook volta a receber eventos novos, e as entregas
+  fechadas pelo teto não voltam a fila. A tela de webhooks das configurações
+  mostra o motivo `backlog` e o botão de religar; `list_webhooks` (MCP) e a
+  server function devolvem `disabledReason`.
+* Entregas concluídas há mais de 30 dias são apagadas.
+* O worker reivindica cada entrega com um lease de 60 s, então dois workers
+  nunca enviam a mesma ao mesmo tempo; um processo morto no meio do envio
+  deixa o lease expirar e a próxima rodada reenvia com os mesmos ids. O claim
+  toma a cabeça da fila de cada webhook — a primeira linha
+  `pending` devida, na ordem `nextAttemptAt, id`, servida pelo índice parcial
+  de cabeças — e pula o webhook que tem qualquer linha `pending` com lease
+  ativo (índice parcial de lease), de modo que o custo da rodada depende do
+  número de webhooks, não do backlog. Sobre essas cabeças, a janela de
+  justiça aplica no máximo 3 por workspace por rodada, e a rodada reveza
+  entre os workspaces: primeiro a cabeça mais antiga de cada workspace,
+  depois a segunda, e só então a idade (`nextAttemptAt`) desempata. Assim a
+  entrega de outro workspace sai na primeira rodada, por maior que seja o
+  backlog dos demais. Webhooks desativados
+  entram no claim, para que as pendentes que ainda tenham fechem como
+  `webhook_disabled`.
+
+Gatilhos: depois de cada escrita relevante (server functions e tools MCP de
+escrita) o processo tenta entregar na hora, no máximo uma rodada por
+processo; o caminho durável é o cron do EdgeR, `@every 15s` em
+`POST /_internal/webhooks/deliver` (`edger/manifest.yaml`). A rota só aceita
+`x-edger-internal: true`, que o EdgeR põe nas próprias chamadas de cron e
+remove das demais, e recusa (404) qualquer chamada com cabeçalho de proxy
+(`x-forwarded-for`, `x-real-ip`, `forwarded`, `cf-connecting-ip`), que toda
+requisição pública traz. Num runtime que não remove o cabeçalho interno
+(Node/Docker) e sem proxy na frente, uma chamada forjada só antecipa o que a
+próxima rodada faria: o trabalho é idempotente e limitado — a rodada
+reivindica no máximo 10 entregas, o processo guarda no máximo 4 envios ao
+guard ao mesmo tempo e cada envio aborta em 4 s —, e a resposta traz apenas
+contagens.
+
+==== Política de URL
+
+`https:` apenas (`http:` também com `ENV=local`), sem usuário/senha, sem
+fragmento, até 2048 caracteres. Fora de `ENV=local` qualquer host
+público é aceito — `WEBHOOK_ALLOWED_HOSTS` e a `allowNet` deixam de governar
+destinos de webhook —, e o cadastro recusa três classes, na ordem:
+
+- a porta precisa ser 443 — o default de `egress.ports` do manifesto que o
+  guard só permite (`errors.webhook.urlPortNotAllowed`);
+- o formato do nome precisa ser o que o parser do guard aceita
+  (`errors.webhook.urlHostInvalid`): rótulos só com `[a-z0-9-]` (1 a 63
+  caracteres, sem hífen nas pontas), nome de até 253 caracteres, e último
+  rótulo não só numérico — esse caminho é o `inet_aton` do guard, onde só
+  um IPv4 canônico sobrevive à normalização do WHATWG; um IP literal
+  (dotted IPv4 ou IPv6 entre colchetes) não é recusado aqui, porque toma o
+  caminho do IP no guard; e
+- o destino interno (`errors.webhook.urlInternalHost`), comparando o
+  hostname que o URL do WHATWG já normaliza (`https://0x7f000001/` vira
+  `127.0.0.1`), sem caixa e ignorando um ponto final no nome:
+
+- IP literal (IPv4 ou IPv6, inclusive IPv4 mapeado em IPv6, como
+  `::ffff:10.0.0.1`) em range loopback, privado (RFC 1918 / ULA `fc00::/7`),
+  link-local (`169.254/16`, `fe80::/10`), CGNAT `100.64/10`, não
+  especificado, multicast, broadcast, documentação, benchmarking ou
+  reservado — as tabelas são as exatas do guard (`BLOCKED_V4`/`BLOCKED_V6`
+  de `crates/edger-core/src/egress.rs`, portadas em 2026-10-30; no IPv6,
+  além disso, qualquer coisa fora do unicast global `2000::/3`, exceto o
+  mapeado); e
+- `localhost` e `*.localhost`, nome de um único rótulo e nome terminado em
+  `.svc`, `.cluster.local` ou `.internal`.
+
+É a mesma classe de destino que o guard de egress do EdgeR classifica a
+cada envio. Com `ENV=local`, o comportamento anterior vale: o host (e a
+porta, quando a entrada é `host:porta`) precisa estar em
+`WEBHOOK_ALLOWED_HOSTS`, onde `localhost` e `127.0.0.1` valem sempre, e
+qualquer porta é aceita.
+
+A política é conferida na criação e de novo em cada envio: um webhook
+cadastrado com uma URL que a política rejeita responde `url_not_allowed`
+na entrega.
+
+==== Guard de egress (EdgeR)
+
+O manifest `edger/manifest.yaml` declara `egress.enabled` e os timeouts do
+guard — `connectTimeout: 3s`, `headersTimeout: 3500ms`, `totalTimeout: 5s`
+— e o app aborta o próprio envio em 4 s. O guard aceita 8 envios
+simultâneos por versão, somando os processos, e não tem fila: o que não
+encontra vaga responde `429 EGRESS_LIMIT`, que o app trata como
+`egress_busy` (sem contar tentativa) e reagenda. Para não estourar a cota,
+cada processo do worker se limita a 4 envios simultâneos (os 8 divididos
+entre os dois processos) e um envio sem vaga espera a vez dentro da rodada,
+sem falhar. Como o guard só solta a vaga dele quando o corpo da resposta
+termina, o envio também só solta a vaga do processo depois de ler ou
+cancelar esse corpo. A espera tem teto de 51 s (o lease de 60 s menos o abort de 4 s
+e uma folga de 5 s): um envio que só consegue vaga depois disso não sai,
+para que outra rodada não o mande de novo quando o lease vencer, e a
+entrega volta para a fila como `egress_busy`, sem contar tentativa. O
+revezamento do claim (1 em voo por webhook, 3 por workspace por rodada)
+impede que um workspace com webhooks lentos segure as vagas dos outros.
+
+O EdgeR injeta `EDGER_EGRESS_SOCKET` e `EDGER_EGRESS_HOST` no spawn (nomes
+reservados que o manifest não pode declarar) e o app faz a chamada por
+eles, com um `Deno.createHttpClient` por processo e por socket; sem o
+guard, a entrega falha fechada com `egress_unavailable` e é reagendada.
+
+Contrato de recusa (EdgeR `crates/edger-orchestrator/src/egress_guard.rs` e
+`crates/edger-core/src/egress.rs`, lidos em 2026-10-30): o destino e cada
+salto de redirect (só para `https:`, até 5) são revalidados — porta, DNS
+resolvido e todos os IPs classificados; um redirect com credenciais é
+recusado e um salto para outra origem não leva `Authorization`/`Cookie`;
+o corpo de uma recusa é o JSON `{"error": <código>, "message": <texto>}`
+com o status do contrato do código e o header `x-edger-egress-error`. O app
+só trata a resposta como recusa quando as três condições batem juntas —
+e, nesse caso, lê o corpo (até 4 KiB) para confirmar o JSON;
+nos demais, o corpo é descartado e vale a regra do destino (2xx ok, senão
+`http_status`).
+
+==== Gestão
+
+Só owner/admin. Server functions: `listWebhooksFn`, `createWebhookFn`,
+`setWebhookDisabledFn`, `deleteWebhookFn`, `listWebhookDeliveriesFn`. Tools
+MCP: `list_webhooks`, `list_webhook_deliveries` (escopo `webhooks:read`),
+`create_webhook`, `disable_webhook`, `enable_webhook`, `delete_webhook`
+(escopo `webhooks:write`). No máximo 20 webhooks por workspace.

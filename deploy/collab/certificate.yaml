@@ -1,0 +1,20 @@
+# TLS do hub — fora da kustomization de propósito: aplicar a base, confirmar o
+# pod Ready e o /collab/health internamente e só então o certificado e a
+# IngressRoute.
+#
+# Segundo certificado para o MESMO host, em namespace próprio: cada
+# IngressRoute nomeia o próprio secret em tls.secretName (resolvido no
+# namespace dela), assim não conflita com o certificado da rota do app.
+# DNS-01 via ClusterIssuer: a porta 80 fechada do nó não importa.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: cinzel-collab-tls
+  namespace: cinzel
+spec:
+  secretName: cinzel-collab-tls
+  dnsNames:
+    - cinzel.app
+  issuerRef:
+    kind: ClusterIssuer
+    name: letsencrypt-dns

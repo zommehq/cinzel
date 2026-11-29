@@ -1,0 +1,139 @@
+[#prod-glossario]
+=== Glossário
+
+Termos do domínio do Cinzel. O "onde vive" aponta para a tela atual do app
+(`src/routes/_app/*`); o "significado" cita a origem no código.
+
+[cols="1,3",options="header"]
+|===
+| Termo | Significado
+
+| Workspace
+| Container do produto: membros, times, issues, projetos, documentos e
+  configurações. Tabela `workspace` com memberships por usuário
+  (`src/server/db/schema.ts:182`). UI: criado em `/onboarding`;
+  administração em `/settings/workspace`.
+
+| Team
+| Agrupa issues, intakes e ciclos dentro de um workspace; tem `key` único
+  por workspace, cor/ícone e sequências próprias de issue e de ciclo
+  (`team`, `src/server/db/schema.ts:249`). UI: árvore da sidebar;
+  `/settings/teams`.
+
+| Intake/Triagem
+| Objeto de *entrada* de demanda, por time (não é Initiative): status
+  `open`, `needs_info`, `snoozed`, `declined`, `duplicate`, `promoted` e
+  origem `human`/`ai_agent` (`src/lib/intake-fields.ts:5`). UI: fila em
+  `/intakes`, captura em `/intakes/new`, detalhe em `/intakes/:id`.
+
+| Initiative
+| Objetivo estratégico em nível de workspace: status
+  `planned`/`active`/`completed`, prioridade (mesmo enum de issue), owner e
+  data alvo; projetos ligados manualmente, no máximo um por projeto
+  (`initiative`/`initiative_project`, `src/server/db/schema.ts:907`). UI:
+  `/initiatives`, detalhe em `/initiatives/:id`.
+
+| Project
+| Unidade de entrega com resultado claro: lead, time primário, prioridade,
+  datas início/alvo, status `planned`/`in_progress`/`paused`/`completed`/
+  `canceled` e health (`project`, `src/lib/project-fields.ts:3`). UI:
+  `/projects`, detalhe em `/projects/:id`.
+
+| Milestone
+| Fase dentro de um projeto (entidade de um projeto só): ordem manual
+  (`position`) e `completedAt` como único fato de conclusão
+  (`milestone`, `src/server/db/schema.ts:479`). UI: seção de milestones no
+  detalhe do projeto; também filtro de issues.
+
+| Issue
+| Unidade operacional de trabalho: `kind` `story`/`task`/`bug`/`chore`/
+  `spike`, status `backlog`/`todo`/`in_progress`/`done`/`canceled`,
+  prioridade `urgent`/`high`/`medium`/`low`/`none`, estimate inteiro 0–100,
+  due date, labels (máx. 20 por issue), relações `blocks`/`related`/
+  `duplicate` (máx. 50), sub-issues (`parentId`), projeto, milestone e
+  ciclo; *lixeira* (`deletedAt`: restaurável, sem exclusão permanente) e
+  *arquivo* (`archivedAt`: oculto das vistas padrão, mas conta no projeto e
+  no progresso) (`src/lib/issue-fields.ts:5-23`, `issue`,
+  `src/server/db/schema.ts:550`). UI: `/issues` (lista; lixeira em
+  `/issues?deleted=true`), `/board`, detalhe em `/issues/:id`; criação por
+  composer e command menu.
+
+| Cycle
+| Container de sprint por time, numerado em sequência e sem datas
+  sobrepostas no mesmo time; estado `active`/`upcoming`/`past`/`completed`
+  derivado das datas e de `completedAt` (`cycle`, `src/lib/cycle-fields.ts:9`,
+  `src/server/db/schema.ts:517`). UI: `/cycles`, detalhe em `/cycles/:id`
+  com burn-up.
+
+| View
+| Consulta de issues salva (escopo, filtros, ordenação, agrupamento, modo
+  de exibição) com visibilidade `personal`/`team`/`workspace` e favoritos
+  (`view`, `src/server/db/schema.ts:830`). UI: `/views`, abrir em
+  `/views/:id`.
+
+| Update/health
+| Relato de progresso append-only em projeto ou iniciativa, com health
+  `on_track`/`at_risk`/`off_track`; o registro mantém cópia da health e do
+  timestamp mais recentes, e não há caminho de edição nem de exclusão
+  (`projectUpdate`/`initiativeUpdate`, `src/server/db/schema.ts:448`). UI:
+  cards de update no detalhe do projeto/iniciativa.
+
+| Artifact/Document
+| Documento versionado (Markdown) com status `draft`/`published`/
+  `archived`, tipos `intake`, `roadmap`, `epic`, `story`, `spec`,
+  `update_draft`, `retro`, `doc`, `research`, links para registros e URLs
+  (com segredos mascarados) e lixeira restaurável (`src/lib/
+  artifact-fields.ts`, `artifact`, `src/server/db/schema.ts:990`). UI:
+  `/documents`, detalhe em `/documents/:id`.
+
+| Skill/Guidance
+| Orientação versionada para runs de agente: escopo `workspace`/`team`/
+  `personal`, status `active`/`inactive` e versões imutáveis
+  (`skill`/`skillVersion`, `src/server/db/schema.ts:1226`). UI:
+  `/settings/skills`.
+
+| Agent run
+| Execução auditada do assistente: prompt, provedor/modelo, tokens, status
+  `running`/`completed`/`failed`/`cancelled`, revisão `pending`/`reviewed`,
+  eventos sequenciados e feedback (`agentRun`/`agentRunEvent`,
+  `src/server/db/schema.ts:1122`). UI: `/assistant` (chat e lista de runs)
+  e `/assistant/runs/:runId`.
+
+| Draft
+| Mudança proposta por um run, separada da decisão humana: tipos
+  `artifact.create`, `artifact.update`, `intake.create`, `issue.create` e
+  status `pending`/`applying`/`applied`/`rejected`; o humano aplica (pode
+  editar antes) ou rejeita com motivo (`agentDraft`,
+  `src/server/db/schema.ts:1189`; `src/server/commands/agent-draft.ts`). UI:
+  painel de revisão no `/assistant` e nos alvos dos drafts.
+
+| Activity event
+| Registro append-only de cada ação relevante, com ator
+  (`human`/`ai_agent`), id da chave do agente quando aplicável, alvo e
+  payload; protegido por triggers contra UPDATE e DELETE
+  (`activityEvent`, `src/server/db/schema.ts:726`;
+  `drizzle/0025_activity_event_append_only.sql`). UI: `/activity`, timeline
+  do issue e do projeto, resumo no dashboard.
+
+| Inbox/Notification
+| Entrada por (evento, destinatário), escrita na mesma transação do evento;
+  estado lido/não lido e preferências por tipo de evento; destinatários
+  resolvidos pela membresia atual, e o ator não se notifica a si mesmo
+  (`notification`, `src/server/db/schema.ts:785`). UI: `/inbox` com badge
+  na sidebar; preferências em `/settings/notifications`.
+
+| API key
+| Chave de agente por usuário, prefixo `cnz_agent_…`, vinculada a um
+  workspace na emissão, com expiração obrigatória (1–365 dias) e escopos de
+  catálogo fechado; o valor claro aparece uma única vez, na criação
+  (`src/server/auth/api-key-config.ts:19`, `src/server/commands/api-key.ts`).
+  UI: `/settings/api-keys` (inclui a auditoria privada de uso).
+
+| MCP
+| Model Context Protocol: endpoint `/mcp` (Streamable HTTP) que expõe o
+  catálogo de ferramentas — 160 no código atual — cada uma
+  rodando um domain command, registrado conforme os escopos da chave
+  (`src/routes/mcp.ts`, `src/server/mcp-tools.ts`). Não tem UI: é a
+  superfície para agentes (Claude, Codex, Cursor, pi e afins) via cliente
+  MCP.
+|===

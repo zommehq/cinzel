@@ -1,0 +1,16 @@
+# Service do hub cinzel-collab. ClusterIP; a IngressRoute (mesmo
+# namespace) o referencia na porta 8080.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cinzel-collab
+  namespace: cinzel
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: cinzel-collab
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP

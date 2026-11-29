@@ -1,0 +1,28 @@
+# Base do hub cinzel-collab (namespace cinzel).
+#
+# certificate.yaml e ingressroute.yaml ficam FORA de propósito: aplicar a
+# base, deixar o pod Ready, checar /collab/health internamente e SÓ ENTÃO o
+# certificado e a rota pública (ordem completa em README.md).
+#
+# Imagem: a tag `ci` dos dois containers (bao-init e cinzel-collab) é
+# substituída pelo digest via images: abaixo — quem aplica a base fixa o digest
+# do build do CI no momento do corte.
+# Nunca publicar com tag mutável.
+#
+# Verificação local sem tocar a API: kubectl kustomize <dir> + os testes
+# scripts/collab-manifests.test.ts e scripts/collab-bao-init.test.ts
+# (bunx vitest run scripts/collab-manifests.test.ts scripts/collab-bao-init.test.ts).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: cinzel
+resources:
+  - namespace.yaml
+  - bao-serviceaccounts.yaml
+  - network-policy.yaml
+  - deployment.yaml
+  - service.yaml
+images:
+  # Imagem publicada pelo CI a partir do Dockerfile deste diretório. Um
+  # build novo sobe por PR; o digest sai no $GITHUB_STEP_SUMMARY.
+  - name: ghcr.io/zommehq/cinzel-collab
+    digest: sha256:863cfda589afc2d4466af4568c94bea735e552891752d622161332920c6f1bae

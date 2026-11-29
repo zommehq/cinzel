@@ -1,0 +1,99 @@
+[#_mcp_toolsets]
+=== Toolsets do MCP
+
+Toolsets reduzem o catálogo enviado ao modelo. Configure a URL do servidor
+com `?toolsets=issues,documents`: `tools/list` e `tools/call` só expõem esses
+toolsets mais `core`, sempre na interseção com os escopos da chave.
+Sem o parâmetro, o catálogo completo permanece disponível.
+Uma tool excluída responde como uma tool inexistente.
+
+Os nomes são sensíveis a maiúsculas. Espaços ao redor dos nomes e duplicados
+são ignorados; `core` pode ser pedido explicitamente. Parâmetro vazio,
+nome desconhecido (incluindo maiúsculas), elemento vazio ou parâmetro repetido
+recebem HTTP 400, após a validação de origem e autenticação, antes do protocolo:
+
+[source,json]
+----
+{"code":"VALIDATION","key":"errors.mcp.toolsetUnknown","toolsets":["core","issues","projects","initiatives","cycles","intakes","documents","attachments","labels","views","favorites","skills","webhooks","api-keys","ai","agents","personal","workspace"]}
+----
+
+Sem chave, a resposta continua 401; origem não confiável continua 403.
+A seleção é fixa na URL; mudar a configuração exige reconectar o cliente.
+
+==== Catálogo
+
+A tabela tem paridade verificada por `src/server/mcp/toolsets.test.ts`.
+Cada tool pertence a exatamente um toolset; `core` é acrescentado à seleção.
+
+[cols="1,2,5",options="header"]
+|===
+|Toolset |Descrição |Tools
+|`core` |Workspace discovery and issue search. |`get_workspace`, `search_issues`
+|`issues` |Issues, comments, subscriptions and relations. |`add_comment`, `add_issue_relation`, `archive_issue`, `assign_issue`, `create_issue`, `delete_comment`, `delete_issue`, `get_comment`, `get_issue`, `list_issue_relations`, `list_issues`, `move_issues_to_team`, `remove_issue_relation`, `restore_issue`, `set_issue_cycle`, `set_issue_milestone`, `set_issue_parent`, `set_issue_project`, `unarchive_issue`, `unwatch_issue`, `update_comment`, `update_issue_content`, `update_issue_due_date`, `update_issue_estimate`, `update_issue_priority`, `update_issue_status`, `watch_issue`
+|`projects` |Projects, milestones, updates and progress. |`archive_project`, `complete_milestone`, `create_milestone`, `create_project`, `delete_milestone`, `get_project`, `list_milestones`, `list_project_activity`, `list_project_updates`, `list_projects`, `post_project_update`, `project_progress_series`, `project_progress_series_batch`, `reopen_milestone`, `reorder_milestones`, `restore_project`, `trash_project`, `unarchive_project`, `update_milestone`, `update_project`
+|`initiatives` |Initiatives and their project links. |`create_initiative`, `get_initiative`, `link_initiative_project`, `list_initiative_updates`, `list_initiatives`, `post_initiative_update`, `unlink_initiative_project`, `update_initiative`
+|`cycles` |Cycles and their burnup. |`complete_cycle`, `create_cycle`, `cycle_burnup`, `delete_cycle`, `get_cycle`, `list_cycles`
+|`intakes` |Intake triage and promotion. |`create_intake`, `decline_intake`, `get_intake`, `list_intakes`, `mark_intake_duplicate`, `promote_intake`, `request_intake_clarification`, `respond_intake_clarification`, `resume_intake`, `snooze_intake`
+|`documents` |Documents, versions and links. |`create_artifact`, `get_artifact`, `get_artifact_version`, `link_artifact`, `list_artifacts`, `restore_artifact`, `trash_artifact`, `unlink_artifact`, `update_artifact`
+|`attachments` |Attachment uploads and downloads. |`begin_attachment`, `cancel_attachment_upload`, `complete_attachment`, `get_attachment`, `list_attachments`, `put_attachment_chunk`, `read_attachment_chunk`
+|`labels` |Labels and issue label assignments. |`archive_label`, `create_label`, `list_labels`, `set_issue_labels`, `update_label`
+|`views` |Saved issue views. |`create_view`, `delete_view`, `favorite_view`, `get_view`, `list_views`, `unfavorite_view`, `update_view`
+|`favorites` |Personal favorites and ordering. |`add_favorite`, `list_favorites`, `remove_favorite`, `reorder_favorites`
+|`skills` |Skills and their versions. |`create_skill`, `create_skill_version`, `get_skill`, `list_skills`, `set_skill_status`, `update_skill_meta`
+|`webhooks` |Webhooks and delivery history. |`create_webhook`, `delete_webhook`, `disable_webhook`, `enable_webhook`, `list_webhook_deliveries`, `list_webhooks`
+|`api-keys` |API keys and their audit history. |`create_api_key`, `list_api_key_audit`, `list_api_keys`, `revoke_api_key`
+|`ai` |AI status, runs and drafts. |`apply_agent_draft`, `get_agent_run`, `get_ai_status`, `list_agent_runs`, `list_pending_agent_runs`, `reject_agent_draft`, `reject_agent_run`, `set_agent_run_feedback`
+|`agents` |Agent members and their API keys. |`create_agent`, `create_agent_api_key`, `list_agent_api_keys`, `list_agents`, `revoke_agent_api_key`, `update_agent`
+|`personal` |Inbox, notifications and personal preferences. |`count_unread_notifications`, `delete_notifications`, `get_notification`, `get_notification_preferences`, `get_preferences`, `list_inbox`, `list_my_activity`, `list_notifications`, `mark_all_notifications_read`, `mark_notifications_read`, `mark_notifications_unread`, `set_notification_preference`, `set_preference`
+|`workspace` |Workspace, team and member management. |`create_team`, `create_workspace`, `invite_member`, `list_activity_link_options`, `list_invites`, `list_workspace_activity`, `remove_member`, `revoke_invite`, `update_member_role`, `update_team`, `update_team_appearance`, `update_workspace`
+|===
+
+==== Configuração dos clientes
+
+As chaves ficam no ambiente, nunca no arquivo versionado. Os exemplos
+selecionam issues e documentos. Use `https://cinzel.app/mcp` (instância
+hospedada) ou a URL da sua própria instância. A variável
+`CINZEL_SESSION_TOKEN` é do leitor: é a chave de agente criada na UI do
+workspace (escopo do workspace, expiração obrigatória) e não é lida pelo app.
+
+.Claude Code — `.mcp.json`
+[source,json]
+----
+{
+  "mcpServers": {
+    "cinzel": {
+      "type": "http",
+      "url": "https://cinzel.app/mcp?toolsets=issues,documents",
+      "headers": {"Authorization": "Bearer ${CINZEL_SESSION_TOKEN}"}
+    }
+  }
+}
+----
+
+.Codex — `.codex/config.toml`
+[source,toml]
+----
+[mcp_servers.cinzel]
+url = "https://cinzel.app/mcp?toolsets=issues,documents"
+bearer_token_env_var = "CINZEL_SESSION_TOKEN"
+----
+
+.pi — `.pi/mcp.json`
+[source,json]
+----
+{
+  "mcpServers": {
+    "cinzel": {
+      "url": "https://cinzel.app/mcp?toolsets=issues,documents",
+      "headers": {"Authorization": "Bearer ${CINZEL_SESSION_TOKEN}"}
+    }
+  }
+}
+----
+
+==== Tamanhos medidos
+
+O catálogo atual tem 160 ferramentas em 23 áreas (verificar em
+`src/server/mcp-tools.ts`). O payload de `tools/list` varia com a seleção e
+as descrições; para medir, conecte com um cliente e conte os bytes do
+resposta — não há medição versionada no código.

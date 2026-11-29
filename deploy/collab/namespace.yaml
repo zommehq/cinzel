@@ -1,0 +1,9 @@
+# Namespace do hub cinzel-collab.
+#
+# O hub roda fora do EdgeR (o Hocuspocus 4.7.1 precisa de Node >= 22 e o
+# EdgeR não tem WebSocket). É um namespace próprio, não compartilha
+# recursos do EdgeR.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cinzel

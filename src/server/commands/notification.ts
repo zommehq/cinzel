@@ -1,0 +1,700 @@
+import {
+  and,
+  desc,
+  eq,
+  isNull,
+  type SQL,
+  type SQLWrapper,
+  sql,
+} from "drizzle-orm"
+import { alias } from "drizzle-orm/sqlite-core"
+import type { IssueSubscriptionState } from "@/lib/issue-subscription-fields"
+import {
+  notificationActivityTypes,
+  notificationEvents,
+  notificationPreferenceKey,
+  notificationPreferenceOff,
+} from "@/lib/notification-fields"
+import {
+  activityEvent,
+  comment,
+  initiative,
+  issue,
+  issueSubscription,
+  notification,
+  project,
+  user,
+  userPreference,
+  workspaceMembership,
+} from "@/server/db/schema"
+import { NotFoundError, ValidationError } from "@/server/errors"
+import { projectActivityPayload } from "./activity-payload"
+import type { WorkspaceActor } from "./actor"
+import type { AppDatabase } from "./types"
+import { webhookFanOut } from "./webhook"
+
+export const notificationListMax = 100
+/** Ids one mark/delete call may name; matches the server-function validator. */
+export const notificationIdsMax = 100
+/**
+ * Rows kept per recipient and workspace. The fan-out prunes beyond it in the
+ * same batch (oldest first, read or not: a cap that spared unread rows would
+ * be no cap against a flood of unread ones), so an inbox can never grow past
+ * it whatever a writer does with hundreds of issues.
+ */
+export const notificationsPerUserMax = 500
+
+/**
+ * A v4 UUID minted by SQLite, one per recipient row the fan-out creates.
+ * (Same expression as `membership.ts`; hoist when a third caller appears.)
+ */
+const sqlRandomUuid = sql.raw(
+  "lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random()) % 4 + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))",
+)
+
+/** The event alias the `events` predicate of `notificationFanOut` sees. */
+export const fanOutEvent = alias(activityEvent, "e")
+
+/**
+ * User ids in the implicit S11 issue audience: assignee, creator, and
+ * comment authors. Correlated on `issueId` / `workspaceId` (an event's
+ * issue, or the issue row itself). Explicit choices (`issue_subscription`)
+ * are applied on top by `issueAudienceUserIds`.
+ */
+export function issueImplicitAudienceUserIds(ref: {
+  issueId: SQLWrapper
+  workspaceId: SQLWrapper
+}): SQL {
+  return sql`select i.assigneeUserId as userId from ${issue} as i where i.id = ${ref.issueId} and i.workspaceId = ${ref.workspaceId} union select i.createdByUserId from ${issue} as i where i.id = ${ref.issueId} and i.workspaceId = ${ref.workspaceId} union select c.authorUserId from ${comment} as c where c.issueId = ${ref.issueId} and c.workspaceId = ${ref.workspaceId}`
+}
+
+/** User ids that stored `state` for the issue (DJA-442). */
+export function issueSubscriptionUserIds(
+  ref: { issueId: SQLWrapper; workspaceId: SQLWrapper },
+  state: IssueSubscriptionState,
+): SQL {
+  return sql`select s.userId from ${issueSubscription} as s where s.issueId = ${ref.issueId} and s.workspaceId = ${ref.workspaceId} and s.state = ${state}`
+}
+
+/**
+ * User ids in the effective issue audience (DJA-442): the implicit one
+ * (`issueImplicitAudienceUserIds`) plus whoever is `watching`, minus
+ * whoever is `ignoring` (silencing wins over every implicit link). Callers
+ * still filter by current membership and drop the actor. Project leads
+ * and initiative owners are not in this set — fan-out adds those only for
+ * project and initiative events.
+ *
+ * The silenced set is removed by one `except` over the whole union, so it
+ * is read once per issue. A `not in` correlated with each audience row read
+ * the issue's subscriptions again for every row: work grew with watchers².
+ * The compound sits in a derived table, so a caller that appends `union …`
+ * does not fall under the `except`.
+ */
+export function issueAudienceUserIds(ref: {
+  issueId: SQLWrapper
+  workspaceId: SQLWrapper
+}): SQL {
+  return sql`select a.userId from (
+    ${issueImplicitAudienceUserIds(ref)}
+    union ${issueSubscriptionUserIds(ref, "watching")}
+    except ${issueSubscriptionUserIds(ref, "ignoring")}
+  ) as a where a.userId is not null`
+}
+
+/**
+ * Lead of the project identified by `projectId` in `workspaceId`. Fan-out
+ * passes the project event's target; the subscribed filter passes the
+ * issue's own `projectId` (BR-PAR-036). A null id matches nothing.
+ */
+export function issueProjectLeadUserIds(ref: {
+  projectId: SQLWrapper
+  workspaceId: SQLWrapper
+}): SQL {
+  return sql`select p.leadUserId from ${project} as p where p.id = ${ref.projectId} and p.workspaceId = ${ref.workspaceId}`
+}
+
+/**
+ * The statements that turn a set of activity events into inbox rows, meant
+ * to sit in the same batch as the events (after them, and after the change
+ * they describe, so the recipients are read from the state the batch
+ * leaves). `events` selects the batch's own rows of `activity_event` (alias
+ * `e`): one id for a claim, or a correlated predicate for a mass write.
+ *
+ * One `INSERT … SELECT` joining those events with the current membership:
+ * recipients are the issue's effective audience (`issueAudienceUserIds`:
+ * its assignee, its creator, everyone who commented on it and whoever
+ * watches it, minus whoever silenced it), the lead of the project of a project event, or the owner
+ * of the initiative of an initiative event, minus the actor, and only while
+ * they are still members. A recipient who stored
+ * `notification.<event> = "off"` for that activity type
+ * (`notificationActivityTypes`) is left out; no row means on, and types
+ * outside the map still notify. That check is a `not exists` inside this
+ * insert, so the batch stays two statements. Mention events never go
+ * through here (`mentionFanOut` owns their recipients), and a member whose
+ * mention of the same write already landed is skipped (`notMentionedBy`).
+ * Membership is unique per
+ * user, so rows are deduplicated by construction; the `(activityEventId,
+ * userId)` index keeps that true whatever wrote them. Nothing lands for an
+ * event that did not (a lost claim). The second statement enforces
+ * `notificationsPerUserMax` for exactly the recipients this batch touched.
+ *
+ * The third statement queues the workspace's webhook deliveries for the
+ * same events (`webhookFanOut`), so every emitter that notifies also feeds
+ * the webhook outbox in its own transaction. Spread `statements` (all
+ * three, in order) rather than picking fields, so a new emitter cannot
+ * forget one.
+ */
+export function notificationFanOut(
+  db: AppDatabase,
+  input: {
+    actor: Pick<WorkspaceActor, "userId" | "workspaceId">
+    events: SQL
+    now: Date
+  },
+) {
+  const workspaceId = input.actor.workspaceId
+  const recipients = sql`${workspaceMembership.userId} in (
+    ${issueAudienceUserIds({
+      issueId: fanOutEvent.issueId,
+      workspaceId: fanOutEvent.workspaceId,
+    })}
+    union select p.leadUserId from ${project} as p
+      where ${fanOutEvent.targetType} = 'project' and p.id = ${fanOutEvent.targetId} and p.workspaceId = ${fanOutEvent.workspaceId}
+    union select ini.ownerUserId from ${initiative} as ini
+      where ${fanOutEvent.targetType} = 'initiative' and ini.id = ${fanOutEvent.targetId} and ini.workspaceId = ${fanOutEvent.workspaceId}
+  )`
+  // Column order follows the table definition (`insert().select()` maps positionally).
+  const insert = db.insert(notification).select(
+    sql`select ${fanOutEvent.id}, ${input.now.getTime()}, ${sqlRandomUuid}, ${fanOutEvent.issueId}, null, ${workspaceMembership.userId}, ${fanOutEvent.workspaceId}
+      from ${activityEvent} as ${fanOutEvent}
+      join ${workspaceMembership} on ${workspaceMembership.workspaceId} = ${fanOutEvent.workspaceId}
+      where ${fanOutEvent.workspaceId} = ${workspaceId}
+        and (${input.events})
+        and ${fanOutEvent.type} <> ${mentionActivityType}
+        and ${workspaceMembership.userId} <> ${input.actor.userId}
+        and ${recipients}
+        and ${notMentionedBy(fanOutEvent)}
+        and ${preferenceNotOff()}`,
+  )
+  const prune = pruneRecipients(db, workspaceId, input.events)
+  const webhooks = webhookFanOut(db, {
+    events: input.events,
+    now: input.now,
+    workspaceId,
+  })
+  return {
+    insert,
+    prune,
+    /** Inbox insert, inbox prune and webhook outbox, in batch order. */
+    statements: [insert, prune, webhooks] as const,
+    webhooks,
+  }
+}
+
+/** Activity type of a mention (DJA-441); its inbox rows come from `mentionFanOut`. */
+export const mentionActivityType = "issue.mentioned"
+
+/** Activity types whose audience a mention of the same write replaces. */
+const mentionSourceTypes = ["issue.commented", "issue.description_changed"]
+
+/**
+ * The recipient did not already get the mention of the same write: a
+ * mention event points at the event of its write through
+ * `payload.sourceEventId`, and its inbox rows land earlier in the batch
+ * (`mentionFanOut`), so one comment or description change gives a
+ * mentioned member of the audience the mention instead of the plain
+ * event. A mention the recipient's preference cut leaves no row, and the
+ * plain event then still reaches them.
+ */
+function notMentionedBy(event: typeof fanOutEvent): SQL {
+  return sql`(${event.type} not in (${sql.join(
+    mentionSourceTypes.map((type) => sql`${type}`),
+    sql`, `,
+  )}) or not exists (
+    select 1 from ${notification} as mn
+    join ${activityEvent} as me on me.id = mn.activityEventId
+    where mn.workspaceId = ${event.workspaceId}
+      and mn.userId = ${workspaceMembership.userId}
+      and me.type = ${mentionActivityType}
+      and me.issueId = ${event.issueId}
+      and json_extract(me.payload, '$.sourceEventId') = ${event.id}
+  ))`
+}
+
+/** The recipient has not stored `notification.<event> = "off"` for the event's type. */
+function preferenceNotOff(): SQL {
+  return sql`not exists (
+    select 1 from ${userPreference}
+    where ${userPreference.userId} = ${workspaceMembership.userId}
+      and ${userPreference.workspaceId} = ${fanOutEvent.workspaceId}
+      and ${userPreference.value} = ${notificationPreferenceOff}
+      and ${userPreference.key} = ${notificationPreferenceKeySql()}
+  )`
+}
+
+/**
+ * Newest `notificationsPerUserMax` per (workspace, recipient) survive; only
+ * the recipients of `events` are ranked, so the cost follows the fan-out.
+ */
+function pruneRecipients(db: AppDatabase, workspaceId: string, events: SQL) {
+  return db.delete(notification).where(
+    sql`${notification.id} in (
+      select ranked.id from (
+        select n.id, row_number() over (
+          partition by n.userId order by n.createdAt desc, n.rowid desc
+        ) as rank
+        from ${notification} as n
+        where n.workspaceId = ${workspaceId} and n.userId in (
+          select r.userId from ${notification} as r
+          join ${activityEvent} as ${fanOutEvent} on ${fanOutEvent.id} = r.activityEventId
+          where r.workspaceId = ${workspaceId} and (${events})
+        )
+      ) as ranked where ranked.rank > ${notificationsPerUserMax}
+    )`,
+  )
+}
+
+/**
+ * The members one mention write notifies, as a `select userId`: the
+ * `candidates` that are members of the workspace when the batch runs,
+ * minus the actor, anyone who turned `notification.mentioned` off, and
+ * anyone an earlier `issue.mentioned` of the same source already lists in
+ * its `userIds` (DJA-441: one notification per person and per comment or
+ * description, whatever the edits). The source is the comment (its id) or
+ * the issue description (the issue id). Read inside the write's batch, so
+ * of two concurrent writes the later one sees the earlier one's event; the
+ * inbox rows play no part (they can be read, deleted or pruned).
+ */
+export function mentionRecipients(input: {
+  actor: Pick<WorkspaceActor, "userId" | "workspaceId">
+  candidates: readonly string[]
+  issueId: string
+  source: "comment" | "description"
+  sourceId: string
+}): SQL {
+  const workspaceId = input.actor.workspaceId
+  return sql`select mm.userId from ${workspaceMembership} as mm
+    where mm.workspaceId = ${workspaceId}
+      and mm.userId <> ${input.actor.userId}
+      and mm.userId in (select value from json_each(${JSON.stringify(input.candidates)}))
+      and not exists (
+        select 1 from ${userPreference} as up
+        where up.userId = mm.userId
+          and up.workspaceId = ${workspaceId}
+          and up.value = ${notificationPreferenceOff}
+          and up.key = ${notificationPreferenceKey("mentioned")}
+      )
+      and not exists (
+        select 1 from ${activityEvent} as pe
+        where pe.workspaceId = ${workspaceId}
+          and pe.issueId = ${input.issueId}
+          and pe.type = ${mentionActivityType}
+          and json_extract(pe.payload, '$.source') = ${input.source}
+          and json_extract(pe.payload, '$.sourceId') = ${input.sourceId}
+          and ${listsUser(sql`pe.payload`, sql`mm.userId`)}
+      )`
+}
+
+/** The mention event `payload` lists `userId` in its `userIds` (comma-separated). */
+function listsUser(payload: SQL, userId: SQLWrapper): SQL {
+  return sql`instr(',' || coalesce(json_extract(${payload}, '$.userIds'), '') || ',', ',' || ${userId} || ',') > 0`
+}
+
+/**
+ * The inbox rows of one `issue.mentioned` event, for the batch that writes
+ * it (after the event, before the fan-out of the write's own event, so
+ * `notMentionedBy` sees them). Recipients are the event's own
+ * `payload.userIds` (`mentionRecipients` chose them in the same batch)
+ * that are still members, minus the actor and anyone who turned
+ * `notification.mentioned` off. The issue's audience is not involved: a
+ * mention reaches a member who does not follow the card, and one who
+ * silenced it (DJA-442: like GitHub, a direct mention still arrives). Nothing lands
+ * when the event did not (a lost claim, or nobody left to notify). The
+ * second statement is the retention prune.
+ */
+export function mentionFanOut(
+  db: AppDatabase,
+  input: {
+    actor: Pick<WorkspaceActor, "userId" | "workspaceId">
+    eventId: string
+    now: Date
+  },
+) {
+  const workspaceId = input.actor.workspaceId
+  const events = eq(fanOutEvent.id, input.eventId)
+  const insert = db.insert(notification).select(
+    sql`select ${fanOutEvent.id}, ${input.now.getTime()}, ${sqlRandomUuid}, ${fanOutEvent.issueId}, null, ${workspaceMembership.userId}, ${fanOutEvent.workspaceId}
+      from ${activityEvent} as ${fanOutEvent}
+      join ${workspaceMembership} on ${workspaceMembership.workspaceId} = ${fanOutEvent.workspaceId}
+      where ${fanOutEvent.workspaceId} = ${workspaceId}
+        and ${events}
+        and ${fanOutEvent.type} = ${mentionActivityType}
+        and ${workspaceMembership.userId} <> ${input.actor.userId}
+        and ${listsUser(sql`${fanOutEvent.payload}`, workspaceMembership.userId)}
+        and ${preferenceNotOff()}`,
+  )
+  return {
+    insert,
+    /** Inbox insert and retention prune, in batch order. */
+    statements: [insert, pruneRecipients(db, workspaceId, events)] as const,
+  }
+}
+
+/**
+ * `notification.<event>` for a gated activity type, else null. A null key
+ * matches no preference row, so the recipient is kept.
+ */
+function notificationPreferenceKeySql(): SQL {
+  const branches: SQL[] = []
+  for (const event of notificationEvents) {
+    for (const activityType of notificationActivityTypes[event]) {
+      branches.push(
+        sql`when ${activityType} then ${notificationPreferenceKey(event)}`,
+      )
+    }
+  }
+  return sql`(case ${fanOutEvent.type} ${sql.join(branches, sql` `)} else null end)`
+}
+
+/** `notificationFanOut` for one event known by id. */
+export function notificationFanOutForEvent(
+  db: AppDatabase,
+  input: {
+    actor: Pick<WorkspaceActor, "userId" | "workspaceId">
+    eventId: string
+    now: Date
+  },
+) {
+  return notificationFanOut(db, {
+    actor: input.actor,
+    events: eq(fanOutEvent.id, input.eventId),
+    now: input.now,
+  })
+}
+
+export type NotificationView = {
+  actor: {
+    id: string
+    image: string | null
+    kind: "human" | "agent"
+    name: string
+  } | null
+  createdAt: Date
+  event: { createdAt: Date; id: string; payload: string; type: string }
+  id: string
+  issue: { id: string; key: string; title: string } | null
+  project: { id: string; name: string } | null
+  readAt: Date | null
+}
+
+/** Where the previous page ended: the last row's `createdAt` (ms) and `id`. */
+export type NotificationCursor = { createdAt: number; id: string }
+
+export type NotificationPage = {
+  items: NotificationView[]
+  /** Pass back as `before` for the next page; `null` when this was the last. */
+  nextCursor: NotificationCursor | null
+}
+
+/**
+ * One page of the actor's inbox in this workspace, newest first, in one
+ * statement: the event (actor, type, payload), the issue or the project it
+ * is about. Every join repeats the workspace so a row can never surface
+ * another tenant's record through a dangling id. Pages are keyset-based on
+ * `(createdAt, id)` — the same key the ordering uses — so a row read,
+ * marked or deleted between two pages never shifts the next one, and a
+ * cursor whose row is gone still resolves. Every retained row is reachable:
+ * the retention cap (`notificationsPerUserMax`) is above the page size on
+ * purpose, and `countUnread` counts what the pages will eventually show.
+ */
+export async function listNotifications(
+  db: AppDatabase,
+  actor: WorkspaceActor,
+  options: {
+    before?: NotificationCursor
+    limit?: number
+    unreadOnly?: boolean
+  } = {},
+): Promise<NotificationPage> {
+  const limit = Math.min(
+    Math.max(1, Math.trunc(options.limit ?? notificationListMax)),
+    notificationListMax,
+  )
+  const rows = await notificationRows(db)
+    .where(
+      and(
+        eq(notification.userId, actor.userId),
+        eq(notification.workspaceId, actor.workspaceId),
+        options.unreadOnly ? isNull(notification.readAt) : undefined,
+        options.before
+          ? sql`(${notification.createdAt} < ${options.before.createdAt} or (${notification.createdAt} = ${options.before.createdAt} and ${notification.id} < ${options.before.id}))`
+          : undefined,
+      ),
+    )
+    // `id` breaks same-millisecond ties: a total order the cursor can name.
+    .orderBy(desc(notification.createdAt), desc(notification.id))
+    // One row past the page tells whether another page exists.
+    .limit(limit + 1)
+  const hasMore = rows.length > limit
+  const pageRows = rows.slice(0, limit)
+  const last = pageRows.at(-1)
+  return {
+    items: pageRows.map(toView),
+    nextCursor:
+      hasMore && last
+        ? { createdAt: last.createdAt.getTime(), id: last.id }
+        : null,
+  }
+}
+
+/**
+ * One notification by id, in the same shape as a list row. Only the
+ * actor's own row in the active workspace resolves; anything else (another
+ * user's, another workspace's, deleted) is "not found", like the mark and
+ * delete commands answer for a foreign id.
+ */
+export async function getNotification(
+  db: AppDatabase,
+  actor: WorkspaceActor,
+  input: { id: string },
+): Promise<NotificationView> {
+  const [row] = await notificationRows(db)
+    .where(
+      and(
+        eq(notification.id, input.id),
+        eq(notification.userId, actor.userId),
+        eq(notification.workspaceId, actor.workspaceId),
+      ),
+    )
+    .limit(1)
+  if (!row) throw new NotFoundError("errors.notification.notFound")
+  return toView(row)
+}
+
+/** The joined select every inbox read shares; callers add `where`/`limit`. */
+function notificationRows(db: AppDatabase) {
+  return db
+    .select({
+      actorId: user.id,
+      actorImage: user.image,
+      actorKind: user.kind,
+      actorName: user.name,
+      createdAt: notification.createdAt,
+      eventCreatedAt: activityEvent.createdAt,
+      eventId: activityEvent.id,
+      id: notification.id,
+      issueId: issue.id,
+      issueKey: issue.key,
+      issueTitle: issue.title,
+      // The event stays, but a trashed issue must not hand its title to the
+      // inbox: `toView` drops the issue reference when this is set.
+      issueDeletedAt: issue.deletedAt,
+      payload: activityEvent.payload,
+      projectId: project.id,
+      projectName: project.name,
+      readAt: notification.readAt,
+      type: activityEvent.type,
+    })
+    .from(notification)
+    .innerJoin(
+      activityEvent,
+      and(
+        eq(activityEvent.id, notification.activityEventId),
+        eq(activityEvent.workspaceId, notification.workspaceId),
+      ),
+    )
+    .leftJoin(user, eq(user.id, activityEvent.actorUserId))
+    .leftJoin(
+      issue,
+      and(
+        eq(issue.id, notification.issueId),
+        eq(issue.workspaceId, notification.workspaceId),
+      ),
+    )
+    .leftJoin(
+      project,
+      and(
+        eq(activityEvent.targetType, "project"),
+        eq(project.id, activityEvent.targetId),
+        eq(project.workspaceId, notification.workspaceId),
+      ),
+    )
+}
+
+function toView(row: {
+  actorId: string | null
+  actorImage: string | null
+  actorKind: "human" | "agent" | null
+  actorName: string | null
+  createdAt: Date
+  eventCreatedAt: Date
+  eventId: string
+  id: string
+  issueDeletedAt: Date | null
+  issueId: string | null
+  issueKey: string | null
+  issueTitle: string | null
+  payload: string
+  projectId: string | null
+  projectName: string | null
+  readAt: Date | null
+  type: string
+}): NotificationView {
+  return {
+    actor: row.actorId
+      ? {
+          id: row.actorId,
+          image: row.actorImage,
+          kind: row.actorKind ?? "human",
+          name: row.actorName ?? "",
+        }
+      : null,
+    createdAt: row.createdAt,
+    event: {
+      createdAt: row.eventCreatedAt,
+      id: row.eventId,
+      payload: JSON.stringify(projectActivityPayload(row.type, row.payload)),
+      type: row.type,
+    },
+    id: row.id,
+    // The issue reference is hidden for a trashed issue (the event and its
+    // wording remain); the same shape a workspace-level event already has.
+    issue:
+      row.issueId &&
+      row.issueDeletedAt === null &&
+      row.issueKey !== null &&
+      row.issueTitle !== null
+        ? { id: row.issueId, key: row.issueKey, title: row.issueTitle }
+        : null,
+    project:
+      row.projectId && row.projectName !== null
+        ? { id: row.projectId, name: row.projectName }
+        : null,
+    readAt: row.readAt,
+  }
+}
+
+/** Deduplicated; more than `notificationIdsMax` distinct ids is refused, never cut. */
+function uniqueIds(ids: readonly string[]) {
+  const unique = [...new Set(ids)]
+  if (unique.length > notificationIdsMax) {
+    throw new ValidationError("errors.notification.tooManyIds")
+  }
+  return unique
+}
+
+/**
+ * The actor's own rows among `ids`, and only when every id is one of them:
+ * the count subquery makes the write all-or-nothing in one statement, so a
+ * foreign (or already deleted) id leaves the others untouched and the
+ * caller reports "not found" from the short result. The ids travel as one
+ * JSON array bound once (`json_each`), so the statement stays at a handful
+ * of bound parameters whatever the batch size.
+ */
+function ownRows(actor: WorkspaceActor, ids: string[]) {
+  const list = JSON.stringify(ids)
+  return sql`${notification.id} in (select value from json_each(${list}))
+    and ${notification.userId} = ${actor.userId}
+    and ${notification.workspaceId} = ${actor.workspaceId}
+    and (select count(*) from ${notification} as n
+      where n.id in (select value from json_each(${list}))
+        and n.userId = ${actor.userId}
+        and n.workspaceId = ${actor.workspaceId}) = ${ids.length}`
+}
+
+/**
+ * Marks the named rows read (already-read rows keep their first `readAt`).
+ * Any id that is not one of the actor's own is "not found" and nothing is
+ * written (`ownRows`).
+ */
+export async function markNotificationsRead(
+  db: AppDatabase,
+  input: { actor: WorkspaceActor; ids: readonly string[]; now?: Date },
+) {
+  const ids = uniqueIds(input.ids)
+  if (ids.length === 0) return { ids: [] as string[] }
+  const now = input.now ?? new Date()
+  const updated = await db
+    .update(notification)
+    .set({ readAt: sql`coalesce(${notification.readAt}, ${now.getTime()})` })
+    .where(ownRows(input.actor, ids))
+    .returning({ id: notification.id })
+  if (updated.length !== ids.length) {
+    throw new NotFoundError("errors.notification.notFound")
+  }
+  return { ids: updated.map((row) => row.id) }
+}
+
+export async function markNotificationsUnread(
+  db: AppDatabase,
+  input: { actor: WorkspaceActor; ids: readonly string[] },
+) {
+  const ids = uniqueIds(input.ids)
+  if (ids.length === 0) return { ids: [] as string[] }
+  const updated = await db
+    .update(notification)
+    .set({ readAt: null })
+    .where(ownRows(input.actor, ids))
+    .returning({ id: notification.id })
+  if (updated.length !== ids.length) {
+    throw new NotFoundError("errors.notification.notFound")
+  }
+  return { ids: updated.map((row) => row.id) }
+}
+
+/** Every unread row of the actor in this workspace; returns how many moved. */
+export async function markAllRead(
+  db: AppDatabase,
+  input: { actor: WorkspaceActor; now?: Date },
+) {
+  const now = input.now ?? new Date()
+  const updated = await db
+    .update(notification)
+    .set({ readAt: now })
+    .where(
+      and(
+        eq(notification.userId, input.actor.userId),
+        eq(notification.workspaceId, input.actor.workspaceId),
+        isNull(notification.readAt),
+      ),
+    )
+    .returning({ id: notification.id })
+  return { count: updated.length }
+}
+
+/**
+ * Removes the rows from the inbox. A hard delete, not a `hiddenAt` flag: the
+ * notification is a personal pointer whose audit record is the event it
+ * points at (which stays), and without a hidden state every read and the
+ * unread badge remain a single predicate on `(userId, readAt)`. Deleting is
+ * implicitly "read": the row no longer counts anywhere.
+ */
+export async function deleteNotifications(
+  db: AppDatabase,
+  input: { actor: WorkspaceActor; ids: readonly string[] },
+) {
+  const ids = uniqueIds(input.ids)
+  if (ids.length === 0) return { ids: [] as string[] }
+  const deleted = await db
+    .delete(notification)
+    .where(ownRows(input.actor, ids))
+    .returning({ id: notification.id })
+  if (deleted.length !== ids.length) {
+    throw new NotFoundError("errors.notification.notFound")
+  }
+  return { ids: deleted.map((row) => row.id) }
+}
+
+export async function countUnread(db: AppDatabase, actor: WorkspaceActor) {
+  const [row] = await db
+    .select({ count: sql<number>`count(*)`.mapWith(Number) })
+    .from(notification)
+    .where(
+      and(
+        eq(notification.userId, actor.userId),
+        eq(notification.workspaceId, actor.workspaceId),
+        isNull(notification.readAt),
+      ),
+    )
+  return row?.count ?? 0
+}

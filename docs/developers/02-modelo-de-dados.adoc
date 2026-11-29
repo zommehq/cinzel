@@ -1,0 +1,531 @@
+[#eng-modelo-dados]
+=== Modelo de dados
+
+Persistência: *SQLite* é o system of record. O schema vivo é
+`src/server/db/schema.ts` (Drizzle, dialeto SQLite — `sqliteTable`); as
+migrations são `drizzle/*.sql`, o mesmo conjunto para os dois alvos libSQL (arquivo e HTTP). IDs são
+UUID (`crypto.randomUUID()`, `src/server/db/id.ts`). Horários são `integer`
+em epoch-milissegundos (`mode: "timestamp_ms"`); datas civis são texto
+`YYYY-MM-DD` (`project.targetDate`/`startDate`, `issue.dueDate`,
+`cycle.startDate`/`endDate`).
+
+Regras transversais:
+
+* *Isolamento por workspace* — quase toda tabela carrega `workspaceId` com
+  `ON DELETE CASCADE` e os comandos sempre filtram por `actor.workspaceId`;
+  entidades que não podem atravessar workspace usam FK composta
+  `(childId, workspaceId)` (`milestone`, `cycle`, `intake`) ou FK simples +
+  verificação no comando (`issue.milestoneId`, `issue.cycleId`).
+* *Transações* — escritas atômicas passam por `runAtomic`
+  (`src/server/db/transaction.ts`); uma transação por batch.
+* *Append-only* — `activity_event` (triggers de `drizzle/0025`),
+  `api_key_audit_event` (triggers de `drizzle/0026`), `project_update` e
+  `initiative_update` (sem caminho de edição/exclusão nos comandos).
+
+==== Domínio: autenticação (Better Auth)
+
+Tabelas criadas pelas migrations 0000/0001/0017; nomes e colunas vêm do
+adapter do Better Auth e do plugin `api-key` — não renomear
+(comentário em `src/server/db/schema.ts`).
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `user`
+| Contas do Better Auth; `banned`/`banExpires`/`banReason`; `email` única
+
+| `session`
+| Sessão com `token` único; FK → `user` com `ON DELETE CASCADE`
+
+| `account`
+| Credenciais por provider; `issuer` (default `local:credential`, 0001);
+  unique `(issuer, accountId)`
+
+| `verification`
+| OTPs do plugin; o plugin *apaga* a linha para e-mail desconhecido
+  (não-enumeration), por isso o throttle de envio vive em
+  `otp_send_throttle`
+
+| `otp_send_throttle`
+| Uma linha por e-mail normalizado: `day` (UTC), `dayCount`,
+  `lastSentAt`; claim atômico (ver <<eng-seguranca>>); invites usam o
+  namespace `invite:<email>` na mesma tabela
+
+| `rate_limit`
+| Storage do rate limit por IP do Better Auth (`storage: "database"`);
+  unique `key`
+|===
+
+==== Domínio: workspace, membership e convites
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `workspace`
+| `name`, `description`
+
+| `workspace_membership`
+| `role` ∈ `owner` \| `admin` \| `member` (`src/lib/roles.ts`);
+  unique `(workspaceId, userId)`; copia o `email` do usuário
+
+| `workspace_invite`
+| Convite por e-mail (guardado lower-case); `role` só `admin` ou `member`
+  (ownership nunca vem por convite); aceito automaticamente quando o usuário
+  de e-mail verificado carrega a sessão; unique parcial
+  `(workspaceId, email)` apenas enquanto pendente
+  (`acceptedAt IS NULL AND revokedAt IS NULL`); linha é o rastro de auditoria
+|===
+
+==== Team
+
+`team` (0000, aparência em 0010): `key` única por workspace; `color`
+(paleta `avatar-*`) e `icon` (ícone vendored) — o default `''` do `color` é o
+marcador de backfill da 0010 (FNV-1a sobre o id), lido como a cor
+determinística; `issueSequence` e `cycleSequence` numeram issues e ciclos
+por team (bump no mesmo batch do insert).
+
+==== Intake (triagem)
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `intake` (0020–0023)
+| Item de triagem por team; `status` ∈ `open` \| `needs_info` \| `snoozed` \|
+  `declined` \| `duplicate` \| `promoted` (`src/lib/intake-fields.ts`);
+  `origin` ∈ `human` \| `ai_agent` com `CHECK` que exige
+  `sourceAgentDraftId` nulo/presente conforme a origem (0023, unique);
+  FK composta `(teamId, workspaceId)`
+
+| `intake_clarification` / `intake_clarification_response` (0021)
+| Pergunta de esclarecimento e resposta (unique por question); histórico
+  ordenado por `(workspaceId, intakeId, createdAt, id)`
+
+| `intake_promotion` (0022)
+| PK `intakeId`; `targetType` ∈ `initiative` \| `project` \| `milestone` \|
+  `issue`; unique `(targetType, targetId)` — a promoção é 1:1
+|===
+
+==== Initiative
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `initiative` (0011)
+| Objetivo estratégico do workspace; `status` ∈ `planned` \| `active` \|
+  `completed` (sem `canceled`); `priority` usa o enum de issue;
+  `health`/`lastUpdateAt` copiam o último update (como `project`)
+
+| `initiative_project` (0011)
+| Vínculo manual; PK composta `(initiativeId, projectId)`; `projectId`
+  única — um projeto pertence a no máximo uma initiative
+
+| `initiative_update` (0011)
+| Relatório append-only (`health` + narrativa); sem caminho de edição/
+  exclusão
+|===
+
+==== Project
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `project` (0002; prioridade/datas em 0014)
+| Unidade de entrega: `leadUserId`, `primaryTeamId`, `priority` (enum de
+  issue), `status` (default `planned`), `targetDate`/`startDate` civis
+  (start ≤ target, validado no comando), `health`/`lastUpdateAt` (cópia do
+  último `project_update`; estado derivado por `healthState` em
+  `src/lib/project-fields.ts`); unique `(id, workspaceId)` — pai da FK
+  composta de `milestone`
+
+| `project_update` (0008)
+| Append-only; um `health` + `body` por postagem; o projeto atualiza a cópia
+  no mesmo batch
+|===
+
+==== Milestone
+
+`milestone` (0012): fase dentro de um projeto; FK composta
+`(projectId, workspaceId)`; `position` (ordem manual; unique
+`(projectId, position)`); `completedAt` é o único fato de conclusão
+("current" é a primeira linha aberta por position, não armazenado).
+
+==== Cycle
+
+`cycle` (0007): container semanal por team; FK composta
+`(teamId, workspaceId)`; `number` sequencial por team (lido de
+`team.cycleSequence` no batch do insert; unique `(teamId, number)`);
+datas civis; ciclos de uma team não se sobrepõem — a guarda é no batch de
+escrita, não por índice (SQLite não tem exclusão de intervalo);
+`completedAt` fecha o ciclo; os outros estados derivam das datas
+(`src/lib/cycle-fields.ts`).
+
+==== Issue + labels + relações + comentários
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `issue` (0000; propriedades 0006/0007/0012; ciclo de vida 0027)
+| `key` única por workspace; `status` ∈ `backlog` \| `todo` \| `in_progress`
+  \| `done` \| `canceled`, `priority` ∈ `urgent` \| `high` \| `medium` \| `low`
+  \| `none`, `kind` ∈ `story` \| `task` \| `bug` \| `chore` \| `spike`
+  (`src/lib/issue-fields.ts`); `estimate` inteiro 0–100; `parentId`
+  (sub-issues podem cruzar teams; ciclo/auto-referência recusados no
+  comando); `projectId`/`milestoneId`/`cycleId` com verificação de
+  workspace/project no comando; ciclo de vida 0027:
+  `archivedAt` (arquivo: sai das views e listas padrão — opt-in
+  `archived=true` / “Mostrar arquivadas” — mas segue contando em project,
+  milestone, ciclo e progresso; sai da busca; rejeitado em issue trashed)
+  e `deletedAt` + `deletedByUserId` (lixeira: sai de todas as listas, das
+  contagens de project/milestone/ciclo, do progresso e da busca; eventos
+  permanecem no histórico de atividade; sem exclusão permanente, restaurável
+  por `restoreIssue`); `deleteIssue`/`restoreIssue`/`archiveIssue`/
+  `unarchiveIssue` em `src/server/commands/issue.ts`; indexados em
+  `(workspaceId, deletedAt, archivedAt)`
+
+| `label` (0006)
+| Por workspace; unique `(workspaceId, lower(name))`; `color` (8 tokens
+  nomeados); `archivedAt` tira do picker, mantém nos issues
+
+| `issue_label` (0006)
+| PK `(issueId, labelId)`; limite 20 por issue (`issueLabelsMax`)
+
+| `issue_relation` (0006)
+| Direcionada, armazenada uma vez: `issueId` blocks/related/duplicate
+  `relatedIssueId`; unique `(issueId, relatedIssueId, type)`; "blocked by"
+  é a busca inversa sobre `relatedIssueId`, nunca uma segunda linha
+
+| `comment` (0000; edição/exclusão 0027)
+| `updatedAt` preenchido só quando houve edição (null = nunca editado);
+  edição é do autor e só com membership viva (senão
+  `errors.comment.notAuthor`; corpo idêntico é no-op); `deletedAt` preserva
+  o lugar na thread com o corpo *esvaziado do banco* (deletar já deletado
+  é no-op); exclusão é do autor ou de owner/admin do workspace; ambos
+  recusados em issue trashed (`errors.issue.deleted`) — detalhes em
+  <<eng-seguranca>>
+|===
+
+==== Activity
+
+`activity_event` (0000; índices 0003/0005/0013/0016): feed append-only de
+escrevimentos do workspace.
+
+* `actorKind` ∈ `human` | `ai_agent` (com `actorCredentialId` = id da chave
+  quando é agente) — como a IA escreve pelos mesmos comandos, a auditoria é
+  o único lugar que distingue os dois.
+* `type` + `targetType`/`targetId` descrevem o evento; payloads por tipo
+  projetados e validados em `src/server/commands/activity-payload.ts`.
+* *Append-only por triggers* (`drizzle/0025`): `activity_event_no_delete`,
+  `activity_event_no_reinsert` (insert com id existente) e
+  `activity_event_no_update` (rejeita mudança das colunas protegidas).
+  O Drizzle não modela triggers; o comentário da tabela manda atualizar o
+  `WHEN` do `no_update` ao adicionar coluna.
+
+==== Notification
+
+`notification` (0009): uma linha por `(evento, destinatário)` — unique
+`(activityEventId, userId)`; destinatários resolvidos em SQL da membership
+atual no mesmo batch do evento (`notificationFanOut`,
+`src/server/commands/notification.ts`), sem auto-notificação do ator;
+`readAt` é o único estado ("excluir" remove a linha; o evento permanece);
+retenção de no máximo `notificationsPerUserMax` = 500 linhas por
+`(workspace, userId)`, aparada pelo próprio fan-out.
+
+==== Views
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `view` (0009)
+| Query salva de issues (JSON `issueQuerySchema` em `query`);
+  `visibility` ∈ `personal` \| `team` \| `workspace` (`teamId` só quando
+  `team`); dono ou admin do workspace edita/remove
+
+| `view_favorite` (0009)
+| PK `(userId, viewId)`
+|===
+
+==== Preferences
+
+`user_preference` (0010): estado de UI por usuário dentro de um workspace
+(seções da sidebar recolhidas, aba escolhida); PK
+`(userId, workspaceId, key)`; chave em catálogo fechado
+(`src/lib/preference-fields.ts`); valores serializados, validados no comando;
+sempre lido/escrito para o próprio ator (sem trilha de atividade).
+
+==== Artifacts (documentos)
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `artifact` (0018; tombstone 0024)
+| Documento com `bodyMarkdown` + `fieldsJson`; `kind`/`status` em
+  `src/lib/artifact-fields.ts`; `currentVersion`; `sourceTemplate`/
+  `templateVersion` (origem gerada por skill); `deletedAt`/
+  `deletedByUserId` = trash restaurável (0024, índice
+  `(workspaceId, deletedAt, updatedAt)`)
+
+| `artifact_version` (0018)
+| Snapshot imutável por versão (unique `(artifactId, version)`); grava
+  `actorKind`/`actorCredentialId` — quem escreveu cada versão
+
+| `artifact_link` (0018)
+| Vínculo do documento a targets internos ou URL; unique
+  `(artifactId, targetType, targetKey)`; a URL é guardada *depois* do
+  masking (`src/lib/url-redaction.ts`) para segredos não ficarem em
+  registros duráveis
+|===
+
+==== Agent runs, eventos e drafts
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `agent_run` (0019)
+| Run auditado: prompt, provider/modelo, `status` ∈ `running` \|
+  `completed` \| `failed` \| `cancelled`, `reviewStatus` ∈ `pending` \|
+  `reviewed`, tokens, `errorKey`, feedback humano; `contextType` ∈
+  `none` \| `project` \| `issue` \| `artifact` \| `initiative`
+  (`src/lib/agent-fields.ts`)
+
+| `agent_run_event` (0019)
+| Eventos ordenados (`seq` unique por run) com o stream *redacionado*
+  (`redactForAudit`, ver <<eng-seguranca>>); `type` ∈ `tool_call` \|
+  `tool_result` \| `text` \| `error`
+
+| `agent_draft` (0019)
+| Muda a geração da decisão: `kind` ∈ `artifact.create` \|
+  `artifact.update` \| `intake.create` \| `issue.create`; `status` ∈
+  `pending` \| `applying` \| `applied` \| `rejected` (CAS `pending → applying`
+  no apply, `src/server/commands/agent-draft.ts`); `edited` marca payload
+  editado por humano antes do apply; no máximo 5 drafts por run
+
+| `agent_run_skill` (0019)
+| PK `(runId, skillVersionId)` + `position`: as versões exatas e a ordem
+  das skills usadas no run; FK `ON DELETE RESTRICT`
+|===
+
+==== Skills / guidance
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `skill` (0019)
+| Escopo `workspace` \| `team` \| `personal`; `status` ∈ `active` \|
+  `inactive`; unique por `(workspace, scope, team, owner, lower(name))`
+  (com `coalesce` nos opcionais); aponta para uma versão corrente
+
+| `skill_version` (0019)
+| Snapshot imutável (`bodyMarkdown`, `changeNote`); unique
+  `(skillId, version)`; selecionada para os runs
+|===
+
+==== API keys + auditoria privada
+
+[cols="1,3",options="header"]
+|===
+| Tabela | Notas
+
+| `apikey` (0003; config `agent`)
+| Plugin `@better-auth/api-key`: `key` guarda o *hash* (unique); `start`
+  guarda os primeiros caracteres (prefix incluído); `permissions` JSON de
+  scopes; `metadata` JSON com `workspaceId`; `expiresAt` obrigatório na
+  emissão; campos de rate limit do plugin (`rateLimitEnabled` etc.)
+
+| `api_key_audit_event` (0026)
+| Append-only (`action` ∈ `created` \| `revoked`); escrita *por triggers*
+  no `apikey` (`apikey_agent_audit_created`/`_revoked`), na mesma
+  transação da emissão/revogação; sem FK, para o registro sobreviver à
+  exclusão do owner/workspace; visível só ao dono da chave, por workspace
+  (`listApiKeyAuditEventsFor`)
+|===
+
+==== Migrations: lista
+
+42 arquivos em `drizzle/` (0000–0014 e 0016–0042; não existe 0015).
+Ordem canônica: `drizzle/meta/_journal.json` (ordem por `idx`, não por
+nome de arquivo).
+
+[cols="0.4,3",options="header"]
+|===
+| Arquivo | O que faz
+
+| `0000_init.sql`
+| Núcleo: `user`, `session`, `account`, `verification`, `workspace`,
+  `workspace_membership`, `team`, `issue`, `comment`, `activity_event`
+
+| `0001_account_issuer.sql`
+| `account.issuer` (default `local:credential`) + unique
+  `(issuer, accountId)`
+
+| `0002_project.sql`
+| `project` + colunas de vínculo em `issue`
+
+| `0003_apikey_actor.sql`
+| `apikey`; `actorKind`/`actorCredentialId` em `activity_event`
+
+| `0004_workspace_invite.sql`
+| `workspace_invite` (unique parcial de convite pendente)
+
+| `0005_workspace_activity.sql`
+| Reconstrói `activity_event` com `targetType`/`targetId` e índices
+
+| `0006_issue_properties.sql`
+| `label`, `issue_label`, `issue_relation`; `issue`: `kind`, `priority`,
+  `estimate`, `dueDate`, `parentId`
+
+| `0007_cycle.sql`
+| `cycle`; `team.cycleSequence`; `issue.cycleId`
+
+| `0008_project_update.sql`
+| `project_update`; `project.lastUpdateAt`
+
+| `0009_notification_view.sql`
+| `notification`, `view`, `view_favorite`
+
+| `0010_team_appearance_preference.sql`
+| `team.color`/`icon` (backfill FNV-1a, marcador `''`); `user_preference`
+
+| `0011_initiative.sql`
+| `initiative`, `initiative_project`, `initiative_update`
+
+| `0012_milestone.sql`
+| `milestone`; `issue.milestoneId`
+
+| `0013_activity_event_workspace_type.sql`
+| Índice `(workspaceId, type)` do feed
+
+| `0014_project_initiative_priority_dates.sql`
+| `project.priority`/`startDate`, `initiative.priority`
+
+| `0016_activity_event_actor_idx.sql`
+| Índice `(workspaceId, actorUserId, createdAt)` (minhas atividades)
+
+| `0017_otp_send_throttle.sql`
+| `otp_send_throttle` e `rate_limit`
+
+| `0018_artifacts.sql`
+| `artifact`, `artifact_version`, `artifact_link`
+
+| `0019_agent_runs_skills.sql`
+| `agent_run`, `agent_run_event`, `agent_draft`, `skill`, `skill_version`,
+  `agent_run_skill`
+
+| `0020_intake.sql`
+| `intake`
+
+| `0021_intake_triage.sql`
+| `intake_clarification`, `intake_clarification_response`; triagem em
+  `intake` (`needs_info`, `snoozedUntil`, `declineReason`, `duplicateOfIntakeId`)
+
+| `0022_intake_promotion.sql`
+| `intake_promotion`
+
+| `0023_intake_ai_source.sql`
+| `origin` + `sourceAgentDraftId` com `CHECK` e unique
+
+| `0024_artifact_tombstone.sql`
+| Trash de artifact: `deletedAt`/`deletedByUserId` + índice
+
+| `0025_activity_event_append_only.sql`
+| Triggers append-only de `activity_event` (no delete/reinsert/update)
+
+| `0026_api_key_audit_event.sql`
+| `api_key_audit_event` + triggers append-only + triggers de
+  criação/revogação em `apikey`
+
+| `0027_issue_comment_lifecycle.sql`
+| `issue.archivedAt`/`deletedAt`/`deletedByUserId` + índice;
+  `comment.updatedAt`/`deletedAt` (editar/excluir comentário)
+
+| `0028_embedding.sql`
+| `embedding`: índice vetorial semântico de issues e documentos (uma linha
+  por `(workspace, target, model)`; `vector` como bytes Float32 little-endian;
+  similarity em TypeScript)
+
+| `0029_attachment.sql`
+| `attachment` + `attachment_chunk`: dados binários nativos (uploads
+  resumíveis + chunks)
+
+| `0030_workspace_slug.sql`
+| `workspace.slug` (URL pública `/<slug>/issues/<id>`) + índice único
+
+| `0031_webhooks.sql`
+| `webhook`, `webhook_delivery`: endpoints HTTPS assinados por workspace,
+  opcional por projeto e por lista de eventos
+
+| `0032_favorites.sql`
+| `favorite`: página (chave de seção) ou registro (view, projeto, documento
+  ou issue) fixado por usuário em um workspace
+
+| `0033_issue_subscription.sql`
+| `issue_subscription`: escolha explícita por usuário por issue
+  (`watching`/`ignoring`)
+
+| `0034_agent_user.sql`
+| `user.kind`, `agentOwnerUserId`, `agentWorkspaceId` (usuário agente) +
+  índice
+
+| `0035_remove_seeded_assistant_favorites.sql`
+| Remove só favoritos de assistente semeados com a hora da membership
+
+| `0036_agent_run_context.sql`
+| `agent_run_context`: contextos de um run (`(runId, position)`)
+
+| `0037_page_presence.sql`
+| `page_presence` (presença de página por usuário) + índice
+  `activity_event(workspaceId)`
+
+| `0038_collab_document.sql`
+| `collab_document`: cache Yjs por alvo (`(targetType, targetId)`)
+
+| `0039_webhook_delivery_backlog.sql`
+| `webhook.disabledReason` + índices parciais de pendentes
+  (`nextAttemptAt`, `id`; de leases)
+
+| `0040_issue_key_alias.sql`
+| `issue_key_alias`: alias de chave de issue por workspace
+
+| `0041_project_lifecycle.sql`
+| `project.archivedAt`/`deletedAt`/`deletedByUserId` + índice
+  `(workspaceId, deletedAt)`
+
+| `0042_attachment_blob_chunk.sql`
+| `attachment_blob_chunk`: referências às partes de anexo no blob S3/R2
+|===
+
+==== Como as migrations rodam
+
+* *libSQL* (`bun run db:migrate:libsql`, `scripts/migrate-libsql.ts`):
+  lê a ordem de `drizzle/meta/_journal.json`; cada arquivo é *um batch*
+  (uma transação — declaração que falha faz o arquivo voltar e ele fica
+  fora do registro); declarações separadas pelo breakpoint
+  `--> statement-breakpoint`; controle na tabela `__migrations`
+  (`name` PK, `applied_at`) — segunda execução aplica nada; erro de CLI
+  sai por `redactSecrets`.
+* *`--baseline`*: não lê os `.sql`; registra os tags até
+  `0041_project_lifecycle` quando `__migrations` está vazio *e* o schema
+  tem o índice sentinela `project_workspace_deleted_idx` (criado pela
+  `0041`); rejeita o contrário, para não pular migração que o schema nunca
+  rodou (caso: banco importado de outra origem). O que vier depois da
+  `0041` é aplicado pelo `db:migrate:libsql` seguinte.
+* *Portabilidade*: o SQL precisa valer em qualquer driver SQLite — dialeto
+  SQLite, nada de sintaxe exclusiva de um dos alvos; o conjunto de
+  migrations roda inteiro nos testes node (em memória e em arquivo), que
+  toleram `duplicate column name` em `ADD COLUMN`, que o SQLite não suporta
+  como `IF NOT EXISTS`.
+
+[NOTE]
+====
+A contagem acima é do `drizzle/meta/_journal.json` no estado atual do código;
+para conferir, leia o journal (a ordem é por `idx`, não por nome).
+====

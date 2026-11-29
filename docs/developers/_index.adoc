@@ -1,0 +1,34 @@
+[#_developers]
+== Developers
+
+A trilha de *Developers* descreve como o Cinzel é construído e operado:
+arquitetura, modelo de dados, contratos, segurança, ambiente local,
+*operação e deploy* e decisões arquiteturais. A contraparte funcional vive
+na <<_business,Parte I — Business>>.
+
+[TIP]
+.Ordem de leitura sugerida
+====
+`01 Arquitetura` → `02 Modelo de dados` → `03 Contratos` →
+`04 Segurança` → `05 Ambiente local` → `06 Operação e deploy` →
+`07 Decisões arquiteturais` → `08 Webhooks` → `09 Toolsets do MCP`. Os ADRs registram o porquê das decisões:
+link:../adr/README.md[docs/adr/README.md].
+====
+
+include::01-arquitetura.adoc[]
+
+include::02-modelo-de-dados.adoc[]
+
+include::03-contratos-http.adoc[]
+
+include::04-seguranca.adoc[]
+
+include::05-ambiente-local.adoc[]
+
+include::06-operacao-e-deploy.adoc[]
+
+include::07-decisoes-arquiteturais.adoc[]
+
+include::08-webhooks.adoc[]
+
+include::09-mcp-toolsets.adoc[]

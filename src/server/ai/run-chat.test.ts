@@ -1,0 +1,867 @@
+import { eq } from "drizzle-orm"
+import { afterEach, describe, expect, test, vi } from "vitest"
+import { createSkill } from "@/server/commands/skill"
+import { agentDraft, agentRun, agentRunEvent, team } from "@/server/db/schema"
+import { createMemoryDb, seedOwner } from "@/server/test/memory-db"
+import { runAgentChat, withHeartbeat } from "./run-chat"
+
+const env = (api: "responses" | "chat-completions" = "responses") => ({
+  AI_API: api,
+  AI_PROVIDER: "fake",
+  APP_URL: "http://localhost:3000",
+  BETTER_AUTH_SECRET: "test-secret-not-used-for-authentication",
+  ENV: "test",
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
+
+describe("runAgentChat", () => {
+  test.each(["responses", "chat-completions"] as const)(
+    "completes a fake run and stores its draft and skill for %s",
+    async (api) => {
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      await createSkill(db, owner.actor, {
+        bodyMarkdown: "Use concise acceptance criteria.",
+        description: "",
+        name: `Skill ${api}`,
+        scope: "workspace",
+      })
+
+      const result = await runAgentChat({
+        actor: owner.actor,
+        db,
+        env: env(api),
+        input: {
+          contextType: "none",
+          locale: "pt-BR",
+          prompt: "Write a delivery plan\nInclude acceptance criteria.",
+        },
+      })
+      const streamText = await result.response.text()
+      const [run] = await db
+        .select()
+        .from(agentRun)
+        .where(eq(agentRun.id, result.runId))
+      const drafts = await db
+        .select()
+        .from(agentDraft)
+        .where(eq(agentDraft.runId, result.runId))
+
+      expect(result.response.status).toBe(200)
+      expect(result.response.headers.get("x-agent-run-id")).toBe(result.runId)
+      expect(streamText).toContain("Rascunho pronto para revisão.")
+      expect(run).toMatchObject({ provider: "fake", status: "completed" })
+      expect(run?.resultText).toContain("Rascunho pronto para revisão.")
+      expect(drafts).toHaveLength(1)
+      expect(drafts[0]).toMatchObject({
+        kind: "artifact.create",
+        status: "pending",
+      })
+      expect(run?.reviewStatus).toBe("pending")
+    },
+  )
+
+  test("uses the last user message and proposes an issue in a listed team", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const result = await runAgentChat({
+      actor: owner.actor,
+      db,
+      env: env(),
+      input: {
+        contextType: "none",
+        locale: "en",
+        prompt: "issue: Add retry handling\nHandle temporary failures.",
+      },
+    })
+    await result.response.text()
+    const drafts = await db
+      .select()
+      .from(agentDraft)
+      .where(eq(agentDraft.runId, result.runId))
+
+    expect(drafts).toHaveLength(1)
+    expect(drafts[0]).toMatchObject({ kind: "issue.create", status: "pending" })
+    expect(JSON.parse(drafts[0]?.payload ?? "{}")).toMatchObject({
+      teamId: owner.teamId,
+      title: "Add retry handling",
+    })
+  })
+
+  test("marks a run cancelled when the request signal aborts", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const controller = new AbortController()
+    const fetchImpl: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal
+        if (signal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"))
+          return
+        }
+        signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        )
+      })
+    const result = await runAgentChat({
+      actor: owner.actor,
+      db,
+      env: env(),
+      input: {
+        contextType: "none",
+        fetchImpl,
+        locale: "en",
+        prompt: "Prepare a plan",
+        signal: controller.signal,
+      },
+    })
+    const reader = result.response.body?.getReader()
+    const pendingRead = reader?.read()
+    await Promise.resolve()
+    controller.abort()
+    await pendingRead
+    const [run] = await db
+      .select()
+      .from(agentRun)
+      .where(eq(agentRun.id, result.runId))
+
+    expect(run?.status).toBe("cancelled")
+  })
+
+  // Mutation captured: forwarding RUN_ERROR leaks its message and leaves the run completed.
+  test("hides provider error details and fails the run", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const serverLog = vi.spyOn(console, "error").mockImplementation(() => {})
+    const fetchImpl: typeof fetch = async () =>
+      Response.json(
+        { error: { message: "Incorrect API key sk-test-123" } },
+        { status: 401 },
+      )
+    const result = await runAgentChat({
+      actor: owner.actor,
+      db,
+      env: env(),
+      input: {
+        contextType: "none",
+        fetchImpl,
+        locale: "en",
+        prompt: "Prepare a plan",
+      },
+    })
+    const streamText = await result.response.text()
+    const [run] = await db
+      .select()
+      .from(agentRun)
+      .where(eq(agentRun.id, result.runId))
+    const events = await db
+      .select()
+      .from(agentRunEvent)
+      .where(eq(agentRunEvent.runId, result.runId))
+
+    expect(streamText).toContain("errors.ai.providerFailed")
+    expect(streamText).not.toContain("sk-test")
+    expect(streamText).not.toContain("Incorrect API key")
+    expect(run).toMatchObject({
+      errorKey: "errors.ai.providerFailed",
+      status: "failed",
+    })
+    expect(JSON.stringify(events)).not.toContain("sk-test")
+    expect(JSON.stringify(events)).not.toContain("Incorrect API key")
+    expect(
+      events.map(({ type, payload }) => ({
+        type,
+        payload: JSON.parse(payload),
+      })),
+    ).toEqual([
+      {
+        type: "error",
+        payload: {
+          key: "errors.ai.providerFailed",
+          model: run?.model,
+          category: "fatal",
+          status: 401,
+        },
+      },
+    ])
+    expect(serverLog.mock.calls.flat().join(" ")).toContain(
+      "Incorrect API key [redacted]",
+    )
+    expect(serverLog.mock.calls.flat().join(" ")).not.toContain("sk-test")
+  })
+
+  // Mutation captured: treating a capacity 503 as a generic provider failure
+  // (or leaking the gateway message) must fail — capacity maps to its own key.
+  test("maps the gateway capacity error to errors.ai.capacity without leaking details", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const serverLog = vi.spyOn(console, "error").mockImplementation(() => {})
+    const fetchImpl: typeof fetch = async () =>
+      Response.json(
+        {
+          error: {
+            code: "llm_capacity",
+            message: "llm capacity exhausted, retry later",
+          },
+        },
+        { status: 503 },
+      )
+    const result = await runAgentChat({
+      actor: owner.actor,
+      db,
+      env: env(),
+      input: {
+        contextType: "none",
+        fetchImpl,
+        locale: "en",
+        prompt: "Prepare a plan",
+      },
+    })
+    const streamText = await result.response.text()
+    const [run] = await db
+      .select()
+      .from(agentRun)
+      .where(eq(agentRun.id, result.runId))
+
+    expect(streamText).toContain("errors.ai.capacity")
+    expect(streamText).not.toContain("providerFailed")
+    expect(streamText).not.toContain("llm capacity")
+    expect(run).toMatchObject({
+      errorKey: "errors.ai.capacity",
+      status: "failed",
+    })
+    // The server log keeps the operational record (redacted), like the 401
+    // path; the user-facing stream never carries the gateway details.
+    expect(serverLog.mock.calls.flat().join(" ")).toContain("llm capacity")
+  })
+
+  // Mutation captured: an opaque gateway key (no sk-/Bearer shape) echoed in
+  // a 401 body would reach the server log verbatim without the exact-value
+  // removal at the provider boundary.
+  // A long opaque credential and a short one: every configured value is a
+  // secret, whatever its length.
+  test.each(["syntheticOpaqueGatewayCredential123", "q7k8z9x"])(
+    "never logs the configured key %s echoed in a 401 body",
+    async (key) => {
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      const logs: string[] = []
+      const capture = (...args: unknown[]) =>
+        logs.push(args.map(String).join(" "))
+      const spies = [
+        vi.spyOn(console, "error").mockImplementation(capture),
+        vi.spyOn(console, "warn").mockImplementation(capture),
+        vi.spyOn(console, "info").mockImplementation(capture),
+        vi.spyOn(console, "debug").mockImplementation(capture),
+      ]
+      const fetchImpl: typeof fetch = async () =>
+        Response.json(
+          {
+            error: {
+              code: "invalid_api_key",
+              message: `Incorrect API key ${key}`,
+            },
+          },
+          { status: 401 },
+        )
+      const result = await runAgentChat({
+        actor: owner.actor,
+        db,
+        env: {
+          AI_API: "chat-completions",
+          AI_API_KEY: key,
+          AI_BASE_URL: "https://fixture.invalid/v1",
+          APP_URL: "http://localhost:3000",
+          BETTER_AUTH_SECRET: "test-secret-not-used-for-authentication",
+          ENV: "test",
+        },
+        input: {
+          contextType: "none",
+          fetchImpl,
+          locale: "en",
+          prompt: "plan",
+        },
+      })
+      const streamText = await result.response.text()
+
+      expect(streamText).toContain("errors.ai.providerFailed")
+      expect(streamText).not.toContain(key)
+      // Every captured console line (SDK diagnostics, TanStack fatal, the
+      // Cinzel operational record) must be free of the key value.
+      const everything = logs.join("\n")
+      expect(everything).not.toContain(key)
+      expect(everything).toContain("[redacted]")
+      for (const spy of spies) spy.mockRestore()
+    },
+  )
+
+  // Mutation captured: the SDK's default `maxRetries: 2` replays a 503
+  // refusal twice more through the same fetch; the probe counted three.
+  test("a chat 503 llm_capacity reaches the provider exactly once", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    let calls = 0
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1
+      return Response.json(
+        { error: { code: "llm_capacity", message: "llm capacity" } },
+        { status: 503, headers: { "retry-after": "0" } },
+      )
+    }
+    const result = await runAgentChat({
+      actor: owner.actor,
+      db,
+      env: {
+        AI_API: "chat-completions",
+        AI_API_KEY: "fixture-key",
+        AI_BASE_URL: "https://fixture.invalid/v1",
+        APP_URL: "http://localhost:3000",
+        BETTER_AUTH_SECRET: "test-secret-not-used-for-authentication",
+        ENV: "test",
+      },
+      input: {
+        contextType: "none",
+        fetchImpl,
+        locale: "en",
+        prompt: "plan",
+      },
+    })
+    const streamText = await result.response.text()
+
+    expect(streamText).toContain("errors.ai.capacity")
+    expect(calls).toBe(1)
+  })
+
+  // Mutation captured: folding reasoning_content into the answer text would
+  // leak the model's thinking into the visible answer and the stored run.
+  // The adapter keeps it on its own REASONING_* events (role "reasoning");
+  // the visible answer is the TEXT_MESSAGE_CONTENT deltas only.
+  test("keeps reasoning_content out of the visible answer and the stored transcript", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const sse = [
+      'data: {"choices":[{"delta":{"reasoning_content":"secret thinking about the plan"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"Rascunho pronto para revisão."}}]}\n\n',
+      "data: [DONE]\n\n",
+    ].join("")
+    const fetchImpl: typeof fetch = async () =>
+      new Response(sse, {
+        headers: { "content-type": "text/event-stream" },
+        status: 200,
+      })
+    const result = await runAgentChat({
+      actor: owner.actor,
+      db,
+      env: env("chat-completions"),
+      input: {
+        contextType: "none",
+        fetchImpl,
+        locale: "pt-BR",
+        prompt: "Prepare a plan",
+      },
+    })
+    const streamText = await result.response.text()
+    const visibleAnswer = streamText
+      .split("\n")
+      .map((line) => line.replace(/^data: /, ""))
+      .filter((line) => line.startsWith("{"))
+      .map((line) => {
+        try {
+          const event = JSON.parse(line) as { type?: string; delta?: string }
+          return event
+        } catch {
+          return null
+        }
+      })
+      .filter((event): event is { type?: string; delta?: string } =>
+        Boolean(event),
+      )
+      .filter((event) => event.type === "TEXT_MESSAGE_CONTENT")
+      .map((event) => event.delta ?? "")
+      .join("")
+    const [run] = await db
+      .select()
+      .from(agentRun)
+      .where(eq(agentRun.id, result.runId))
+    const events = await db
+      .select()
+      .from(agentRunEvent)
+      .where(eq(agentRunEvent.runId, result.runId))
+
+    // The visible answer is exactly the assistant content: the reasoning
+    // deltas travel on REASONING_* events and never join it.
+    expect(visibleAnswer).toBe("Rascunho pronto para revisão.")
+    expect(streamText).toContain('"type":"REASONING_MESSAGE_CONTENT"')
+    // The stored answer is exactly the visible text; the run model has no
+    // place for reasoning, so the persisted transcript drops it.
+    expect(run?.resultText).toBe("Rascunho pronto para revisão.")
+    expect(JSON.stringify(events)).not.toContain("secret thinking")
+  })
+
+  // Mutations captured: ignoring the deadline hangs the stream; aborting the SSE signal drops RUN_ERROR.
+  test("fails and ends the stream when the total run timeout expires", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const fetchImpl: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal
+        if (signal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"))
+          return
+        }
+        signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        )
+      })
+    const result = await runAgentChat(
+      {
+        actor: owner.actor,
+        db,
+        env: env(),
+        input: {
+          contextType: "none",
+          fetchImpl,
+          locale: "en",
+          prompt: "Prepare a plan",
+        },
+      },
+      { heartbeatIntervalMs: 0, timeoutMs: 10 },
+    )
+    const reader = result.response.body?.getReader()
+    const streamPromise = (async () => {
+      const chunks: Uint8Array[] = []
+      while (true) {
+        const chunk = await reader?.read()
+        if (!chunk || chunk.done) break
+        chunks.push(chunk.value)
+      }
+      const size = chunks.reduce((total, chunk) => total + chunk.length, 0)
+      const body = new Uint8Array(size)
+      let offset = 0
+      for (const chunk of chunks) {
+        body.set(chunk, offset)
+        offset += chunk.length
+      }
+      return new TextDecoder().decode(body)
+    })()
+    const streamText = await Promise.race([
+      streamPromise,
+      new Promise<string>((resolve) =>
+        setTimeout(() => resolve("test stream timeout"), 250),
+      ),
+    ])
+    if (streamText === "test stream timeout") {
+      await reader?.cancel()
+    }
+    const [run] = await db
+      .select()
+      .from(agentRun)
+      .where(eq(agentRun.id, result.runId))
+
+    expect(streamText).not.toBe("test stream timeout")
+    expect(streamText).toContain("errors.ai.providerFailed")
+    expect(run).toMatchObject({
+      errorKey: "errors.ai.providerFailed",
+      status: "failed",
+    })
+  })
+
+  // Mutation captured: rethrowing a context load error leaves its reserved run running.
+  test("fails a reserved run when loading its context throws unexpectedly", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const serverLog = vi.spyOn(console, "error").mockImplementation(() => {})
+    const loadContext = async () => {
+      throw new Error("db down")
+    }
+
+    await expect(
+      runAgentChat(
+        {
+          actor: owner.actor,
+          db,
+          env: env(),
+          input: {
+            contextType: "none",
+            locale: "en",
+            prompt: "Prepare a plan",
+          },
+        },
+        Object.assign({}, { loadContext }),
+      ),
+    ).rejects.toThrow("db down")
+
+    const [run] = await db
+      .select()
+      .from(agentRun)
+      .where(eq(agentRun.actorUserId, owner.userId))
+
+    expect(run).toMatchObject({
+      errorKey: "errors.ai.providerFailed",
+      status: "failed",
+    })
+    expect(serverLog.mock.calls.flat().join(" ")).toBe("db down")
+  })
+
+  // Security recheck P3: a failure between the context and the stream (the
+  // team query) must not leave the reserved run running.
+  test("fails a reserved run when preparing the stream throws", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const serverLog = vi.spyOn(console, "error").mockImplementation(() => {})
+    const bound = (target: object, value: unknown) =>
+      typeof value === "function" ? value.bind(target) : value
+    const failingDb = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property !== "select") {
+          return bound(target, Reflect.get(target, property, receiver))
+        }
+        return (...args: Parameters<typeof db.select>) => {
+          const builder = target.select(...args)
+          return new Proxy(builder, {
+            get(inner, key, innerReceiver) {
+              if (key !== "from") {
+                return bound(inner, Reflect.get(inner, key, innerReceiver))
+              }
+              return (table: unknown) => {
+                if (table === team) throw new Error("team query sk-team-secret")
+                return inner.from(table as Parameters<typeof inner.from>[0])
+              }
+            },
+          })
+        }
+      },
+    })
+
+    await expect(
+      runAgentChat({
+        actor: owner.actor,
+        db: failingDb,
+        env: env(),
+        input: {
+          contextType: "none",
+          locale: "en",
+          prompt: "Prepare a plan",
+        },
+      }),
+    ).rejects.toThrow("team query")
+
+    const [run] = await db
+      .select()
+      .from(agentRun)
+      .where(eq(agentRun.actorUserId, owner.userId))
+
+    expect(run).toMatchObject({
+      errorKey: "errors.ai.providerFailed",
+      status: "failed",
+    })
+    expect(serverLog.mock.calls.flat().join(" ")).not.toContain(
+      "sk-team-secret",
+    )
+  })
+})
+
+describe("withHeartbeat", () => {
+  test("emits an SSE comment after ten quiet seconds", async () => {
+    vi.useFakeTimers()
+    const source = new ReadableStream<Uint8Array>({
+      start() {},
+    })
+    const response = withHeartbeat(
+      new Response(source, {
+        headers: { "content-type": "text/event-stream" },
+      }),
+    )
+    const reader = response.body?.getReader()
+    const pending = reader?.read()
+    await vi.advanceTimersByTimeAsync(10_000)
+    const frame = await pending
+
+    expect(new TextDecoder().decode(frame?.value)).toBe(": ping\n\n")
+    await reader?.cancel()
+  })
+})
+
+describe("Vercel AI Gateway chat", () => {
+  const gatewayKey = "fixture-vercel-opaque-credential"
+  const defaultModels = [
+    "anthropic/claude-haiku-5.5",
+    "openai/gpt-6-luna",
+    "deepseek/deepseek-v4.1-flash",
+  ]
+
+  function sse(...frames: unknown[]) {
+    return new Response(
+      `${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: [DONE]\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    )
+  }
+
+  function failure(status: number, message = "provider rejected request") {
+    return Response.json({ error: { message } }, { status })
+  }
+
+  const answer = () =>
+    sse({ choices: [{ delta: { content: "Gateway answer" } }] })
+
+  async function setup(models?: string) {
+    const db = createMemoryDb()
+    const { actor } = await seedOwner(db)
+    const log = vi.spyOn(console, "error").mockImplementation(() => {})
+    const calls: {
+      model: string
+      url: string
+      authorization: string | null
+    }[] = []
+    async function run(
+      respond: (
+        model: string,
+        init?: RequestInit,
+      ) => Response | Promise<Response>,
+      options: { signal?: AbortSignal; timeoutMs?: number } = {},
+    ) {
+      const result = await runAgentChat(
+        {
+          actor,
+          db,
+          env: {
+            ...env(),
+            AI_PROVIDER: undefined,
+            AI_API: "chat-completions",
+            AI_API_KEY: "fixture-legacy-key",
+            AI_BASE_URL: "https://legacy.invalid/v1",
+            AI_GATEWAY_API_KEY: gatewayKey,
+            AI_CHAT_MODELS: models,
+          },
+          input: {
+            contextType: "none",
+            fetchImpl: async (url, init) => {
+              const { model } = JSON.parse(String(init?.body))
+              calls.push({
+                authorization: new Headers(init?.headers).get("authorization"),
+                model,
+                url: String(url),
+              })
+              return respond(model, init)
+            },
+            locale: "en",
+            prompt: "plan",
+            signal: options.signal,
+          },
+        },
+        { heartbeatIntervalMs: 0, timeoutMs: options.timeoutMs },
+      )
+      const body = await result.response.text()
+      const [row] = await db
+        .select()
+        .from(agentRun)
+        .where(eq(agentRun.id, result.runId))
+      const events = await db
+        .select()
+        .from(agentRunEvent)
+        .where(eq(agentRunEvent.runId, result.runId))
+      return { body, events, row }
+    }
+    return { calls, log, run }
+  }
+
+  test("audits a 503 and records the second model which answers", async () => {
+    const { calls, log, run } = await setup()
+    const { body, events, row } = await run((model) =>
+      model === defaultModels[0] ? failure(503, gatewayKey) : answer(),
+    )
+    expect(calls).toEqual(
+      defaultModels.slice(0, 2).map((model) => ({
+        authorization: `Bearer ${gatewayKey}`,
+        model,
+        url: "https://ai-gateway.vercel.sh/v1/chat/completions",
+      })),
+    )
+    expect(body).toContain("Gateway answer")
+    expect(body).not.toContain(defaultModels[0])
+    expect(row).toMatchObject({ model: defaultModels[1], status: "completed" })
+    expect(
+      events.map((event) => ({
+        type: event.type,
+        payload: JSON.parse(event.payload),
+      })),
+    ).toContainEqual({
+      type: "model_fallback",
+      payload: {
+        model: defaultModels[0],
+        category: "attempt_failed",
+        status: 503,
+      },
+    })
+    expect(JSON.stringify([events, log.mock.calls, body])).not.toContain(
+      gatewayKey,
+    )
+  })
+
+  test.each([429, "network", "timeout", "capacity"] as const)(
+    "advances on %s and can reach the third model",
+    async (kind) => {
+      const models = ["a", "b", "c"].map(
+        (suffix) => `fixture/${kind}-${suffix}`,
+      )
+      const { calls, run } = await setup(models.join(","))
+      const { row } = await run((model) => {
+        if (model === models[0]) {
+          if (kind === "network") throw new TypeError("fetch failed")
+          if (kind === "timeout")
+            throw new DOMException("timed out", "TimeoutError")
+          if (kind === "capacity")
+            return sse({
+              error: { code: "llm_capacity", message: "no capacity" },
+            })
+          return failure(kind)
+        }
+        return model === models[1] ? failure(503) : answer()
+      })
+      expect(calls.map(({ model }) => model)).toEqual(models)
+      expect(row).toMatchObject({ model: models[2], status: "completed" })
+    },
+  )
+
+  test.each([400, 402, "quota"] as const)(
+    "stops the chain on %s",
+    async (status) => {
+      const { calls, run } = await setup("fixture/fatal-a,fixture/fatal-b")
+      const { row } = await run(() =>
+        status === "quota"
+          ? failure(429, "insufficient_quota")
+          : failure(status),
+      )
+      expect(calls.map(({ model }) => model)).toEqual(["fixture/fatal-a"])
+      expect(row?.status).toBe("failed")
+    },
+  )
+
+  test("user abort cancels the active fetch and stops fallback", async () => {
+    const { calls, run } = await setup("fixture/abort-a,fixture/abort-b")
+    const controller = new AbortController()
+    let requestSignal: AbortSignal | null | undefined
+    const { row } = await run(
+      (_model, init) => {
+        requestSignal = init?.signal
+        controller.abort()
+        return Promise.reject(new DOMException("Aborted", "AbortError"))
+      },
+      { signal: controller.signal },
+    )
+    expect(requestSignal?.aborted).toBe(true)
+    expect(calls.map(({ model }) => model)).toEqual(["fixture/abort-a"])
+    expect(row?.status).toBe("cancelled")
+  })
+
+  test("keeps emitted content and never switches after a stream error", async () => {
+    const { calls, run } = await setup(
+      "fixture/committed-a,fixture/committed-b",
+    )
+    const { body, row } = await run(() =>
+      sse(
+        { choices: [{ delta: { content: "Committed answer" } }] },
+        { error: { code: "llm_capacity", message: "late capacity error" } },
+      ),
+    )
+    expect(body).toContain("Committed answer")
+    expect(body).toContain("errors.ai.capacity")
+    expect(calls.map(({ model }) => model)).toEqual(["fixture/committed-a"])
+    expect(row).toMatchObject({
+      model: "fixture/committed-a",
+      resultText: "Committed answer",
+      status: "failed",
+    })
+  })
+
+  test("opens the first model circuit across runs and lets it recover after cooldown", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    const { calls, run } = await setup("fixture/circuit-a,fixture/circuit-b")
+    for (let i = 0; i < 3; i += 1) {
+      await run((model) =>
+        model === "fixture/circuit-a" ? failure(503) : answer(),
+      )
+    }
+    expect(calls.map(({ model }) => model)).toEqual(
+      Array.from({ length: 3 }, () => [
+        "fixture/circuit-a",
+        "fixture/circuit-b",
+      ]).flat(),
+    )
+    calls.length = 0
+    await run(() => answer())
+    expect(calls.map(({ model }) => model)).toEqual(["fixture/circuit-b"])
+    calls.length = 0
+    vi.setSystemTime(Date.now() + 120_000)
+    await run(() => answer())
+    expect(calls.map(({ model }) => model)).toEqual(["fixture/circuit-a"])
+  })
+
+  test("does not start another model when the turn budget is exhausted", async () => {
+    vi.useFakeTimers({ toFake: ["performance"] })
+    const { calls, run } = await setup("fixture/deadline-a,fixture/deadline-b")
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0)
+    const { row } = await run(() => {
+      clock.mockReturnValue(120_000)
+      return failure(503)
+    })
+    expect(calls.map(({ model }) => model)).toEqual(["fixture/deadline-a"])
+    expect(row?.status).toBe("failed")
+  })
+  test("aborts a stalled first fetch on the initial progress timer and advances", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+    const { calls, run } = await setup("fixture/stalled-a,fixture/stalled-b")
+    let upstreamAborted = false
+    let started!: () => void
+    const start = new Promise<void>((resolve) => {
+      started = resolve
+    })
+    const result = run((model, init) => {
+      if (model === "fixture/stalled-b") return answer()
+      return new Promise((_, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            upstreamAborted = true
+            reject(init.signal?.reason)
+          },
+          { once: true },
+        )
+        started()
+      })
+    })
+    await start
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect((await result).row).toMatchObject({
+      model: "fixture/stalled-b",
+      status: "completed",
+    })
+    expect(upstreamAborted).toBe(true)
+    expect(calls.map(({ model }) => model)).toEqual([
+      "fixture/stalled-a",
+      "fixture/stalled-b",
+    ])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  test("a one-model chain makes one attempt despite empty and repeated entries", async () => {
+    const { calls, run } = await setup(" , fixture/only , , fixture/only ")
+    expect((await run(() => failure(503))).row?.status).toBe("failed")
+    expect(calls.map(({ model }) => model)).toEqual(["fixture/only"])
+  })
+
+  test("zero budget makes no provider request", async () => {
+    const { calls, run } = await setup("fixture/no-budget")
+    expect((await run(answer, { timeoutMs: 0 })).row?.status).toBe("failed")
+    expect(calls).toEqual([])
+  })
+})

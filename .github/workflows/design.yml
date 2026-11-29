@@ -1,0 +1,100 @@
+# Design contract gate. Runs the DESIGN.md spec lint, the DESIGN.md ↔
+# styles.css drift check and the code lint on every PR that touches UI, and
+# posts the token-level diff as a PR comment whenever DESIGN.md itself changed
+# so token changes are reviewed on purpose, not discovered later.
+name: Design contract
+
+on:
+  pull_request:
+    paths:
+      - DESIGN.md
+      - "src/**"
+      - scripts/lint-design.ts
+      - scripts/design-diff.ts
+      - .github/workflows/design.yml
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: design-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    name: lint + drift + token diff
+    # the comment step needs to write comment; everything else reads
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - run: bun install --frozen-lockfile
+
+      - name: Lint design contract
+        run: bun run lint:design
+
+      - name: Token diff against base
+        id: diff
+        if: always()
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set +e
+          bun scripts/design-diff.ts "origin/$BASE_REF" > design-diff.txt
+          code=$?
+          set -e
+          if [ "$code" = 1 ]; then cat design-diff.txt; exit 1; fi
+          echo "changed=$([ "$code" = 3 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Comment token diff on the PR
+        if: always() && steps.diff.outputs.changed == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            const fs = require('fs')
+            const marker = '<!-- design-contract-diff -->'
+            const body = [
+              marker,
+              '### DESIGN.md token changes',
+              '',
+              `Base: \`${context.payload.pull_request.base.ref}\` · Head: \`${context.payload.pull_request.head.sha}\``,
+              '',
+              '```',
+              fs.readFileSync('design-diff.txt', 'utf8').trimEnd(),
+              '```',
+              '',
+              'Review each token change on purpose: `src/styles.css` and the code lint follow this file.',
+            ].join('\n')
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo,
+              issue_number: context.issue.number,
+            })
+            const existing = comments.find(comment =>
+              comment.user.type === 'Bot' && comment.body?.startsWith(marker),
+            )
+            if (existing) {
+              await github.rest.issues.updateComment({
+                ...context.repo, comment_id: existing.id, body,
+              })
+            } else {
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number: context.issue.number, body,
+              })
+            }

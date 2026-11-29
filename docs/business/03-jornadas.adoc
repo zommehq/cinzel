@@ -1,0 +1,252 @@
+[#prod-jornadas]
+=== Jornadas
+
+Fluxos do ponto de vista de quem *usa* o produto. As rotas citadas são as
+reais do app atual (`src/routes/_app/*`, `src/routes/_auth/*`); a superfície
+pública é `https://cinzel.app`.
+
+==== Entrar no produto (sign-up, convite e onboarding)
+
+. Abrir `https://cinzel.app/sign-in`. A tela mostra *Criar conta* somente
+  quando a política do servidor é `open` — local fica `open` e os demais
+  ambientes `invite` por padrão; `AUTH_SIGNUP` explicito vence, e valor
+  desconhecido fecha (`src/server/auth/signup-policy.ts`).
+. Em `invite`, o caminho é por convite de workspace: o admin convida
+  (e-mail + papel) em `/settings/members`, e o convite **envia e-mail para o
+  convidado na criação**; falha de entrega não anula o convite
+  (`inviteMemberFn` + `sendInviteEmail`, `src/server/fns.ts:884`,
+  `src/server/auth/invite-email.ts:132`).
+. O convidado cria a conta (sign-up com senha; o auto-create de OTP
+  sign-in passa pelo mesmo gate): `enforceSignupPolicy` roda em
+  `databaseHooks.user.create.before`, então nenhum endpoint de Better Auth
+  cria conta fora da política; a recusa é a chave estática
+  `errors.auth.signupClosed`, que não revela se o e-mail existe.
+. Ao entrar, os convites pendentes do e-mail viram memberships
+  (`acceptPendingInvites`, `src/server/commands/membership.ts:305`).
+. Primeiro acesso sem workspace cai em `/onboarding`: nome do workspace e
+  time inicial (chave do time); de lá o app abre em `/issues`.
+. Senha esquecida: `/forgot-password` → `/reset-password` por OTP; a
+  requisição sempre responde `{ ok: true }` (a conta não é enumerada) e o
+  e-mail passa entre as telas em `sessionStorage`, nunca na URL
+  (`AGENTS.md`).
+
+[cols="1,2,1,1,1",options="header"]
+|===
+| Garantia | O que checa | Quando | Janela aberta | Escrita antes da checagem
+
+| Nenhum endpoint cria conta fora da política de sign-up
+| `enforceSignupPolicy` no hook `databaseHooks.user.create.before`
+  (`src/server/auth/signup-policy.ts`), consulta de convite pendente no banco
+| Toda criação de usuário, em qualquer endpoint de Better Auth
+| Nenhuma: o gate roda antes do INSERT do usuário
+| Nenhuma
+|===
+
+==== Intake → triagem → promoção
+
+. *Captura*: em `/intakes/new` (título, contexto, resultado esperado) para
+  o time; ou via assistente (draft `intake.create` aplicado por humano); ou
+  via MCP `create_intake`.
+. *Triagem* em `/intakes` (fila por time): pedir esclarecimento
+  (pergunta/resposta, status `needs_info`), snoozear, rejeitar com motivo ou
+  marcar duplicate (`src/server/commands/intake.ts`); cada decisão vira
+  evento de atividade.
+. *Promoção*: um humano promove o intake para exatamente um alvo —
+  initiative, project, milestone ou issue — com link de origem e atividade,
+  na mesma transação (`promoteIntake`,
+  `src/server/commands/intake.ts:692`); o intake fica `promoted`.
+
+==== Planejamento (initiative → project → milestones → issues)
+
+. Criar a *initiative* em `/initiatives` (objetivo estratégico do
+  workspace): owner, prioridade, data alvo e status
+  `planned`/`active`/`completed`.
+. Criar os *projects* em `/projects` (unidade de entrega): lead, time
+  primário, prioridade, datas início/alvo e status; ligar cada project à
+  initiative manualmente — um project fica em no máximo uma initiative
+  (`initiative_project`, `src/server/db/schema.ts:936`).
+. Em cada project, definir os *milestones* (fases com ordem manual e data
+  alvo) e criar os *issues* vinculados ao project (e, quando houver, ao
+  milestone).
+. As issues ganham o restante da superfície: kind, status, prioridade,
+  assignee, estimate 0–100, due date, labels, sub-issues e relações
+  `blocks`/`related`/`duplicate` — composer em `/issues`, `/board` ou no
+  detalhe do projeto, com command menu e atalhos de teclado
+  (`src/lib/shortcuts.ts`).
+. O `/roadmap` dá a visão de timeline sobre iniciativas e projetos
+  (`ProjectTimeline`); roadmap é uma *visão*, não uma entidade
+  (`AGENTS.md`, *Domain*).
+
+==== Execução do ciclo (board, rollover, completion)
+
+. O time tem *cycles* semanais numerados em sequência; sem datas, a
+  criação usa a próxima semana (segunda–domingo) após o último ciclo do
+  time, e ciclos do mesmo time nunca se sobrepõem
+  (`createCycle`, `src/server/commands/cycle.ts:210`).
+. Issues entram no ciclo pelo board (`/board`), pelo detalhe do issue ou
+  por MCP `set_issue_cycle`; o ciclo tem que ser do próprio time do issue
+  (`setIssueCycle`, `src/server/commands/cycle.ts:379`).
+. O board organiza colunas pelo agrupamento escolhido — `status`,
+  `assignee`, `priority` ou `project` — e o drag and drop reescreve essa
+  propriedade pela command correspondente (`src/lib/use-drag-column.ts:18`).
+. *Fechar o ciclo*: em `/cycles/:id`, o membro escolhe o rollover —
+  `next` (próximo ciclo aberto do time; se não existe, um novo é criado
+  após o último), `backlog` (issues ficam fora de ciclo) ou o id de outro
+  ciclo aberto do time — e completa. As issues abertas (não
+  `done`/`canceled`) do ciclo são movidas, e um ciclo completo não pode ser
+  completado de novo nem apagado (`completeCycle`/`deleteCycle`,
+  `src/server/commands/cycle.ts:510`).
+. O detalhe do ciclo mostra o burn-up do progresso de issues/estimates
+  (`cycle_burnup` MCP; `src/components/app/cycle-burnup.tsx`).
+
+==== Ciclo de vida da issue (arquivar, lixeira, restaurar)
+
+. *Arquivar*: pela ação da issue ("Arquivar"), em lote pela seleção
+  ("Arquivar / lixeira") ou por MCP `archive_issue`. A issue arquivada sai
+  das vistas padrão, mas continua no projeto e no progresso; a lista tem o
+  toggle "Mostrar arquivadas" (i18n `issues.showArchived`;
+  `src/lib/issue-query.ts:125`).
+. *Mover para a lixeira*: ação "Mover para a lixeira" (com confirmação) ou
+  MCP `delete_issue`. A issue sai das listas, do ciclo e do progresso; os
+  eventos ficam no histórico; não existe exclusão permanente (cópia de
+  confirmação da UI, `src/lib/i18n/messages/pt-BR.ts`; comentário em
+  `src/server/commands/issue.ts:2382`).
+. *Restaurar*: pela aba "Lixeira" da lista (`/issues?deleted=true`) ou pela
+  página da issue na lixeira — que fica somente leitura — ou por MCP
+  `restore_issue`. Uma issue que estava arquivada e na lixeira volta para o
+  arquivo (continua oculta por padrão) (`src/server/commands/issue.ts:2382`).
+. Escrever numa issue na lixeira é recusado: conteúdo, propriedades,
+  ciclo, comentário (incluindo editar/excluir) respondem
+  `errors.issue.deleted` ("Essa issue está na lixeira")
+  (`assertIssueNotDeleted`, `src/server/commands/issue.ts:1545`).
+
+[cols="1,2,1,1,1",options="header"]
+|===
+| Garantia | O que checa | Quando | Janela aberta | Escrita antes da checagem
+
+| Issue na lixeira não aceita escrita
+| `assertIssueNotDeleted` no início de cada write
+  (`src/server/commands/issue.ts:1545-1551`); no ciclo de vida, o lote
+  atômico só corre se o estado observado do campo bate
+  (`changeIssueLifecycle`, `:2382`)
+| Todo comando que escreve a issue, na UI ou no MCP
+| Nenhuma: o perdedor de uma disputa relê o estado novo e não escreve
+| Nenhuma
+
+| Uma transição de ciclo de vida gera um evento e uma mudança
+| O evento é o claim sobre o estado observado do campo
+  (`deletedAt`/`archivedAt`), inserido no lote atômico
+  (`src/server/commands/issue.ts:2402`)
+| `deleteIssue`/`restoreIssue`/`archiveIssue`/`unarchiveIssue`
+| Nenhuma: clique duplo vira no-op no estado novo; disputa de concorrência
+  deixa exatamente um evento e uma mudança
+| Nenhuma
+|===
+
+==== Monitoramento (updates, health, My issues, inbox)
+
+. *Updates*: em `/projects/:id` e `/initiatives/:id`, qualquer membro
+  publica update com health (`on_track`/`at_risk`/`off_track`); o registro
+  copia a health e o timestamp mais recentes para o projeto
+  (`project.health`, `project.lastUpdateAt`), então as listas derivam o
+  estado sem join — e updates são append-only.
+. *Dashboard* (`/dashboard`): intakes abertos por time, ciclos com
+  progresso, projetos com health, runs do assistente aguardando revisão e a
+  atividade recente do workspace.
+. *My issues* (`/my-issues`): abas *Assigned* (grupos `blocking`,
+  `currentCycle`, `otherActive`, `backlog`; done/canceled fora), *Created*,
+  *Subscribed* e *Activity* (`src/routes/_app/my-issues.tsx`,
+  `src/components/app/my-issues-groups.tsx`).
+. *Inbox* (`/inbox`): um item por (evento, destinatário), com lido/não lido;
+  o ator do evento não recebe notificação dele, e quem sai do workspace
+  para de receber novas. Preferências por tipo de evento em
+  `/settings/notifications` (`user_preference`).
+. *Atividade*: feed do workspace em `/activity`; timeline do issue no
+  detalhe; feed próprio do projeto em `/projects/:id`.
+
+==== Assistente de IA (run → draft → apply/reject)
+
+. Abrir `/assistant`, escolher o contexto (nenhum, project, issue, artifact
+  ou initiative) e enviar o prompt. O run nasce auditado: prompt,
+  provedor/modelo, tokens e status `running`; os eventos do stream ficam
+  sequenciados em `agent_run_event` (`startAgentRun`,
+  `src/server/commands/agent-run.ts:165`).
+. O provider padrão é o Vercel AI Gateway quando `AI_GATEWAY_API_KEY` está
+  configurado (`AI_CHAT_BASE_URL`, `AI_CHAT_MODELS` — `src/server/env.ts`);
+  o caminho genérico compatível com OpenAI (`AI_BASE_URL` + `AI_API_KEY`)
+  é a opção de hospedagem própria. Sem nenhuma chave fora de local, a IA fica desligada (o status é
+  visível na UI e via MCP `get_ai_status`); o provider fake existe só em
+  local/testes (`AGENTS.md`).
+. O run termina propondo *drafts* (`artifact.create`, `artifact.update`,
+  `intake.create`, `issue.create`); o painel do assistente e o detalhe do
+  run (`/assistant/runs/:runId`) mostram o que cada draft faria.
+. Um *humano* decide: aplica — podendo editar o payload antes, com a
+  decisão gravando `edited` — ou rejeita com motivo. A decisão é um UPDATE
+  condicional único: a segunda decisão concorrente recebe "already decided"
+  (`applyDraft`/`rejectDraft`, `src/server/commands/agent-draft.ts:467`).
+. O registro criado guarda a fonte do draft/run (um intake aplicado
+  registra o usuário que aprovou) e o feed registra
+  `agent_draft.applied`/`agent_draft.rejected` com o decisor.
+. O feedback no detalhe do run (`set_agent_run_feedback`) fecha a revisão:
+  `reviewStatus` passa de `pending` para `reviewed`.
+
+==== Agente via MCP (chave de API)
+
+. O dono da chave cria em `/settings/api-keys`: nome, escopos do catálogo
+  fechado (22 em `src/server/api-scopes.ts`) e expiração de 1–365 dias; a
+  chave `cnz_agent_…` aparece **uma vez**, na criação
+  (`createApiKeyFor`, `src/server/commands/api-key.ts:203`).
+. O agente aponta o cliente MCP para `https://cinzel.app/mcp` com
+  `Authorization: Bearer <chave>` (ou header `x-api-key`)
+  (`extractApiKey`, `src/server/api-actor.ts:67`).
+. O servidor registra somente as ferramentas dos escopos da chave
+  (`toolsForActor`, `src/server/mcp-tools.ts`); cada tool roda o domain
+  command com o papel do dono — a chave não eleva privilégio — e o rastro
+  grava `actorKind = ai_agent` mais a id da chave.
+. O dono consulta a auditoria privada da chave em `/settings/api-keys`
+  (só id opaco da chave, ação e tempo — `AGENTS.md`) e a revoga na UI ou
+  por MCP `revoke_api_key`.
+
+[cols="1,2,1,1,1",options="header"]
+|===
+| Garantia | O que checa | Quando | Janela aberta | Escrita antes da checagem
+
+| A chave só enxerga tools do próprio escopo
+| `toolsForActor` filtra o catálogo pelos escopos da chave
+  (`src/server/mcp-tools.ts`)
+| Cada `tools/list` e chamada de tool MCP
+| Nenhuma: o filtro roda antes de qualquer execução
+| Nenhuma
+
+| A chave não eleva o papel do dono
+| Autorização por membership/papel dentro de cada domain command
+  (`requireActor` — `src/server/commands/workspace.ts:196`;
+  `assertWorkspaceWrite` — `src/server/commands/actor.ts:31`)
+| Toda tool
+| Nenhuma: a tool não escreve antes da autorização
+| Nenhuma
+
+| Chave expirada ou revogada é recusada
+| `resolveApiActor` valida o prefixo/corpo e verifica a chave via plugin
+  de API key (`src/server/api-actor.ts`)
+| Todo request com a chave
+| Nenhuma
+| Nenhuma
+
+| O draft é decidido uma única vez
+| UPDATE condicional `pending → applying`/`rejected`; sem claim,
+  `alreadyDecided` (`src/server/commands/agent-draft.ts:467`)
+| `applyDraft`/`rejectDraft`
+| Nenhuma: quem perde a corrida não escreve
+| Nenhuma
+|===
+
+==== Interoperação via MCP
+
+O Cinzel expõe um MCP completo (`/mcp`) para agentes externos: a transferência
+de dados de outros sistemas (p.ex. um workspace de outro tracker) roda como
+leitura na origem via MCP do fornecedor (somente leitura) e escrita no destino
+via MCP do Cinzel — sem importador nativo no app. O fluxo é coordenado por um
+agente autorizado: os comandos de escrita passam pelas mesmas permissões,
+validação e auditoria dos humanos, e cada ação fica registrada como humana ou
+de agente.

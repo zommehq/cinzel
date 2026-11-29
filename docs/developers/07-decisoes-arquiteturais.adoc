@@ -1,0 +1,76 @@
+[#eng-decisoes]
+=== Decisões arquiteturais
+
+Índice das ADRs: link:../adr/README.md[docs/adr/README.md]. Os arquivos
+vivem em `docs/adr/`. Resumo para onboarding:
+
+[cols="2,3",options="header"]
+|===
+| ADR | Decisão
+
+| ADR 0001 — Read local-first, write by command path
+| *Substituída pela 0002.* Registro da era Electric/Postgres: o backend é a
+  autoridade de permissões, isolamento de workspace, validação e auditoria;
+  a leitura "local-first" via Shapes não sobreviveu ao ADR 0002
+
+| ADR 0002 — Cloudflare Workers + D1 command path
+| SQLite como sistema de registro; leituras e escritas por server functions
+  e comandos de domínio em `src/server/commands/**` (recebem `db + actor`);
+  Electric, Postgres, PGlite e Nitro fora do runtime ativo. O alvo
+  Cloudflare/D1 continua opcional e testado
+
+| ADR 0003 — SolidJS 2 UI lane + full i18n
+| UI lane substituída por 0005 (Solid 2, `@tanstack/solid-start` e Kobalte
+  saíram da árvore); a parte de i18n permanece: `pt-BR` define a forma das
+  chaves e `en` passa por type-check
+
+| ADR 0004 — Servidor MCP em `/mcp` com chaves de API por usuário
+| Agentes externos leem/escrevem o workspace pela mesma camada de comandos;
+  chave por usuário, vinculada a um workspace, com escopos fechados e
+  expiração obrigatória — sem caminho de escrita privilegiado para IA
+
+| ADR 0005 — React 19 + shadcn (Base UI) UI lane no TanStack Start
+| UI em React 19 (`@tanstack/react-start`, shadcn sobre `@base-ui/react`,
+  Tailwind v4 CSS-first); ícones só via `unplugin-icons` (coleção Lucide
+  na origem; Tabler desde o preset `b1tNnAT7w`).
+  Substitui a parte de UI lane do 0003; as decisões de i18n do 0003
+  permanecem
+|===
+
+==== Decisões registradas em `AGENTS.md`
+
+* *Provider pivot (2026-09-22; alvo Cloudflare removido em 2026-10-15):* o app roda no **provedor node** — Bun/Node
+  (Bun ou Docker) — ou no runtime EdgeR, ambos com SQLite via
+  libSQL (`DATABASE_URL` = `file:` ou `http(s):`/`libsql:`). O alvo
+  Cloudflare Workers + D1 era opcional e testado (`dev:cf`, `build:cf`,
+  `test:e2e:cf`) e foi removido do repositório em 2026-10-15; comandos de
+  domínio nunca importam driver (`AGENTS.md`).
+* *URL layout sem `/app` (2026-09-25):* as telas logadas vivem na raiz,
+  como no Linear (`/issues`, `/projects`, `/settings/profile`,
+  `/onboarding`), sob o layout pathless `src/routes/_app.tsx` — não há
+  prefixo `/app` nem redirect dos caminhos antigos. Seção top-level nova
+  entra em `APP_SECTIONS` (`src/lib/chrome.ts`) e não pode colidir com
+  `/auth/*`, `/mcp` ou as páginas `_auth`.
+* *i18n:* precedência de locale é cookie explícito (`cinzel_locale`, com
+  `planner_locale` legido na migração) → `Accept-Language` → fallback
+  `pt-BR`, resolvido no servidor para o SSR já sair traduzido. O código de
+  domínio lança **chaves** i18n (`AppError.key`), nunca prosa; a UI
+  traduz via `translateError(error, t)`; rótulos de campo também são
+  chaves (`src/lib/issue-fields.ts`). Sem string de UI hard-coded,
+  incluindo `aria-label`, `placeholder` e `title`.
+* *MCP interoperabilidade em vez de importador especializado
+  (2026-10-01):* a decisão substitui o importador pela extensão das
+  operações genéricas do MCP do Cinzel; a transferência de dados entre
+  sistemas roda por MCP (leitura na origem → agente autorizado → escrita
+  no destino via MCP do Cinzel); a importação nativa não é retomada.
+* *IA:* TanStack AI como camada de integração; chat, embeddings e
+  transcrição no Vercel AI Gateway quando `AI_GATEWAY_API_KEY` está
+  configurado (`AI_CHAT_MODELS`), com caminho genérico OpenAI-compatible
+  (`AI_BASE_URL` + `AI_API_KEY`) como opção de hospedagem própria; runs
+  auditáveis (contexto, modelo, diffs, estado de aprovação) e drafts
+  gerados inteiros, com fluxo humano de aprovar/rejeitar/aplicar. IA não
+  tem caminho de escrita privilegiado: toda ação disponível a IA está
+  disponível a um usuário humano com permissão equivalente.
+
+Nova decisão de arquitetura com trade-off real → novo ADR em
+`docs/adr/` (convenção em link:../adr/README.md[docs/adr/README.md]).

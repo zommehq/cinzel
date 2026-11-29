@@ -1,0 +1,97 @@
+# Imagem do hub cinzel-collab — build e push com o Docker do runner.
+# Publica a tag única ghcr.io/zommehq/cinzel-collab:<github.sha>; o digest
+# sai no step summary para pinar deploy/collab/kustomization.yaml. `push` em
+# main nos arquivos que entram na imagem e `workflow_dispatch` disparam o
+# build; nunca em PR.
+#
+# Sem segredo em argv: o login e o build ficam na configuração do job, e o
+# token do GHCR (GITHUB_TOKEN) nunca entra em nenhum RUN deste workflow.
+# Sem cache: a imagem sai só do checkout e do Dockerfile com digests fixados.
+
+name: Collab image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .dockerignore
+      - .github/workflows/collab-image.yml
+      - bun.lock
+      - deploy/collab/Dockerfile
+      - deploy/collab/bao-init.mjs
+      - package.json
+      - public/**
+      - src/**
+      - tsconfig.json
+      - vite.config.collab.ts
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/zommehq/cinzel-collab
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collab-image-${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  build:
+    name: build + push GHCR
+    # Evita build acidental fora de main (workflow_dispatch usa o arquivo
+    # do branch escolhido; quem tem escrita pode alterar a condição e
+    # publicar — o job não roda em PR).
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+      - name: Login to GHCR
+        uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push (alvo linux/amd64)
+        id: image
+        uses: docker/build-push-action@601a80b39c9405e50806ae38af30926f9d957c47 # v6.19.1
+        with:
+          context: .
+          file: deploy/collab/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/zommehq/cinzel-collab:${{ github.sha }}
+      # O digest vem do próprio build (SAÍDA da action de build); o fallback
+      # consulta o manifest publicado, sem rede nem segredo em argv.
+      - name: Digest no step summary
+        env:
+          TAG: ${{ github.sha }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          digest="$DIGEST"
+          if [ -z "$digest" ]; then
+            digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{.Manifest.Digest}}')
+          fi
+          test -n "$digest"
+          {
+            echo "## Hub image"
+            echo
+            echo "- image: \`$IMAGE:$TAG\`"
+            echo
+            echo "Pinar no \`deploy/collab/kustomization.yaml\`:"
+            echo
+            echo '```yaml'
+            echo "images:"
+            echo "  - name: $IMAGE"
+            echo "    digest: $digest"
+            echo '```'
+            echo
+            echo "Referência completa: \`$IMAGE@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"

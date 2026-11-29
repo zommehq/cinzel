@@ -1,0 +1,99 @@
+:toc: left
+:toclevels: 3
+:toc-title: Sumário
+:sectnums:
+:icons: font
+:source-highlighter: highlight.js
+:experimental:
+
+= Cinzel — Documentação
+
+Manual do *Cinzel*, plataforma de gestão de projetos estilo Linear para
+equipes de software, com fluxos assistidos por IA em que pessoas e agentes
+criam e evoluem os mesmos registros sob permissões, validação e auditoria
+iguais — agentes não têm caminho de escrita privilegiado. O runtime é
+TanStack Start em React 19, com SQLite (libSQL) como sistema de registro; a
+produção pública responde em `https://cinzel.app`, servida pelo worker
+EdgeR `cinzel`.
+
+Este manual reúne duas trilhas (*business* e *developers*) com `include::`
+em AsciiDoc e os ADRs em Markdown. O estado de implementação vive no código
+e nas telas do app; as decisões de arquitetura ficam em
+link:adr/README.md[docs/adr/README.md].
+
+[cols="1,3",options="header"]
+|===
+| Trilha | Para quem / o que cobre
+
+| <<_business,Parte I — Business>>
+| Visão funcional: problema, conceitos, jornadas operacionais e escopo.
+
+| <<_developers,Parte II — Developers>>
+| Arquitetura, modelo de dados, contratos, segurança, ambiente local,
+  *operação e deploy* e decisões arquiteturais.
+|===
+
+[TIP]
+====
+Para comportamento implementado: *código* → *manual* → *ADRs*. Para regras de trabalho: *AGENTS.md*. Código vence divergências sobre comportamento implementado.
+====
+
+== Comece por aqui
+
+[cols="1,3",options="header"]
+|===
+| Perfil | Ordem sugerida
+
+| Produto / gestor
+| <<_business,Parte I — Business>>
+
+| Dev novo no time
+| <<eng-arquitetura,Arquitetura>> → <<eng-ambiente-local,Ambiente local>> →
+  <<eng-operacao-deploy,Operação e deploy>> → <<eng-decisoes,Decisões
+  arquiteturais>>
+
+| Operador / hospedagem própria
+| <<eng-operacao-deploy,Operação e deploy>>
+|===
+
+== Anexos
+
+*Anexos* (2026-10-06) adiciona arquivos às páginas de **issue**,
+**documento**, **projeto** e **iniciativa**, na seção **Anexos** abaixo do
+corpo de cada registro: a mesma superfície, para os quatro tipos.
+
+* **Anexar:** botão *Anexar arquivo* — o arquivo é lido em blocos (nunca
+  inteiro em memória), o digest SHA-256 é calculado no navegador e os blocos
+  só são enviados após o servidor aceitar o início. O progresso mostra
+  *Preparando/Enviando/Finalizando* com percentual real, nunca 100% antes da
+  resposta `ready` do servidor.
+* **Retomar:** falha no meio não perde o que já subiu — *Tentar de novo*
+  reaproveita o mesmo arquivo e os blocos já confirmados; *Retomando upload
+  anterior* aparece quando há blocos reutilizáveis. Arquivos com mesmo nome
+e conteúdo retomam; nome e conteúdo diferentes criam um anexo novo.
+* **Cancelar:** interrompe o envio e reconcilia a linha pendente com o
+  servidor — se o arquivo chegou a ficar pronto entre o cancelamento e a
+  confirmação, ele aparece como anexo concluído, nunca como cancelado. Não
+  existe cancel parcial tratado como sucesso.
+* **Baixar:** o navegador relê os bytes em ranges fechadas de 1 MiB (o
+  servidor exige `Content-Range` exato) e compara o digest com o armazenado
+  antes de oferecer o arquivo; progresso com percentual real e cancelamento.
+* **Listar:** até 100 anexos por página, com *Carregar mais*; cada linha
+  mostra nome e tamanho, sem expor hashes ou identificadores internos.
+
+Limites por anexo: 64 MiB; nomes de até 255 caracteres; MIME validado no
+servidor. Os anexos pertencem ao registro (o mesmo arquivo em duas issues é
+dois anexos independentes) e seguem as permissões do workspace: quem vê o
+registro vê e baixa os anexos, e o MCP expõe as mesmas operações para
+agentes com chave escopada.
+
+== Atalhos
+
+* *App público:* `https://cinzel.app` — instância hospedada pública do Cinzel.
+* *Docs:* este manual (`docs/`) e os ADRs em link:adr/README.md[docs/adr/README.md].
+* *Regras de trabalho:* `AGENTS.md`. Tokens e padrões visuais: `DESIGN.md`.
+* *Hospedagem própria:* link:developers/06-operacao-e-deploy.adoc[docs/developers/06-operacao-e-deploy.adoc] — build, alvos, variáveis, migrations, backup, anexos e hub de colaboração.
+
+include::business/_index.adoc[]
+
+include::developers/_index.adoc[]

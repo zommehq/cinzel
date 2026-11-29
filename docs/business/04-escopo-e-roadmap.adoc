@@ -1,0 +1,92 @@
+[#prod-escopo-roadmap]
+=== Escopo e roadmap
+
+==== Dentro do escopo (MVP)
+
+A superfície essencial de gestão de projetos para times de software
+(`AGENTS.md`, *Domain*):
+
+* Workspaces.
+* Teams.
+* Cycles/sprints.
+* Intake/triage inbox.
+* Initiatives.
+* Projects.
+* Milestones/epic phases.
+* Issues com kind, status, priority, labels, estimate, due date, relações e
+  sub-issues.
+* Artifacts: intake, roadmap, epic, story, task/spec/update/retro-like
+  documents.
+* Comments e activity feed.
+* Project/Initiative updates e health.
+* Saved/custom views: list, board, cycle, timeline/roadmap, personal/team/
+  workspace scope.
+* AI chat/runs ligados ao contexto atual.
+* Skills/guidance internos.
+
+[NOTE]
+====
+A fila persistente de mutações offline e a superfície de conflitos estão
+*deferred* e fora da fatia atual (ADR 0002, link:../adr/0002-cloudflare-d1-command-path.md[docs/adr/0002-cloudflare-d1-command-path.md]); UI otimista é apenas
+session-local.
+====
+
+==== O que já foi entregue (em `main`)
+
+* *Núcleo* — auth + workspace/team + issues + Projects core verticals.
+* *Piloto útil* (ondas 1–3): membros e invites, labels, due dates,
+  estimates, parent/sub-issues, relações, IssueQuery com filtros/seleção/
+  bulk, board com drag and drop, ciclos, project updates com health, inbox
+  pessoal com notificações, views salvas, command menu e atalhos, MCP
+  server com chaves de API por usuário.
+* *Paridade Linear* (2026-09-21/22): tokens e primitivas de design, sidebar,
+  pickers, settings como área própria, initiatives e milestones, progress
+  series e burn-up, My issues, Markdown em issues/projetos, follow-ups de
+  paridade (priority de project/initiative, `startDate`, preferências de
+  notificação, atividade de projeto em `UNION ALL`).
+* *Artifacts e auditoria*: trash/restore e links de documentos,
+  `activity_event` append-only e auditoria privada de chave de API —
+  migrations 0024–0026.
+* *AI copilot* e *Intake/Triagem*: runs auditados, drafts com apply/reject,
+  captura/fila/promoção.
+* *MCP parity*: leitura, equipes/membros, intakes, AI runs/drafts, pessoal/
+  manutenção, skills, `create_issue` atômico, API keys e workspaces via MCP
+  sem elevação de escopo.
+* *Interoperabilidade via MCP*: transferência de um workspace externo via
+  MCP — detalhe em <<prod-jornadas>>.
+* *Fatiamento de outubro de 2026*: cache de navegação, menos chunks de JS,
+  rename de workspace e delete de ciclo no UI e no MCP (`update_workspace`,
+  `delete_cycle`), `/issues` mais leve (icon sprite, 50 linhas
+  server-rendered).
+* *UI/ciclo de vida*: correção de hidratação do EmptyState, e-mail ao
+  convidar membro, edição/exclusão de comentários, trash e arquivo de issues
+  (`deleteIssue`/`restoreIssue`/`archiveIssue`/`unarchiveIssue` em `src/server/commands/issue.ts`,
+  lixeira em `/issues?deleted=true`, página da issue na lixeira somente leitura,
+  MCP `delete_issue`/`restore_issue`/`archive_issue`/`unarchive_issue` e
+  `list_issues` com `archived`/`deleted`); migration
+  `0027_issue_comment_lifecycle`.
+
+==== Fora do escopo (non-goals)
+
+Fora do MVP a menos que explicitamente re-escopoado (`AGENTS.md`, *Domain*):
+
+* Paridade completa com o Linear (a paridade visual/funcional do MVP não é
+  paridade total).
+* Billing.
+* SSO/SAML/SCIM enterprise auth.
+* Engine avançado de permissões.
+* API pública completa / webhooks.
+* Integrações completas com Slack/e-mail/web forms.
+* Servidor MCP completo (OAuth, resources, prompts, integrações externas).
+* Analytics executivos avançados.
+* Apps mobile nativos.
+* Workflow avançado de anexos.
+* Busca semântica profunda. A busca atual já usa um índice de embeddings (`0028_embedding.sql`, `src/server/commands/embedding.ts`) para completar os acertos por palavra-chave de issues e documentos.
+* Import completo do Linear (re-escopoado: a transferência via MCP de 2026 cobertou o workspace de referência).
+* Uso amplo de CRDT/Yjs (ADR 0006 restringe o Yjs às descrições de issue, projeto e iniciativa e aos documentos, com o Markdown canônico).
+* Marketplace de templates.
+
+==== Onde consultar o estado atual
+
+* `AGENTS.md` — regras de trabalho, decisões do stack e estado vigente.
+* link:../adr/README.md[docs/adr/README.md] — índice dos ADRs com links relativos.

@@ -1,0 +1,19 @@
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: cinzel
+  namespace: edger
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: Host(`cinzel.app`) && !PathPrefix(`/auth/root-token`) && !PathPrefix(`/_health`)
+      middlewares:
+        - name: cloudflare-only
+        - name: cinzel-prefix
+      services:
+        - name: edger
+          passHostHeader: false
+          port: 3000
+  tls:
+    secretName: cinzel-tls

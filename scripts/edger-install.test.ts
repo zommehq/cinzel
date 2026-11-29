@@ -1,0 +1,1767 @@
+import { spawn, spawnSync } from "node:child_process"
+import {
+  chmodSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { describe, expect, test, vi } from "vitest"
+import {
+  assertSemver,
+  collectInstallEnv,
+  createInstallPackage,
+  fillManifest,
+  installEdger,
+  parseInstallArgs,
+  readRootKey,
+} from "./edger-install"
+
+import { fillLocalManifest } from "./lib/edger-local-manifest"
+import {
+  ApprovedSecretNames,
+  assertNoSecretEnvCollision,
+  manifestSecretNames,
+} from "./lib/edger-manifest"
+import { redactSecrets } from "./lib/redact"
+
+const root = fileURLToPath(new URL("..", import.meta.url))
+const secret = "ba-secret-0123456789abcdef0123456789abcd"
+const rootKey = "root-key-0123456789abcdef0123456789abcd"
+const databaseUrl = "libsql://db.cinzel.test/secret-database"
+const token = "db-token-should-never-print-xyz"
+const appUrl = "https://cinzel.app"
+const cfAccount = "cf-account-should-never-print-xyz"
+const cfEmailToken = "cf-email-token-should-never-print-xyz"
+const email = "cinzel-notify@example.com"
+const mcp = "mcp-key-should-not-enter-manifest"
+const opencodeKey = "opencode-zen-test-key-secret"
+const envName = "env-production-marker"
+const secrets = [
+  secret,
+  rootKey,
+  databaseUrl,
+  token,
+  appUrl,
+  cfAccount,
+  cfEmailToken,
+  email,
+  mcp,
+  opencodeKey,
+  envName,
+]
+
+const ADMIN_SCRIPT = `const configPath = process.argv[2]
+const config = JSON.parse(await Bun.file(configPath).text())
+const slash = configPath.lastIndexOf("/")
+const dir = configPath.slice(0, slash)
+let next = 0
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  async fetch(req) {
+    const id = String(next)
+    next += 1
+    const url = new URL(req.url)
+    const bytes = new Uint8Array(await req.arrayBuffer())
+    await Bun.write(dir + "/body-" + id + ".bin", bytes)
+    const meta = {
+      method: req.method,
+      pathname: url.pathname,
+      search: url.search,
+      authorization: req.headers.get("authorization") ?? "",
+      contentType: req.headers.get("content-type"),
+      origin: req.headers.get("origin"),
+    }
+    await Bun.write(dir + "/meta-" + id + ".json", JSON.stringify(meta))
+    const header = req.headers.get("authorization") ?? ""
+    if (header !== "Bearer " + config.rootKey) {
+      return new Response("unauthorized", { status: 401 })
+    }
+    if (config.delayMs) await Bun.sleep(config.delayMs)
+    if (url.pathname.endsWith("/promote")) {
+      return new Response(config.promoteBody, {
+        status: config.promoteStatus,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    return new Response(config.installBody, {
+      status: config.installStatus,
+      headers: { "content-type": "application/json" },
+    })
+  },
+})
+await Bun.write(dir + "/port", String(server.port))
+`
+
+const UNZIP_SCRIPT = `const proc = Bun.spawn(
+  ["unzip", "-p", process.argv[2], process.argv[3]],
+  { stdout: "pipe", stderr: "pipe" },
+)
+const code = await proc.exited
+const stdout = await new Response(proc.stdout).text()
+if (code !== 0) {
+  const stderr = await new Response(proc.stderr).text()
+  console.error(stderr)
+  process.exit(code === null ? 1 : code)
+}
+process.stdout.write(stdout)
+`
+
+interface CapturedRequest {
+  authorization: string
+  body: Buffer
+  contentType: string | null
+  method: string
+  origin: string | null
+  pathname: string
+  search: string
+}
+
+interface FakeAdmin {
+  baseUrl: string
+  requests: () => CapturedRequest[]
+  stop: () => Promise<void>
+}
+
+function expectClean(text: string): void {
+  for (const value of secrets) expect(text).not.toContain(value)
+}
+
+function installEnv(): Record<string, string> {
+  return {
+    APP_URL: appUrl,
+    AUTH_EMAIL_FROM: email,
+    BETTER_AUTH_SECRET: secret,
+    CLOUDFLARE_ACCOUNT_ID: cfAccount,
+    CLOUDFLARE_EMAIL_API_TOKEN: cfEmailToken,
+    DATABASE_AUTH_TOKEN: token,
+    DATABASE_URL: databaseUrl,
+    ENV: envName,
+    OPENCODE_CINZEL_API_KEY: opencodeKey,
+    AI_BASE_URL: "https://opencode.ai/zen/v1",
+    AI_MODEL: "gpt-6-luna",
+    AI_TRANSCRIPTION_MODEL: "parakeet-tdt-0.6b-v3",
+    AI_API: "responses",
+    AI_PROVIDER: "",
+    CINZEL_MCP_API_KEY: mcp,
+    ROOT_API_KEY: rootKey,
+    TRUSTED_ORIGINS: "   ",
+  }
+}
+
+function writeFixture(): string {
+  const dir = mkdtempSync(join(tmpdir(), "cinzel-edger-fixture-"))
+  writeFileSync(
+    join(dir, "manifest.yaml"),
+    readFileSync(join(root, "edger/manifest.yaml"), "utf8"),
+  )
+  writeFileSync(join(dir, "deno.json"), "{}\n")
+  return dir
+}
+
+function unzipEntry(zipPath: string, entry: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "cinzel-edger-unzip-"))
+  try {
+    const script = join(dir, "unzip.js")
+    writeFileSync(script, `${UNZIP_SCRIPT}\n`)
+    const result = spawnSync("bun", [script, zipPath, entry], {
+      encoding: "utf8",
+    })
+    if (result.status !== 0) {
+      throw new Error(result.stderr || "unzip failed")
+    }
+    return result.stdout
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function isCaptured(value: unknown): value is Omit<CapturedRequest, "body"> {
+  if (!value || typeof value !== "object") return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.method === "string" &&
+    typeof record.pathname === "string" &&
+    typeof record.search === "string" &&
+    typeof record.authorization === "string" &&
+    (record.contentType === null || typeof record.contentType === "string") &&
+    (record.origin === null || typeof record.origin === "string")
+  )
+}
+
+async function startFakeAdmin(options: {
+  delayMs?: number
+  installBody: string
+  installStatus: number
+  promoteBody?: string
+  promoteStatus?: number
+}): Promise<FakeAdmin> {
+  const dir = mkdtempSync(join(tmpdir(), "cinzel-edger-admin-"))
+  chmodSync(dir, 0o700)
+  const scriptPath = join(dir, "admin.js")
+  const configPath = join(dir, "config.json")
+  writeFileSync(scriptPath, `${ADMIN_SCRIPT}\n`)
+  writeFileSync(
+    configPath,
+    `${JSON.stringify({
+      delayMs: options.delayMs ?? 0,
+      installBody: options.installBody,
+      installStatus: options.installStatus,
+      promoteBody: options.promoteBody ?? "",
+      promoteStatus: options.promoteStatus ?? 200,
+      rootKey,
+    })}\n`,
+    { mode: 0o600 },
+  )
+  const child = spawn("bun", [scriptPath, configPath], {
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let stderr = ""
+  child.stderr?.setEncoding("utf8")
+  child.stderr?.on("data", (chunk: string) => {
+    stderr = `${stderr}${chunk}`.slice(-4000)
+  })
+  let exited = false
+  child.once("exit", () => {
+    exited = true
+  })
+  const stop = async () => {
+    if (child.exitCode === null && !exited) {
+      child.kill("SIGTERM")
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL")
+          resolve()
+        }, 1000)
+        child.once("exit", () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    }
+    rmSync(dir, { recursive: true, force: true })
+  }
+  try {
+    const port = await waitForPort(join(dir, "port"), () => exited, stderrOf)
+    return {
+      baseUrl: `http://127.0.0.1:${port}`,
+      requests: () => readCaptured(dir),
+      stop,
+    }
+  } catch (error) {
+    await stop()
+    throw error
+  }
+
+  function stderrOf(): string {
+    return stderr.split(rootKey).join("[redacted]")
+  }
+}
+
+function waitForPort(
+  portFile: string,
+  hasExited: () => boolean,
+  stderrOf: () => string,
+): Promise<number> {
+  const started = Date.now()
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      if (hasExited()) {
+        reject(new Error(`fake admin exited: ${stderrOf()}`))
+        return
+      }
+      if (exists(portFile)) {
+        const text = readFileSync(portFile, "utf8").trim()
+        if (/^\d+$/.test(text)) {
+          resolve(Number(text))
+          return
+        }
+      }
+      if (Date.now() - started > 5000) {
+        reject(new Error(`fake admin did not listen: ${stderrOf()}`))
+        return
+      }
+      setTimeout(tick, 25)
+    }
+    tick()
+  })
+}
+
+function exists(path: string): boolean {
+  try {
+    statSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function readCaptured(dir: string): CapturedRequest[] {
+  if (!exists(dir)) return []
+  const names = readdirSync(dir)
+    .filter((name) => /^meta-\d+\.json$/.test(name))
+    .sort(
+      (left, right) => Number(left.slice(5, -5)) - Number(right.slice(5, -5)),
+    )
+  return names.map((name) => {
+    const parsed: unknown = JSON.parse(readFileSync(join(dir, name), "utf8"))
+    if (!isCaptured(parsed)) throw new Error("bad admin capture")
+    const id = name.slice(5, -5)
+    return { ...parsed, body: readFileSync(join(dir, `body-${id}.bin`)) }
+  })
+}
+
+async function capture(
+  run: () => Promise<void>,
+): Promise<{ error?: unknown; logs: string }> {
+  const lines: string[] = []
+  const log = console.log
+  const error = console.error
+  const write = (...args: unknown[]) => {
+    lines.push(args.map((item) => String(item)).join(" "))
+  }
+  console.log = write
+  console.error = write
+  try {
+    await run()
+    return { logs: lines.join("\n") }
+  } catch (caught) {
+    return { error: caught, logs: lines.join("\n") }
+  } finally {
+    console.log = log
+    console.error = error
+  }
+}
+
+describe("edger-install", () => {
+  test("preserves vault declarations without serializing any secret value", () => {
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const names = manifestSecretNames(template)
+    const values = new Map(Object.entries(installEnv()))
+    for (const [index, name] of names.entries())
+      values.set(name, `fixture-vault-value-${index}`)
+    const filled = fillManifest(template, null, "1.2.3", values)
+    expect(manifestSecretNames(filled)).toEqual(names)
+    for (const [index, name] of names.entries()) {
+      expect(filled).not.toContain(`fixture-vault-value-${index}`)
+      expect(filled).not.toMatch(new RegExp(`^  ${name}:`, "m"))
+      expect(
+        redactSecrets(`fixture-vault-value-${index}`, {
+          [name]: `fixture-vault-value-${index}`,
+        }),
+      ).toBe("[redacted]")
+    }
+  })
+
+  test("installs without any vault values even on a staged path", async () => {
+    const admin = await startFakeAdmin({
+      installBody: "{}",
+      installStatus: 201,
+    })
+    const fixture = writeFixture()
+    try {
+      const env = installEnv()
+      const names = manifestSecretNames(
+        readFileSync(join(fixture, "manifest.yaml"), "utf8"),
+      )
+      for (const name of names) delete env[name]
+      const result = await capture(() =>
+        installEdger({
+          artifactDir: fixture,
+          build: false,
+          env,
+          host: null,
+          noPromote: true,
+          rootKey,
+          staged: true,
+          url: admin.baseUrl,
+          version: "1.2.3",
+        }),
+      )
+      expect(result.error).toBeUndefined()
+      expect(admin.requests()).toHaveLength(1)
+      const request = admin.requests()[0]
+      if (!request) throw new Error("missing install request")
+      expect(request.search).toBe("?staged=true")
+      const zip = join(fixture, "uploaded.zip")
+      writeFileSync(zip, request.body)
+      expect(manifestSecretNames(unzipEntry(zip, "manifest.yaml"))).toEqual(
+        names,
+      )
+    } finally {
+      await admin.stop()
+      rmSync(fixture, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test.each(ApprovedSecretNames)(
+    "rejects approved env name %s without relying on declarations",
+    (name) => {
+      expect(() =>
+        assertNoSecretEnvCollision(
+          `env:\n  "${name}": "fixture-collision-value"\n`,
+        ),
+      ).toThrow(`manifest secret ${name} must not also appear in env`)
+    },
+  )
+
+  test("rejects BOM and every unsupported control character before parsing", () => {
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const codes = [
+      ...Array.from({ length: 32 }, (_, index) => index),
+      ...Array.from({ length: 33 }, (_, index) => index + 0x7f),
+      0xfeff,
+    ].filter((code) => code !== 0x09 && code !== 0x0a)
+    for (const code of codes) {
+      expect(
+        () =>
+          manifestSecretNames(
+            `# fixture${String.fromCharCode(code)}comment\n${template}`,
+          ),
+        `U+${code.toString(16)}`,
+      ).toThrow(/BOM or unsupported control/)
+    }
+    expect(manifestSecretNames(template.replaceAll("\n", "\r\n"))).toEqual(
+      ApprovedSecretNames,
+    )
+    expect(manifestSecretNames(`# fixture\tcomment\n${template}`)).toEqual(
+      ApprovedSecretNames,
+    )
+  })
+
+  test.each([false, true])(
+    "rejects BOM secret collision before transport (staged=%s)",
+    async (staged) => {
+      const fixture = writeFixture()
+      const transport = vi.fn(async () => new Response("{}", { status: 201 }))
+      vi.stubGlobal("fetch", transport)
+      try {
+        const path = join(fixture, "manifest.yaml")
+        const template = readFileSync(path, "utf8")
+        const declarations = template.match(/^secrets:\n(?: {2}- .*\n)+/m)?.[0]
+        if (!declarations) throw new Error("missing fixture declarations")
+        const reordered = declarations + template.replace(declarations, "")
+        writeFileSync(
+          path,
+          "\uFEFF" +
+            reordered.replace(
+              "env:\n",
+              'env:\n  "AI_GATEWAY_API_KEY": "fixture-collision-value"\n',
+            ),
+        )
+        const result = await capture(() =>
+          installEdger({
+            artifactDir: fixture,
+            build: false,
+            env: installEnv(),
+            host: null,
+            rootKey,
+            staged,
+            noPromote: staged,
+            url: "http://127.0.0.1:19080",
+            version: "1.2.3",
+          }),
+        )
+        expect(transport.mock.calls).toHaveLength(0)
+        expect(String(result.error)).toMatch(/manifest/)
+        expect(String(result.error)).not.toContain("fixture-collision-value")
+      } finally {
+        vi.unstubAllGlobals()
+        rmSync(fixture, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.each([false, true])(
+    "rejects incomplete or repeated declarations before packaging or transport (staged=%s)",
+    async (staged) => {
+      const fixture = writeFixture()
+      const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-refusal-"))
+      const transport = vi.fn(async () => new Response("{}", { status: 201 }))
+      vi.stubGlobal("fetch", transport)
+      try {
+        const path = join(fixture, "manifest.yaml")
+        const template = readFileSync(path, "utf8")
+        const names = manifestSecretNames(template)
+        const cases = [
+          {
+            label: "legacy",
+            template: template.replace(/^secrets:\n(?: {2}- .*\n)+/m, ""),
+          },
+          ...names.map((name) => ({
+            label: name,
+            template: template.replace(`  - ${name}\n`, ""),
+          })),
+          {
+            label: "duplicate",
+            template: template.replace(
+              "secrets:\n",
+              `secrets:\n  - ${names[0]}\n`,
+            ),
+          },
+          {
+            label: "duplicate-block",
+            template: template.replace("env:\n", "secrets:\nenv:\n"),
+          },
+          {
+            label: "extra",
+            template: template.replace(
+              "secrets:\n",
+              "secrets:\n  - UNAPPROVED_NAME\n",
+            ),
+          },
+          // A Unicode space after a name is part of the YAML scalar, so the
+          // serialized set would differ from the approved one.
+          ...["\u2028", "\u2029", "\u00a0"].map((suffix) => ({
+            label: `unicode-suffix-${suffix.codePointAt(0)?.toString(16)}`,
+            template: template.replace(
+              `  - ${names[0]}\n`,
+              `  - ${names[0]}${suffix}\n`,
+            ),
+          })),
+        ]
+        for (const item of cases) {
+          transport.mockClear()
+          writeFileSync(path, item.template)
+          const result = await capture(() =>
+            installEdger({
+              artifactDir: fixture,
+              build: false,
+              env: installEnv(),
+              host: null,
+              rootKey,
+              staged,
+              noPromote: staged,
+              tempParent: scratch,
+              url: "http://127.0.0.1:19080",
+              version: "1.2.3",
+            }),
+          )
+          expect.soft(transport.mock.calls, item.label).toHaveLength(0)
+          expect
+            .soft(String(result.error), item.label)
+            .toMatch(/manifest secret/)
+          expect.soft(readdirSync(scratch), item.label).toEqual([])
+        }
+      } finally {
+        vi.unstubAllGlobals()
+        rmSync(fixture, { recursive: true, force: true })
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.each([
+    '  BETTER_AUTH_SECRET: ""',
+    '  DATABASE_AUTH_TOKEN: ""',
+    '  CLOUDFLARE_EMAIL_API_TOKEN: ""',
+    '  AI_GATEWAY_API_KEY: ""',
+    '  "BETTER_AUTH_SECRET": "fixture-collision-value"',
+    "  'AI_GATEWAY_API_KEY': ''",
+    '  CINZEL_ROOT_TOKEN: "fixture-collision-value"',
+  ])(
+    "rejects a forged collision before contacting admin: %s",
+    async (collision) => {
+      const admin = await startFakeAdmin({
+        installBody: "{}",
+        installStatus: 201,
+      })
+      const fixture = writeFixture()
+      try {
+        const path = join(fixture, "manifest.yaml")
+        writeFileSync(
+          path,
+          readFileSync(path, "utf8").replace("env:\n", `env:\n${collision}\n`),
+        )
+        const result = await capture(() =>
+          installEdger({
+            artifactDir: fixture,
+            build: false,
+            env: installEnv(),
+            host: null,
+            rootKey,
+            staged: true,
+            url: admin.baseUrl,
+            version: "1.2.3",
+          }),
+        )
+        expect(String(result.error)).toMatch(/must not also appear in env/)
+        expect(String(result.error)).not.toContain("fixture-collision-value")
+        expect(admin.requests()).toEqual([])
+      } finally {
+        await admin.stop()
+        rmSync(fixture, { recursive: true, force: true })
+      }
+    },
+    20_000,
+  )
+
+  test.each([
+    ["env:\n", 'env: { BETTER_AUTH_SECRET: "" }\n'],
+    ["secrets:\n", "secrets: [BETTER_AUTH_SECRET]\n"],
+    ["env:\n", '"env":\n'],
+  ])("fails closed on unsupported template syntax %s", (from, to) => {
+    const template = readFileSync(
+      join(root, "edger/manifest.yaml"),
+      "utf8",
+    ).replace(from, to)
+    expect(() =>
+      fillManifest(template, null, "1.2.3", collectInstallEnv(installEnv())),
+    ).toThrow(/manifest/)
+  })
+
+  test("the dedicated local path moves vault names into env with escaped values", () => {
+    const envValues = new Map(
+      Object.entries({
+        ...installEnv(),
+        ENV: "local",
+        DATABASE_URL: "http://127.0.0.1:8081",
+        CINZEL_ROOT_TOKEN: 'fixture-"quoted"-value\nnext',
+      }),
+    )
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const local = fillLocalManifest({
+      adminUrl: "http://127.0.0.1:19080",
+      envValues,
+      host: "cinzel.localhost",
+      template,
+    })
+    expect(local).not.toContain("secrets:")
+    // DJA-612: local development delivers by direct fetch; the egress
+    // block (and its comment run) is cut like the secrets block.
+    expect(local).not.toContain("egress:")
+    expect(local).toContain(`BETTER_AUTH_SECRET: "${secret}"`)
+    expect(local).toContain(
+      'CINZEL_ROOT_TOKEN: "fixture-\\"quoted\\"-value\\nnext"',
+    )
+    expect(local).toContain('hosts:\n  - "cinzel.localhost"')
+    expect(local).toContain('DATABASE_URL: "http://127.0.0.1:8081"')
+    for (const name of manifestSecretNames(template))
+      expect(local).toMatch(new RegExp(`^  ${name}:`, "m"))
+    const production = fillManifest(template, null, "1.2.3", envValues)
+    expect(production).not.toContain(secret)
+    expect(manifestSecretNames(production)).toEqual(ApprovedSecretNames)
+  })
+
+  test.each([
+    ["http://127.0.0.1:8081", "127.0.0.1:8081"],
+    ["http://localhost:18443/", "localhost:18443"],
+    ["http://127.0.0.1", "127.0.0.1:80"],
+    ["http://localhost:80/", "localhost:80"],
+  ])(
+    "local database grants only the exact destination %s",
+    (database, target) => {
+      const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+      const local = fillLocalManifest({
+        adminUrl: "http://127.0.0.1:19080",
+        envValues: new Map(
+          Object.entries({
+            ...installEnv(),
+            ENV: "local",
+            DATABASE_URL: database,
+          }),
+        ),
+        host: "cinzel.localhost",
+        template,
+      })
+      expect(local).toContain(`allowNet:\n  - "${target}"\n`)
+      expect(local).toContain("  - cinzel.edger.svc.cluster.local:8080")
+      expect(local).not.toMatch(
+        /^\s*-\s*["']?(?:localhost|127\.0\.0\.1)["']?\s*$/m,
+      )
+      expect(readFileSync(join(root, "edger/manifest.yaml"), "utf8")).toBe(
+        template,
+      )
+      const production = fillManifest(
+        template,
+        null,
+        "1.2.3",
+        collectInstallEnv(installEnv()),
+      )
+      expect(production).toContain(`DATABASE_URL: "${databaseUrl}"`)
+      expect(production).not.toContain(target)
+    },
+  )
+
+  test.each([
+    "127.0.0.1:8081",
+    '"127.0.0.1:8081"',
+    "'127.0.0.1:8081' # existing",
+  ])("local database does not duplicate an existing permission %s", (entry) => {
+    const template = readFileSync(
+      join(root, "edger/manifest.yaml"),
+      "utf8",
+    ).replace("allowNet:\n", `allowNet:\n  - ${entry}\n`)
+    const local = fillLocalManifest({
+      adminUrl: "http://127.0.0.1:19080",
+      envValues: new Map(
+        Object.entries({
+          ...installEnv(),
+          ENV: "local",
+          DATABASE_URL: "http://127.0.0.1:8081",
+        }),
+      ),
+      host: "cinzel.localhost",
+      template,
+    })
+    const block = local.split("allowNet:\n")[1]?.split(/^\S/m)[0] ?? ""
+    expect(block.match(/127\.0\.0\.1:8081/g)).toHaveLength(1)
+  })
+
+  test.each([
+    undefined,
+    "",
+    "invalid",
+    "https://localhost:8081",
+    "http://remote.test:8081",
+    "http://127.0.0.1.evil.test:8081",
+    "http://localhost.evil.test",
+    "http://user:pass@localhost:8081",
+    "http://localhost:8081/?secret=x",
+    "http://localhost:8081/#fragment",
+    "http://localhost/path",
+    "http://127.1:8081",
+    "http://0x7f000001:8081",
+    "http://localhost:8081?",
+    "http://localhost:8081#",
+  ])("local database rejects unsafe or absent URL %s", (database) => {
+    const envValues = new Map(Object.entries({ ...installEnv(), ENV: "local" }))
+    if (database === undefined) envValues.delete("DATABASE_URL")
+    else envValues.set("DATABASE_URL", database)
+    expect(() =>
+      fillLocalManifest({
+        adminUrl: "http://127.0.0.1:19080",
+        envValues,
+        host: "cinzel.localhost",
+        template: readFileSync(join(root, "edger/manifest.yaml"), "utf8"),
+      }),
+    ).toThrowError("local manifest requires a loopback HTTP DATABASE_URL")
+  })
+
+  test.each([
+    "# allowNet:\n",
+    "other:\n  allowNet:\n",
+    "allowNet: [localhost]\n",
+    "allowNet: true\n",
+  ])("local database refuses unsupported allowNet %s", (replacement) => {
+    const template = readFileSync(
+      join(root, "edger/manifest.yaml"),
+      "utf8",
+    ).replace("allowNet:\n", replacement)
+    expect(() =>
+      fillLocalManifest({
+        adminUrl: "http://127.0.0.1:19080",
+        envValues: new Map(
+          Object.entries({
+            ...installEnv(),
+            ENV: "local",
+            DATABASE_URL: "http://127.0.0.1:8081",
+          }),
+        ),
+        host: "cinzel.localhost",
+        template,
+      }),
+    ).toThrowError("manifest template is missing allowNet")
+  })
+
+  test("local database ignores a matching destination in another block or comment", () => {
+    const template = readFileSync(
+      join(root, "edger/manifest.yaml"),
+      "utf8",
+    ).replace(
+      "allowNet:\n",
+      "other:\n  - 127.0.0.1:8081\n# allowNet:\n#  - 127.0.0.1:8081\nallowNet:\n",
+    )
+    const local = fillLocalManifest({
+      adminUrl: "http://127.0.0.1:19080",
+      envValues: new Map(
+        Object.entries({
+          ...installEnv(),
+          ENV: "local",
+          DATABASE_URL: "http://127.0.0.1:8081",
+        }),
+      ),
+      host: "cinzel.localhost",
+      template,
+    })
+    expect(local).toContain('allowNet:\n  - "127.0.0.1:8081"\n')
+  })
+
+  test.each([
+    "https://cinzel.app",
+    "http://127.0.0.1.evil.test",
+    "http://localhost.evil.test",
+    "http://user@localhost",
+    "https://localhost",
+  ])("rejects a local fallback at %s", (adminUrl) => {
+    expect(() =>
+      fillLocalManifest({
+        adminUrl,
+        envValues: new Map([["ENV", "local"]]),
+        host: "cinzel.localhost",
+        template: "",
+      }),
+    ).toThrow(/loopback/)
+  })
+
+  test("rejects local fallback for a production environment even on loopback", () => {
+    expect(() =>
+      fillLocalManifest({
+        adminUrl: "http://127.0.0.1:19080",
+        envValues: new Map([["ENV", "production"]]),
+        host: "cinzel.localhost",
+        template: "",
+      }),
+    ).toThrow(/ENV=local/)
+  })
+
+  test("accepts only a semver without leading zeros as the version", () => {
+    expect(assertSemver("1.2.3")).toBe("1.2.3")
+    expect(() => assertSemver("")).toThrow(/semver/)
+    expect(() => assertSemver("01.2.3")).toThrow(/semver/)
+    expect(() => assertSemver("1.02.3")).toThrow(/semver/)
+  })
+
+  test("has no default version: the release chooses it", () => {
+    const args = [
+      "bun",
+      "script",
+      "--url",
+      "https://edger.example",
+      "--no-host",
+    ]
+    expect(() => parseInstallArgs(args)).toThrow(/--version is required/)
+    expect(() => parseInstallArgs([...args, "--version", "abc"])).toThrow(
+      /semver/,
+    )
+    expect(parseInstallArgs([...args, "--version", "1.0.0"]).version).toBe(
+      "1.0.0",
+    )
+  })
+
+  test("requires only non-secret configuration and ignores vault values", () => {
+    for (const key of ["ENV", "APP_URL", "DATABASE_URL"]) {
+      const env = installEnv()
+      delete env[key]
+      expect(() => collectInstallEnv(env)).toThrow(`${key} is required`)
+    }
+    const env = {
+      ...installEnv(),
+      BETTER_AUTH_SECRET: "short",
+      CINZEL_ROOT_TOKEN: "short",
+    }
+    const values = collectInstallEnv(env)
+    for (const key of manifestSecretNames(
+      readFileSync(join(root, "edger/manifest.yaml"), "utf8"),
+    )) {
+      expect([...values.keys()]).not.toContain(key)
+    }
+    expect(values.has("TRUSTED_ORIGINS")).toBe(false)
+    expect(values.get("CLOUDFLARE_ACCOUNT_ID")).toBe(cfAccount)
+  })
+
+  test("passes AUTH_SIGNUP through and refuses unknown values", () => {
+    expect(
+      collectInstallEnv({ ...installEnv(), AUTH_SIGNUP: "invite" }).get(
+        "AUTH_SIGNUP",
+      ),
+    ).toBe("invite")
+    expect(collectInstallEnv(installEnv()).has("AUTH_SIGNUP")).toBe(false)
+    let message = ""
+    try {
+      collectInstallEnv({ ...installEnv(), AUTH_SIGNUP: "closed" })
+    } catch (error) {
+      message = error instanceof Error ? error.message : ""
+    }
+    expect(message).toMatch(/AUTH_SIGNUP/)
+    expect(message).not.toContain("closed")
+  })
+
+  test("passes AUTH_IP_HEADERS through when configured", () => {
+    expect(
+      collectInstallEnv({
+        ...installEnv(),
+        AUTH_IP_HEADERS: "x-real-ip",
+      }).get("AUTH_IP_HEADERS"),
+    ).toBe("x-real-ip")
+    expect(collectInstallEnv(installEnv()).has("AUTH_IP_HEADERS")).toBe(false)
+  })
+
+  // CIN-89: the collab flag is optional and non-secret: an explicit value
+  // passes through verbatim and absent/blank never invents a value.
+  test.each(["true", "false"])(
+    "passes an explicit COLLAB_ENABLED through as %s",
+    (value) => {
+      expect(
+        collectInstallEnv({ ...installEnv(), COLLAB_ENABLED: value }).get(
+          "COLLAB_ENABLED",
+        ),
+      ).toBe(value)
+    },
+  )
+
+  test("leaves COLLAB_ENABLED out of the collection when unset or blank", () => {
+    expect(collectInstallEnv(installEnv()).has("COLLAB_ENABLED")).toBe(false)
+    expect(
+      collectInstallEnv({ ...installEnv(), COLLAB_ENABLED: "   " }).has(
+        "COLLAB_ENABLED",
+      ),
+    ).toBe(false)
+  })
+
+  // Non-secret model configuration still travels through env.
+  test("passes configured AI values and drops empty AI_PROVIDER", () => {
+    const values = collectInstallEnv(installEnv())
+    expect(values.has("OPENCODE_CINZEL_API_KEY")).toBe(false)
+    expect(values.get("AI_BASE_URL")).toBe("https://opencode.ai/zen/v1")
+    expect(values.get("AI_MODEL")).toBe("gpt-6-luna")
+    expect(values.get("AI_TRANSCRIPTION_MODEL")).toBe("parakeet-tdt-0.6b-v3")
+    expect(values.get("AI_API")).toBe("responses")
+    expect(values.has("AI_PROVIDER")).toBe(false)
+  })
+
+  // The generic key belongs to the vault; embedding settings remain configuration.
+  test("omits the generic AI key and passes the embeddings settings", () => {
+    const values = collectInstallEnv({
+      ...installEnv(),
+      AI_API_KEY: "generic-gateway-key-for-test",
+      AI_GATEWAY_API_KEY: "fixture-vercel-key",
+      AI_CHAT_MODELS: "vendor/a,vendor/b",
+      AI_CHAT_BASE_URL: "https://gateway.invalid/v1",
+      AI_EMBEDDINGS_DIMENSIONS: "256",
+      AI_EMBEDDINGS_MODEL: "embeddinggemma-300m",
+    })
+    expect(values.has("AI_API_KEY")).toBe(false)
+    expect(values.has("AI_GATEWAY_API_KEY")).toBe(false)
+    expect(values.get("AI_CHAT_MODELS")).toBe("vendor/a,vendor/b")
+    expect(values.get("AI_CHAT_BASE_URL")).toBe("https://gateway.invalid/v1")
+    expect(values.get("AI_EMBEDDINGS_MODEL")).toBe("embeddinggemma-300m")
+    expect(values.get("AI_EMBEDDINGS_DIMENSIONS")).toBe("256")
+  })
+
+  test("requires a remote DATABASE_URL when ENV=production", () => {
+    const production = { ...installEnv(), ENV: "production" }
+    let message = ""
+    try {
+      collectInstallEnv({ ...production, DATABASE_URL: "file:.data/x.db" })
+    } catch (error) {
+      message = error instanceof Error ? error.message : ""
+    }
+    expect(message).toMatch(/DATABASE_URL/)
+    expect(message).not.toContain("file:.data/x.db")
+    for (const url of [
+      "libsql://db.cinzel.test/cinzel",
+      "https://db.cinzel.test",
+      "http://127.0.0.1:8080",
+    ]) {
+      expect(
+        collectInstallEnv({ ...production, DATABASE_URL: url }).get(
+          "DATABASE_URL",
+        ),
+      ).toBe(url)
+    }
+    expect(
+      collectInstallEnv({
+        ...installEnv(),
+        DATABASE_URL: "file:.data/x.db",
+      }).get("DATABASE_URL"),
+    ).toBe("file:.data/x.db")
+  })
+
+  test("reads the root key from a 0600 file or from EDGER_ROOT_KEY", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cinzel-edger-key-"))
+    try {
+      const path = join(dir, "root-key")
+      writeFileSync(path, `${rootKey}\n`, { mode: 0o600 })
+      expect(
+        readRootKey(path, { EDGER_ROOT_KEY: "other-root-key-not-used-here" }),
+      ).toBe(rootKey)
+      expect(readRootKey(undefined, { EDGER_ROOT_KEY: `${rootKey}\n` })).toBe(
+        rootKey,
+      )
+      let message = ""
+      try {
+        readRootKey(undefined, {})
+      } catch (error) {
+        message = error instanceof Error ? error.message : ""
+      }
+      expect(message).toMatch(/EDGER_ROOT_KEY/)
+      expect(message).not.toContain(rootKey)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("refuses a group/world-readable root key file without echoing it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cinzel-edger-key-mode-"))
+    try {
+      const path = join(dir, "root-key")
+      writeFileSync(path, `${rootKey}\n`, { mode: 0o600 })
+      chmodSync(path, 0o644)
+      let message = ""
+      try {
+        readRootKey(path, {})
+      } catch (error) {
+        message = error instanceof Error ? error.message : ""
+      }
+      expect(message).toMatch(/group or others/)
+      expect(message).not.toContain(rootKey)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("parses the production flags", () => {
+    expect(
+      parseInstallArgs([
+        "bun",
+        "scripts/edger-install.ts",
+        "--",
+        "--url",
+        "https://edger.example",
+        "--host",
+        "cinzel.app",
+        "--version",
+        "1.2.3",
+        "--no-build",
+        "--staged",
+        "--root-key-file",
+        "/tmp/root-key",
+      ]),
+    ).toEqual({
+      build: false,
+      host: "cinzel.app",
+      noPromote: false,
+      rootKeyFile: "/tmp/root-key",
+      staged: true,
+      url: "https://edger.example",
+      version: "1.2.3",
+    })
+    expect(() =>
+      parseInstallArgs(["bun", "script", "--url", "http://127.0.0.1:9"]),
+    ).toThrow(/--host or --no-host is required/)
+  })
+
+  test("requires --staged when --no-promote is set", () => {
+    const args = [
+      "bun",
+      "script",
+      "--url",
+      "https://edger.example",
+      "--no-host",
+      "--version",
+      "1.2.3",
+    ]
+    expect(() => parseInstallArgs([...args, "--no-promote"])).toThrow(
+      /--no-promote requires --staged/,
+    )
+    expect(
+      parseInstallArgs([...args, "--staged", "--no-promote"]),
+    ).toMatchObject({
+      noPromote: true,
+      staged: true,
+    })
+  })
+
+  test("--no-host installs on the name route only", () => {
+    expect(
+      parseInstallArgs([
+        "bun",
+        "script",
+        "--url",
+        "http://127.0.0.1:9",
+        "--no-host",
+        "--version",
+        "1.2.3",
+      ]).host,
+    ).toBeNull()
+    expect(() =>
+      parseInstallArgs([
+        "bun",
+        "script",
+        "--url",
+        "http://127.0.0.1:9",
+        "--no-host",
+        "--host",
+        "cinzel.app",
+      ]),
+    ).toThrow(/exclusive/)
+
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-nohost-"))
+    try {
+      const pkg = createInstallPackage({
+        artifactDir: fixture,
+        env: installEnv(),
+        envValues: collectInstallEnv(installEnv()),
+        host: null,
+        tempParent: scratch,
+        version: "1.2.3",
+      })
+      const manifest = readFileSync(pkg.manifestPath, "utf8")
+      expect(manifest).not.toMatch(/^\s*#?\s*hosts:/m)
+      expect(manifest).not.toMatch(/^\s*#?\s*-\s+"?cinzel\.djalmajr\.dev/m)
+      expect(manifest).toContain('basePath: "/"')
+      expect(manifest).toContain('version: "1.2.3"')
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  // Mutation captured: the installer must not drop the finite-admission keys (queue 32 /
+  // 2 processes / 5s deadline) or the basePath/egress when filling version/hosts/env.
+  test("filling the real template preserves finite admission, basePath and egress", () => {
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const filled = fillManifest(
+      template,
+      "cinzel.localhost",
+      "0.0.0-test",
+      new Map<string, string>([
+        ["APP_URL", "http://cinzel.localhost:19080"],
+        ["BETTER_AUTH_SECRET", "0123456789abcdef0123456789abcdef"],
+        ["DATABASE_URL", "http://127.0.0.1:8080"],
+        ["ENV", "local"],
+      ]),
+    )
+    expect(filled).toContain("queueLimit: 32")
+    expect(filled).toContain("maxProcesses: 2")
+    expect(filled).toContain("minProcesses: 1")
+    expect(filled).toContain('queueTimeout: "5s"')
+    expect(filled).toContain('basePath: "/"')
+    // DJA-612: the egress guard block survives the fill.
+    expect(filled).toMatch(/^egress:\n {2}enabled: true\n/m)
+    expect(filled).toContain("cinzel.edger.svc.cluster.local:8080")
+    expect(filled).toContain("api.cloudflare.com:443")
+    expect(filled).toContain("ai-gateway.vercel.sh:443")
+    expect(filled).toContain('version: "0.0.0-test"')
+    expect(filled).toContain('  - "cinzel.localhost"')
+    expect(filled).toContain('ENV: "local"')
+  })
+
+  test("writes hosts, version and private modes, and drops empty env keys", () => {
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-stage-"))
+    const configuredEnv = { ...installEnv(), AUTH_IP_HEADERS: "x-real-ip" }
+    try {
+      const pkg = createInstallPackage({
+        artifactDir: fixture,
+        env: configuredEnv,
+        envValues: collectInstallEnv(configuredEnv),
+        host: "cinzel.app",
+        tempParent: scratch,
+        version: "1.2.3",
+      })
+      expect(statSync(pkg.parent).mode & 0o777).toBe(0o700)
+      expect(statSync(pkg.manifestPath).mode & 0o777).toBe(0o600)
+      const manifest = readFileSync(pkg.manifestPath, "utf8")
+      expect(manifest).toContain('version: "1.2.3"')
+      expect(manifest).toContain('  - "cinzel.app"')
+      expect(manifest).toContain(`ENV: "${envName}"`)
+      expect(manifest).toContain(`APP_URL: "${appUrl}"`)
+      expect(manifest).not.toContain(secret)
+      expect(manifest).toContain(`DATABASE_URL: "${databaseUrl}"`)
+      expect(manifest).not.toContain(opencodeKey)
+      expect(manifest).toContain('AI_BASE_URL: "https://opencode.ai/zen/v1"')
+      expect(manifest).toContain('AI_MODEL: "gpt-6-luna"')
+      expect(manifest).toContain(
+        'AI_TRANSCRIPTION_MODEL: "parakeet-tdt-0.6b-v3"',
+      )
+      expect(manifest).toContain('AI_API: "responses"')
+      expect(manifest).not.toContain(token)
+      expect(manifest).toContain(`CLOUDFLARE_ACCOUNT_ID: "${cfAccount}"`)
+      expect(manifest).not.toContain(cfEmailToken)
+      expect(manifest).toContain(`AUTH_EMAIL_FROM: "${email}"`)
+      expect(manifest).toContain('AUTH_IP_HEADERS: "x-real-ip"')
+      expect(manifest).not.toContain("TRUSTED_ORIGINS")
+      expect(manifest).not.toContain("CINZEL_MCP_API_KEY")
+      expect(manifest).not.toContain(rootKey)
+      expect(manifest).not.toMatch(/:\s*""/)
+      expect(manifest).toContain("/favicon.ico")
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  // CIN-89: an explicit value must reach the packaged manifest on disk.
+  test.each(["true", "false"])(
+    "packs an explicit COLLAB_ENABLED=%s into the packaged manifest",
+    (value) => {
+      const fixture = writeFixture()
+      const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-collab-"))
+      try {
+        const env = { ...installEnv(), COLLAB_ENABLED: value }
+        const pkg = createInstallPackage({
+          artifactDir: fixture,
+          env,
+          envValues: collectInstallEnv(env),
+          host: null,
+          tempParent: scratch,
+          version: "1.2.3",
+        })
+        const manifest = readFileSync(pkg.manifestPath, "utf8")
+        expect(manifest).toContain(`COLLAB_ENABLED: "${value}"`)
+        expect(manifest).not.toMatch(/:\s*""/)
+      } finally {
+        rmSync(fixture, { recursive: true, force: true })
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test("never writes COLLAB_ENABLED to the packaged manifest when unset or blank", () => {
+    for (const env of [
+      installEnv(),
+      { ...installEnv(), COLLAB_ENABLED: "" },
+      { ...installEnv(), COLLAB_ENABLED: "  " },
+    ]) {
+      const fixture = writeFixture()
+      const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-collab-off-"))
+      try {
+        const pkg = createInstallPackage({
+          artifactDir: fixture,
+          env,
+          envValues: collectInstallEnv(env),
+          host: null,
+          tempParent: scratch,
+          version: "1.2.3",
+        })
+        expect(readFileSync(pkg.manifestPath, "utf8")).not.toContain(
+          "COLLAB_ENABLED",
+        )
+      } finally {
+        rmSync(fixture, { recursive: true, force: true })
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    }
+  })
+
+  test("creates the temporary directory 0700 and restores the umask", () => {
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-umask-"))
+    const broken = mkdtempSync(join(tmpdir(), "cinzel-edger-broken-"))
+    const before = process.umask()
+    try {
+      const pkg = createInstallPackage({
+        artifactDir: fixture,
+        env: installEnv(),
+        envValues: collectInstallEnv(installEnv()),
+        host: "cinzel.app",
+        tempParent: scratch,
+        version: "1.2.3",
+      })
+      try {
+        expect(process.umask()).toBe(before)
+        expect(statSync(pkg.parent).mode & 0o777).toBe(0o700)
+      } finally {
+        rmSync(pkg.parent, { recursive: true, force: true })
+      }
+      expect(() =>
+        createInstallPackage({
+          artifactDir: broken,
+          env: installEnv(),
+          envValues: collectInstallEnv(installEnv()),
+          host: "cinzel.app",
+          tempParent: scratch,
+          version: "1.2.3",
+        }),
+      ).toThrow(/manifest template is missing/)
+      expect(process.umask()).toBe(before)
+      expect(readdirSync(scratch)).toEqual([])
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+      rmSync(broken, { recursive: true, force: true })
+    }
+  })
+
+  test("posts a zip whose manifest is filled and does not print secrets", async () => {
+    const echoed = secrets.join(" ")
+    const admin = await startFakeAdmin({
+      installBody: JSON.stringify({
+        echo: echoed,
+        name: "cinzel",
+        staged: false,
+        version: "1.2.3",
+      }),
+      installStatus: 201,
+    })
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-run-"))
+    try {
+      const captured = await capture(() =>
+        installEdger({
+          artifactDir: fixture,
+          build: false,
+          env: installEnv(),
+          host: "cinzel.app",
+          rootKey: `${rootKey}\n`,
+          staged: false,
+          tempParent: scratch,
+          url: admin.baseUrl,
+          version: "1.2.3",
+        }),
+      )
+      expect(captured.error).toBeUndefined()
+      expect(captured.logs).toContain("cinzel 1.2.3 201")
+      expectClean(captured.logs)
+      expect(readdirSync(scratch)).toEqual([])
+
+      const requests = admin.requests()
+      expect(requests).toHaveLength(1)
+      const posted = requests[0]
+      if (!posted) throw new Error("missing install request")
+      expect(posted.method).toBe("POST")
+      expect(posted.pathname).toBe("/api/admin/workers/install")
+      expect(posted.search).toBe("")
+      expect(posted.authorization).toBe(`Bearer ${rootKey}`)
+      expect(posted.contentType).toContain("application/zip")
+      expect(posted.origin).toBeNull()
+
+      const zipPath = join(fixture, "posted.zip")
+      writeFileSync(zipPath, posted.body)
+      const manifest = unzipEntry(zipPath, "manifest.yaml")
+      expect(manifest).toContain("hosts:")
+      expect(manifest).toContain('  - "cinzel.app"')
+      expect(manifest).toContain('version: "1.2.3"')
+      expect(manifest).not.toContain(secret)
+      expect(manifest).toContain(`DATABASE_URL: "${databaseUrl}"`)
+      expect(manifest).not.toContain("TRUSTED_ORIGINS")
+      expect(manifest).not.toContain("CINZEL_MCP_API_KEY")
+      expect(manifest).not.toContain(rootKey)
+      expect(manifest).not.toMatch(/:\s*""/)
+    } finally {
+      await admin.stop()
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test("reports HTTP 409 without promoting or printing secrets", async () => {
+    const admin = await startFakeAdmin({
+      installBody: JSON.stringify({
+        code: "COLLISION",
+        message: `cinzel@1.2.3 already installed ${secrets.join(" ")}`,
+      }),
+      installStatus: 409,
+    })
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-409-"))
+    try {
+      const captured = await capture(() =>
+        installEdger({
+          artifactDir: fixture,
+          build: false,
+          env: installEnv(),
+          host: "cinzel.app",
+          rootKey,
+          staged: true,
+          tempParent: scratch,
+          url: admin.baseUrl,
+          version: "1.2.3",
+        }),
+      )
+      const message =
+        captured.error instanceof Error ? captured.error.message : ""
+      expect(message).toMatch(/HTTP 409 COLLISION/)
+      expectClean(message)
+      expectClean(captured.logs)
+      expect(admin.requests()).toHaveLength(1)
+      expect(readdirSync(scratch)).toEqual([])
+    } finally {
+      await admin.stop()
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test("installs staged and then promotes", async () => {
+    const admin = await startFakeAdmin({
+      installBody: JSON.stringify({
+        echo: secrets.join(" "),
+        name: "cinzel",
+        staged: true,
+        version: "1.2.3",
+      }),
+      installStatus: 201,
+      promoteBody: JSON.stringify({
+        defaultVersion: "1.2.3",
+        echo: secrets.join(" "),
+        name: "cinzel",
+        status: "promoted",
+        version: "1.2.3",
+      }),
+      promoteStatus: 200,
+    })
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-staged-"))
+    try {
+      const captured = await capture(() =>
+        installEdger({
+          artifactDir: fixture,
+          build: false,
+          env: installEnv(),
+          host: "cinzel.app",
+          rootKey,
+          staged: true,
+          tempParent: scratch,
+          url: admin.baseUrl,
+          version: "1.2.3",
+        }),
+      )
+      expect(captured.error).toBeUndefined()
+      expect(captured.logs).toContain("cinzel 1.2.3 201")
+      expect(captured.logs).toContain("cinzel 1.2.3 200")
+      expectClean(captured.logs)
+      const requests = admin.requests()
+      expect(requests).toHaveLength(2)
+      const install = requests[0]
+      const promote = requests[1]
+      if (!install || !promote) throw new Error("missing requests")
+      expect(install.search).toBe("?staged=true")
+      expect(install.authorization).toBe(`Bearer ${rootKey}`)
+      expect(promote.pathname).toBe("/api/admin/workers/cinzel/promote")
+      expect(promote.search).toBe("?version=1.2.3")
+      expect(promote.authorization).toBe(`Bearer ${rootKey}`)
+      expect(promote.origin).toBeNull()
+      expect(readdirSync(scratch)).toEqual([])
+    } finally {
+      await admin.stop()
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test("installs staged without promoting when requested", async () => {
+    // Mutation captured: dropping the no-promote guard sends a second request that changes the default version.
+    const admin = await startFakeAdmin({
+      installBody: JSON.stringify({
+        name: "cinzel",
+        staged: true,
+        version: "1.2.3",
+      }),
+      installStatus: 201,
+    })
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-stage-only-"))
+    try {
+      const captured = await capture(() =>
+        installEdger({
+          artifactDir: fixture,
+          build: false,
+          env: installEnv(),
+          host: null,
+          noPromote: true,
+          rootKey,
+          staged: true,
+          tempParent: scratch,
+          url: admin.baseUrl,
+          version: "1.2.3",
+        }),
+      )
+      expect(captured.error).toBeUndefined()
+      expect(captured.logs).toContain("cinzel 1.2.3 201")
+      expect(captured.logs).not.toContain("cinzel 1.2.3 200")
+      expectClean(captured.logs)
+      const requests = admin.requests()
+      expect(requests).toHaveLength(1)
+      const install = requests[0]
+      if (!install) throw new Error("missing install request")
+      expect(install.pathname).toBe("/api/admin/workers/install")
+      expect(install.search).toBe("?staged=true")
+      expect(install.authorization).toBe(`Bearer ${rootKey}`)
+      expect(readdirSync(scratch)).toEqual([])
+    } finally {
+      await admin.stop()
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test("refuses a direct no-promote install that is not staged", async () => {
+    const fixture = writeFixture()
+    try {
+      await expect(
+        installEdger({
+          artifactDir: fixture,
+          build: false,
+          env: installEnv(),
+          host: null,
+          noPromote: true,
+          rootKey,
+          staged: false,
+          url: "http://127.0.0.1:9",
+          version: "1.2.3",
+        }),
+      ).rejects.toThrow(/--no-promote requires --staged/)
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test("removes the temporary package when SIGINT arrives mid-upload", async () => {
+    const admin = await startFakeAdmin({
+      delayMs: 15_000,
+      installBody: JSON.stringify({ name: "cinzel", version: "1.2.3" }),
+      installStatus: 201,
+    })
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-sigint-"))
+    chmodSync(scratch, 0o700)
+    const helper = mkdtempSync(join(tmpdir(), "cinzel-edger-sigint-run-"))
+    let child: ReturnType<typeof spawn> | undefined
+    try {
+      const keyFile = join(helper, "root-key")
+      writeFileSync(keyFile, `${rootKey}\n`, { mode: 0o600 })
+      const runner = join(helper, "runner.ts")
+      writeFileSync(
+        runner,
+        [
+          `import { installEdger } from ${JSON.stringify(join(root, "scripts/edger-install.ts"))}`,
+          "await installEdger({",
+          `  artifactDir: ${JSON.stringify(fixture)},`,
+          "  build: false,",
+          "  env: process.env,",
+          '  host: "cinzel.app",',
+          '  rootKey: process.env.EDGER_ROOT_KEY ?? "",',
+          `  tempParent: ${JSON.stringify(scratch)},`,
+          `  url: ${JSON.stringify(admin.baseUrl)},`,
+          '  version: "1.2.3",',
+          "  staged: false,",
+          "})",
+          "",
+        ].join("\n"),
+      )
+      child = spawn("bun", ["--no-env-file", runner], {
+        cwd: root,
+        env: {
+          ...installEnv(),
+          EDGER_ROOT_KEY: rootKey,
+          HOME: process.env.HOME ?? "",
+          PATH: process.env.PATH ?? "",
+        } as unknown as NodeJS.ProcessEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      let stderr = ""
+      child.stderr?.setEncoding("utf8")
+      child.stderr?.on("data", (chunk: string) => {
+        stderr = `${stderr}${chunk}`.slice(-2000)
+      })
+      child.stdout?.on("data", () => {})
+      const started = Date.now()
+      let pkgDir = ""
+      while (!pkgDir) {
+        const found = readdirSync(scratch).find((name) =>
+          name.startsWith("cinzel-edger-install-"),
+        )
+        if (found) {
+          pkgDir = join(scratch, found)
+          break
+        }
+        if (child.exitCode !== null) {
+          throw new Error(`installer exited early: ${stderr}`)
+        }
+        if (Date.now() - started > 10_000) {
+          throw new Error("installer did not create the package")
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      expect(statSync(pkgDir).mode & 0o777).toBe(0o700)
+      // Deterministic gate: the installer registers its SIGINT/SIGTERM
+      // handlers before the upload fetch (see watchTempForSignals in
+      // edger-install.ts), so waiting until the fake admin has received
+      // the upload (meta file written after the body is read, before the
+      // delay) guarantees the handlers are registered before SIGINT.
+      const uploadStart = Date.now()
+      for (;;) {
+        if (child.exitCode !== null) {
+          throw new Error(`installer exited before the upload: ${stderr}`)
+        }
+        let received = false
+        try {
+          received = admin.requests().length >= 1
+        } catch {
+          received = false
+        }
+        if (received) break
+        if (Date.now() - uploadStart > 15_000) {
+          throw new Error("fake admin did not receive the upload")
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      child.kill("SIGINT")
+      const exitCode = await new Promise<unknown>((resolve) => {
+        const timer = setTimeout(() => resolve(child?.exitCode), 10_000)
+        child?.once("exit", (code) => {
+          clearTimeout(timer)
+          resolve(code)
+        })
+      })
+      if (exitCode !== 130) {
+        throw new Error(`expected exit 130, got ${String(exitCode)}: ${stderr}`)
+      }
+      expect(readdirSync(scratch)).toEqual([])
+      expectClean(stderr)
+    } finally {
+      if (child && child.exitCode === null) {
+        child.kill("SIGKILL")
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2000)
+          child?.once("exit", () => {
+            clearTimeout(timer)
+            resolve()
+          })
+        })
+      }
+      await admin.stop()
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+      rmSync(helper, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test("the CLI reports a missing env without printing secrets", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cinzel-edger-cli-"))
+    const keyFile = join(dir, "root-key")
+    writeFileSync(keyFile, `${rootKey}\n`, { mode: 0o600 })
+    try {
+      const result = spawnSync(
+        "bun",
+        [
+          "--no-env-file",
+          "scripts/edger-install.ts",
+          "--",
+          "--url",
+          "http://127.0.0.1:9",
+          "--host",
+          "cinzel.app",
+          "--version",
+          "1.2.3",
+          "--no-build",
+          "--root-key-file",
+          keyFile,
+        ],
+        {
+          cwd: root,
+          encoding: "utf8",
+          env: {
+            APP_URL: appUrl,
+            AUTH_EMAIL_FROM: email,
+            BETTER_AUTH_SECRET: secret,
+            CLOUDFLARE_ACCOUNT_ID: cfAccount,
+            CLOUDFLARE_EMAIL_API_TOKEN: cfEmailToken,
+            DATABASE_AUTH_TOKEN: token,
+            DATABASE_URL: databaseUrl,
+            HOME: process.env.HOME ?? "",
+            PATH: process.env.PATH ?? "",
+          } as unknown as NodeJS.ProcessEnv,
+        },
+      )
+      const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`
+      expect(result.status).not.toBe(0)
+      expect(output).toMatch(/ENV is required/)
+      expectClean(output)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+test("declares the Gateway credential in the vault and rejects it as configuration", () => {
+  const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+  expect(manifestSecretNames(template)).toContain("AI_GATEWAY_API_KEY")
+  expect(ApprovedSecretNames).toContain("AI_GATEWAY_API_KEY")
+  expect(() =>
+    assertNoSecretEnvCollision('env:\n  "AI_GATEWAY_API_KEY": ""\n'),
+  ).toThrow("manifest secret AI_GATEWAY_API_KEY must not also appear in env")
+  expect(
+    fillManifest(
+      template,
+      null,
+      "1.2.3",
+      new Map([
+        ...Object.entries(installEnv()),
+        ["AI_CHAT_MODELS", "vendor/a,vendor/b"],
+        ["AI_CHAT_BASE_URL", "https://gateway.invalid/v1"],
+        ["AI_GATEWAY_API_KEY", "fixture-must-not-be-written"],
+      ]),
+    ),
+  ).toContain('AI_CHAT_MODELS: "vendor/a,vendor/b"')
+})
+
+test("renders the configured transcription chain from the installer environment", () => {
+  const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+  const models = "openai/gpt-transcribe,openai/whisper-1"
+  const populated = collectInstallEnv({
+    ...installEnv(),
+    AI_TRANSCRIPTION_MODELS: ` ${models} `,
+  })
+  expect(fillManifest(template, null, "1.2.3", populated)).toContain(
+    `  AI_TRANSCRIPTION_MODELS: "${models}"`,
+  )
+  const blank = collectInstallEnv({
+    ...installEnv(),
+    AI_TRANSCRIPTION_MODELS: " ",
+  })
+  expect(fillManifest(template, null, "1.2.3", blank)).not.toContain(
+    "AI_TRANSCRIPTION_MODELS:",
+  )
+})
+
+test("attachment config is all-or-nothing and credentials never enter public env", () => {
+  const env = {
+    ...installEnv(),
+    ATTACHMENTS_S3_ENDPOINT: "https://example.test",
+    ATTACHMENTS_S3_BUCKET: "fixture",
+    ATTACHMENTS_S3_ACCESS_KEY_ID: "fixture-key",
+    ATTACHMENTS_S3_SECRET_ACCESS_KEY: "fixture-secret",
+  }
+  const values = collectInstallEnv(env)
+  expect(values.get("ATTACHMENTS_S3_REGION")).toBe("auto")
+  const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+  const filled = fillManifest(template, null, "1.2.3", values)
+  expect(filled).toContain('ATTACHMENTS_S3_ENDPOINT: "https://example.test"')
+  expect(filled).not.toContain("fixture-key")
+  expect(filled).not.toContain("fixture-secret")
+  expect(() =>
+    collectInstallEnv({ ...installEnv(), ATTACHMENTS_S3_BUCKET: "fixture" }),
+  ).toThrow("BLOB_CONFIG")
+})
+
+test("attachment config installs without the vault credentials in the installer env", () => {
+  // The two credentials live in the EdgeR vault (`secrets:`) and never reach
+  // the installer, so the install validates only the public location.
+  const values = collectInstallEnv({
+    ...installEnv(),
+    ATTACHMENTS_S3_ENDPOINT: "https://example.test",
+    ATTACHMENTS_S3_BUCKET: "fixture",
+    ATTACHMENTS_S3_REGION: "auto",
+  })
+  expect(values.get("ATTACHMENTS_S3_ENDPOINT")).toBe("https://example.test")
+  expect(values.get("ATTACHMENTS_S3_BUCKET")).toBe("fixture")
+  expect(values.get("ATTACHMENTS_S3_REGION")).toBe("auto")
+  for (const partial of [
+    { ATTACHMENTS_S3_ENDPOINT: "https://example.test" },
+    { ATTACHMENTS_S3_REGION: "auto" },
+    { ATTACHMENTS_S3_BUCKET: "fixture", ATTACHMENTS_S3_REGION: "auto" },
+    {
+      ATTACHMENTS_S3_ENDPOINT: "http://example.test",
+      ATTACHMENTS_S3_BUCKET: "fixture",
+    },
+    {
+      ATTACHMENTS_S3_ENDPOINT: "https://example.test",
+      ATTACHMENTS_S3_BUCKET: "Bad_Bucket",
+    },
+  ]) {
+    expect(() => collectInstallEnv({ ...installEnv(), ...partial })).toThrow(
+      "BLOB_CONFIG",
+    )
+  }
+})

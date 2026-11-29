@@ -1,0 +1,198 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "planning/**"
+      - ".agents/**"
+      - "docs/**"
+      - ".gitignore"
+      - ".claude/**"
+      - ".pi/extensions/**"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "planning/**"
+      - ".agents/**"
+      - "docs/**"
+      - ".gitignore"
+      - ".claude/**"
+      - ".pi/extensions/**"
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: lint + typecheck + unit
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install unit test tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y zip sqlite3
+      - run: bun install --frozen-lockfile
+      # A hook regression in the unit suite renders a bundled probe in
+      # headless Chromium (src/lib/attachment-panel-state.test.ts).
+      - run: bunx playwright install --with-deps --only-shell chromium
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run test
+
+  e2e:
+    name: e2e (node provider, shard ${{ matrix.shard }}/4)
+    # A push to main re-ran the suite the pull request had just passed; main
+    # keeps the fast checks and the e2e runs on pull requests only.
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # Specs share one database inside a run, so each run stays sequential
+    # (workers: 1). The full suite took ~38 minutes in one run by 2026-10-13;
+    # four shards split the spec files, each on its own runner with its own
+    # dev server and database. Shards split by spec file, not by duration:
+    # on 2026-11-04 two of them passed their tests but hit a 30-minute ceiling.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install E2E process tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y lsof procps
+      - run: bun install --frozen-lockfile
+      - run: bunx playwright install --with-deps chromium
+      # Fail early on a label-selection preparation race instead of only
+      # after the full ~33-minute suite; the full run stays mandatory after.
+      - name: Precheck eight-labels selection (3 repeats, no retries)
+        if: matrix.shard == 1
+        run: bun run test:e2e -- tests/e2e/issue-properties.e2e.test.ts --grep 'oito labels na lista' --repeat-each 3 --retries 0
+      - run: bun run test:e2e -- --shard=${{ matrix.shard }}/4
+      - name: Upload Playwright artifacts
+        if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        run: >-
+          bun --no-env-file scripts/ci-artifact-r2.ts put playwright-shard-${{ matrix.shard }}
+          test-results/ playwright-report/
+        env:
+          CINZEL_CI_R2_ACCESS_KEY_ID: ${{ secrets.CINZEL_CI_R2_ACCESS_KEY_ID }}
+          CINZEL_CI_R2_SECRET_ACCESS_KEY: ${{ secrets.CINZEL_CI_R2_SECRET_ACCESS_KEY }}
+          CINZEL_CI_R2_BUCKET: ${{ vars.CINZEL_CI_R2_BUCKET }}
+          CINZEL_CI_R2_ACCOUNT_ID: ${{ vars.CINZEL_CI_R2_ACCOUNT_ID }}
+
+  edger-smoke:
+    name: e2e (EdgeR runtime)
+    env:
+      EDGER_SMOKE_RUNTIME_DIR: ""
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install EdgeR smoke tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y zip unzip curl ca-certificates python3 file lsof procps libssl-dev
+      - run: bun install --frozen-lockfile
+      - run: bunx playwright install --with-deps chromium
+      - name: Prepare verified EdgeR runtime
+        run: bash scripts/prepare-edger-smoke.sh
+      - run: bun run test:e2e:edger -- --output="/tmp/cinzel-edger-playwright-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        env:
+          CI: "1"
+      - name: Upload EdgeR Playwright artifacts
+        if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        run: >-
+          bun --no-env-file scripts/ci-artifact-r2.ts put edger-smoke
+          "/tmp/cinzel-edger-playwright-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/"
+          playwright-report/
+        env:
+          CINZEL_CI_R2_ACCESS_KEY_ID: ${{ secrets.CINZEL_CI_R2_ACCESS_KEY_ID }}
+          CINZEL_CI_R2_SECRET_ACCESS_KEY: ${{ secrets.CINZEL_CI_R2_SECRET_ACCESS_KEY }}
+          CINZEL_CI_R2_BUCKET: ${{ vars.CINZEL_CI_R2_BUCKET }}
+          CINZEL_CI_R2_ACCOUNT_ID: ${{ vars.CINZEL_CI_R2_ACCOUNT_ID }}
+      - name: Upload EdgeR runtime receipt
+        if: always() && env.EDGER_SMOKE_RUNTIME_DIR != '' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        run: >-
+          bun --no-env-file scripts/ci-artifact-r2.ts put edger-runtime
+          "${EDGER_SMOKE_RUNTIME_DIR}/runtime-receipt.json"
+        env:
+          CINZEL_CI_R2_ACCESS_KEY_ID: ${{ secrets.CINZEL_CI_R2_ACCESS_KEY_ID }}
+          CINZEL_CI_R2_SECRET_ACCESS_KEY: ${{ secrets.CINZEL_CI_R2_SECRET_ACCESS_KEY }}
+          CINZEL_CI_R2_BUCKET: ${{ vars.CINZEL_CI_R2_BUCKET }}
+          CINZEL_CI_R2_ACCOUNT_ID: ${{ vars.CINZEL_CI_R2_ACCOUNT_ID }}
+      - name: Clean owned EdgeR runtime
+        if: always()
+        run: |
+          python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          value = os.environ.get("EDGER_SMOKE_RUNTIME_DIR")
+          if value:
+              root = Path(value)
+              parent = Path(os.environ["RUNNER_TEMP"]).resolve()
+              if (root.is_symlink() or root.parent.resolve() != parent
+                      or not root.name.startswith("cinzel-edger-smoke.")):
+                  raise SystemExit("Refusing unexpected runtime cleanup path")
+              shutil.rmtree(root)
+          PY
+
+  dependency-audit:
+    name: dependency audit (consultative)
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: Run dependency audit (consultative)
+        continue-on-error: true
+        run: bun --no-env-file run audit:deps
+      - name: Upload dependency audit evidence
+        if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        run: >-
+          bun --no-env-file scripts/ci-artifact-r2.ts put dependency-audit
+          test-results/dependency-audit/bun-audit.json
+          test-results/dependency-audit/bun-audit.stderr.log
+          test-results/dependency-audit/status.json
+        env:
+          CINZEL_CI_R2_ACCESS_KEY_ID: ${{ secrets.CINZEL_CI_R2_ACCESS_KEY_ID }}
+          CINZEL_CI_R2_SECRET_ACCESS_KEY: ${{ secrets.CINZEL_CI_R2_SECRET_ACCESS_KEY }}
+          CINZEL_CI_R2_BUCKET: ${{ vars.CINZEL_CI_R2_BUCKET }}
+          CINZEL_CI_R2_ACCOUNT_ID: ${{ vars.CINZEL_CI_R2_ACCOUNT_ID }}

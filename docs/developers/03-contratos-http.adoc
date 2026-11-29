@@ -1,0 +1,696 @@
+[#eng-contratos-http]
+=== Contratos HTTP
+
+A superfície pública é servida pelo mesmo processo (qualquer provider). As
+rotas do app vêm do file-based routing em `src/routes/`; três superfícies
+são "HTTP cru" fora do protocolo de server functions: `/auth/*` (Better
+Auth), `/mcp` (Streamable HTTP/JSON-RPC) e `/ai/chat` (SSE). O runtime Node
+(`server/index.ts`) soma `GET /health` (200 sem tocar o banco) e o
+serviço estático de `dist/node/client`.
+
+[cols="1,1,3",options="header"]
+|===
+| Superfície | Rotas | Quem autentica
+
+| UI/SSR
+| `/`, `/_app/*` (`/issues`, `/projects`, `/settings/...`),
+  `/sign-in`, `/forgot-password`, `/reset-password`, `/verify-email`,
+  `/onboarding`, `/ai` (páginas)
+| Sessão Better Auth (cookie `cinzel_*`); `/_app/*` exige workspace ativo
+
+| Auth
+| `/auth/*` (melhorado abaixo)
+| O próprio endpoint; sessões criadas por eles
+
+| MCP
+| `POST /mcp` (+ `GET`/`DELETE` registrados para o SDK responder 405)
+| Chave de agente (`Authorization: Bearer <chave>` ou `x-api-key`)
+
+| IA
+| `POST /ai/chat`
+| Sessão (mesma regra de `/_app`); origin precisa ser confiável
+
+| Break-glass
+| `POST /auth/root-token/sign-in`
+| `CINZEL_ROOT_TOKEN` (ver <<eng-seguranca>>)
+|===
+
+==== `/auth/*` — Better Auth
+
+Montado em `basePath: "/auth"` (`src/server/auth/index.ts:66`) pela rota
+`src/routes/auth/$.ts`, que encaminha `GET`/`POST` para
+`handleAuthRequest` (`src/server/auth-http.ts`). As rotas *bloqueadas*
+respondem 404 vazio — indistinguíveis de rota inexistente — *antes* de
+chegar ao Better Auth:
+
+[cols="2,3",options="header"]
+|===
+| Bloqueio | Por quê
+
+| `/auth/api-key` e `/auth/api-key/*` (todos os métodos;
+  `src/server/auth-http.ts:26`)
+| O plugin `api-key` traz CRUD completo que qualquer sessão autenticada
+  poderia chamar (inclusive `GET /list` e `/get`, que vazar metadata de
+  chaves). Emissão/revogação passam por server functions com autorização
+  explícita (comandos de `src/server/commands/api-key.ts`)
+
+| `/auth/email-otp/send-verification-otp`,
+  `/auth/email-otp/request-password-reset`,
+  `/auth/forget-password/email-otp`, `/auth/sign-in/email-otp` e
+  `/auth/send-verification-email` (`src/server/auth-http.ts:29`)
+| Envia OTP sem sessão e sem throttle por e-mail (email bombing). O envio
+  público passa pelas server functions throttled
+  (`requestPasswordResetFn`, `resendVerificationOtpFn`); o core
+  `send-verification-email` envia para qualquer conta não verificada sem
+  sessão
+
+| `/api/auth` (mount antigo; `src/server/auth-http.ts:27`)
+| Montagem legada; a rota nem é registrada — o 404 é defensivo
+|===
+
+O caminho é normalizado antes do match (`normalizeAuthPath`: sem
+query/fragment, percent-decode, lower-case, segmentos `.`/`..` resolvidos),
+caso, barra repetida e encoding não burlam o bloqueio. Rotas ativas
+principais: `sign-up/email`, `sign-in/email`, `sign-out`,
+`forget-password` + `email-otp/reset-password` (fluxo OTP de reset),
+`email-otp/check-verification-otp`/`verify-email` e as de sessão
+(`get-session`, `refresh`). Detalhes de limites e políticas:
+<<eng-seguranca>>.
+
+==== Server functions
+
+* *Definição:* `src/server/fns.ts` — 172 funções
+  `createServerFn` (`@tanstack/react-start`), cada uma com `.validator(...)`
+  (zod) e `.handler(async ({ data }) => …)`.
+* *Chamada:* no cliente, `fn({ data })` — o TanStack Start serializa a
+  chamada como request HTTP para o mesmo origin (endpoint `TSS_SERVER_FN_BASE`
+  + id da função; `@tanstack/react-start@1.169.2`, `client-rpc.js`); em
+  `loader`/`beforeLoad` a mesma função é chamada diretamente no servidor
+  (ex.: `src/routes/_app/issues.index.tsx:109`).
+* *Validação:* o zod do `.validator` rejeita a entrada *antes* do handler;
+  os comandos revalidam no domínio (o mesmo campo pode falhar nas duas
+  camadas com chaves diferentes).
+* *Erros:* `AppError` carrega a *chave i18n* como `message`
+  (`src/server/errors.ts`) porque a fronteira de server function preserva só
+  o `message`; o cliente traduz com `translateError`
+  (`src/lib/i18n/errors.ts`) — nada de prosa em inglês cruzando a borda.
+  `message` é a chave, então logs e stack traces permanecem legíveis.
+* *Autorização:* o handler resolve a sessão (`requireSession`/
+  `requireWorkspaceMember`, `src/server/session.ts`) e o `actor`; a
+  autorização real acontece no comando (role + workspaceId).
+* *Favoritos (barra do rodapé):* estado pessoal por usuário e workspace
+  (tabela `favorite`, migration `0032_favorites`), sem evento de atividade.
+  Server functions em `src/server/fns.ts`, todas sobre
+  `src/server/commands/favorite.ts` e exigindo membro do workspace:
+  `listFavoritesFn` (GET, sem entrada), `addFavoriteFn` e
+  `removeFavoriteFn` (POST, `{ kind, targetId }`) e `reorderFavoritesFn`
+  (POST, `{ ids }`). `kind` é `page` (`targetId` é uma chave de
+  `APP_SECTIONS`), `view`, `project`, `document` ou `issue` (`targetId` é o
+  id do registro). `addFavoriteFn` é idempotente, recusa registro
+  inexistente ou ilegível para o usuário (`errors.favorite.notFound`) e passa
+  de 50 favoritos (`errors.favorite.limit`); `removeFavoriteFn` é
+  idempotente; `reorderFavoritesFn` exige exatamente os ids que
+  `listFavoritesFn` devolve (`errors.favorite.staleOrder`) e mantém, depois
+  deles e na ordem atual, os ponteiros ocultos. A lista omite, sem apagar, o que foi
+  removido, está na lixeira/arquivado ou deixou de ser legível. O
+  `loadAppShell` devolve a mesma lista no campo `favorites`, então o rodapé
+  renderiza sem chamada extra do cliente. As ações de favoritar views
+  (`favoriteViewFn`/`unfavoriteViewFn`) gravam nessa tabela (`kind: "view"`);
+  `view_favorite` não é mais lida nem escrita.
+
+==== `/attachments` — upload de anexos
+
+O transporte de anexos usa a mesma chave de agente do MCP (`Authorization:
+Bearer <key>` ou `x-api-key`). As três rotas de escrita aceitam a chave sem
+cookie; para uma sessão humana, o request também precisa de um `Origin`
+confiável. O campo `chunkUrlTemplate` aparece na resposta de início quando
+`APP_URL` está configurada: é `<APP_URL>/attachments/<id percent-encoded>/chunks/{index}`.
+O literal `{index}` deve ser substituído pelo cliente por um índice de
+`0` a `chunkCount - 1`; a base vem de `APP_URL` com a barra final removida.
+`Host`, `Origin`, `X-Forwarded-Host` e `request.url` não são usados para
+montar essa URL. Se `APP_URL` estiver ausente ou vazia (inclusive só barras),
+o campo é omitido.
+
+[cols="1,1,3",options="header"]
+|===
+| Método e rota | Corpo e resposta | Contrato
+
+| `POST /attachments`
+| JSON de metadata; `201` com o detalhe do upload
+| O corpo contém `byteSize`, `filename`, `mediaType`, `sha256` (SHA-256 do
+  arquivo inteiro), `target: { type, id }` e, opcionalmente,
+  `idempotencyKey`. O detalhe inclui `id`, `status`, `chunkBytes` (196608),
+  `chunkCount` e `receivedChunkIndexes`. Uma repetição com a mesma chave e
+  metadata devolve o mesmo upload e também o mesmo `chunkUrlTemplate`.
+
+| `PUT /attachments/<id>/chunks/<index>`
+| Bytes brutos (`application/octet-stream`); `200` com
+  `{ attachmentId, index }`
+| `<index>` é zero-based. Cada bloco tem 196608 bytes, salvo o último, que
+  pode ser menor. O bloco é enviado como corpo HTTP, não como parâmetro de
+  ferramenta nem como base64.
+
+| `POST /attachments/<id>/complete`
+| Corpo vazio ou `{}`; `200` com o detalhe pronto
+| Depois que todos os índices estão presentes, o servidor recalcula o SHA-256
+  dos bytes armazenados e muda `status` para `ready`. Blocos ausentes ou hash
+  divergente respondem `CONFLICT`.
+|===
+
+Exemplo executável em Bash. Requer `curl` >= 7.55, `jq`, `openssl` e `dd`.
+As variáveis do exemplo (`API_KEY`, `BASE_URL`, `TARGET_ID`, `TARGET_TYPE`)
+são do leitor, nunca lidas pelo app. O arquivo abaixo contém apenas o header
+de autorização e deve ficar com modo `0600`:
+
+[source,bash]
+----
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${API_KEY:?defina API_KEY}"
+: "${BASE_URL:?defina BASE_URL}"
+: "${TARGET_ID:?defina TARGET_ID}"
+arquivo="${1:?uso: $0 ARQUIVO}"
+filename="${arquivo##*/}"
+target_type="${TARGET_TYPE:-issue}"
+
+umask 077
+header_file="$(mktemp)"
+trap 'rm -f "$header_file"' EXIT
+printf 'Authorization: Bearer %s\n' "$API_KEY" >"$header_file"
+chmod 600 "$header_file"
+
+byte_size="$(wc -c <"$arquivo" | tr -d '[:space:]')"
+sha256="$(openssl dgst -sha256 -r "$arquivo" | awk '{print $1}')"
+begin_payload="$(jq -n \
+  --argjson byteSize "$byte_size" \
+  --arg filename "$filename" \
+  --arg mediaType "application/octet-stream" \
+  --arg sha256 "$sha256" \
+  --arg targetType "$target_type" \
+  --arg targetId "$TARGET_ID" \
+  '{byteSize:$byteSize, filename:$filename, mediaType:$mediaType,
+    sha256:$sha256, target:{type:$targetType, id:$targetId}}')"
+
+begin_response="$(curl --fail --silent --show-error -X POST \
+  -H "@$header_file" -H 'Content-Type: application/json' \
+  --data "$begin_payload" "${BASE_URL%/}/attachments")"
+chunk_template="$(jq -r '.chunkUrlTemplate // empty' <<<"$begin_response")"
+chunk_count="$(jq -r '.chunkCount' <<<"$begin_response")"
+[ -n "$chunk_template" ] || {
+  printf '%s\n' 'chunkUrlTemplate ausente; configure APP_URL no servidor' >&2
+  exit 1
+}
+
+for ((i = 0; i < chunk_count; i += 1)); do
+  chunk_url="${chunk_template//\{index\}/$i}"
+  dd if="$arquivo" bs=196608 skip="$i" count=1 2>/dev/null |
+    curl --fail --silent --show-error -X PUT \
+      -H "@$header_file" -H 'Content-Type: application/octet-stream' \
+      --data-binary @- "$chunk_url" >/dev/null
+done
+
+complete_url="${chunk_template%/chunks/*}/complete"
+curl --fail --silent --show-error -X POST \
+  -H "@$header_file" -H 'Content-Type: application/json' \
+  --data '{}' "$complete_url" | jq .
+----
+
+`-H "Authorization: Bearer $API_KEY"` também funciona, mas coloca a
+chave na lista de argumentos do processo, que pode ser observada por outros
+usuários ou ferramentas do sistema. `curl -H @arquivo` lê um header por linha
+do arquivo; essa forma existe desde a versão 7.55.0. Por isso o exemplo usa
+um arquivo temporário criado com `umask 077`, explicitamente ajustado para
+`0600` e removido ao sair.
+
+==== `/mcp` — servidor MCP
+
+* *Transporte:* MCP Streamable HTTP em `POST /mcp` (JSON-RPC 2.0);
+  `GET`/`DELETE` estão registrados para o SDK responder 405 (modo
+  stateless, `src/routes/mcp.ts`).
+* *Ordem de checagem* (`handleMcpRequest`, `src/server/mcp-http.ts`):
+  `Origin` (cliente browser precisa vir de origin confiável —
+  `isTrustedOrigin`, `src/lib/trusted-origins.ts`; cliente não-browser não
+  envia; untrusted → 403 `FORBIDDEN`) → chave de agente
+  (`resolveApiActor`, `src/server/api-actor.ts`) → protocolo. Uma instância
+  do servidor MCP é construída *por request* para o ator; a chave em claro
+  nunca é propagada para o SDK.
+* *Catálogo condicional:* cada ferramenta declara um scope; só existem no
+  `tools/list` as ferramentas do scope da chave
+  (`toolsForActor`, `src/server/mcp-tools.ts`) — chave restrita recebe
+  ausência, não 403, e não aprende os nomes do que não pode usar.
+* *Um tool = um comando:* nenhum tool toca o banco diretamente; toda
+  leitura/escrita passa por `src/server/commands/**`, então um agente com
+  chave tem exatamente a permissão, validação e auditoria do humano que
+  emitiu a chave. Falhas mapeiam para `isError` com `{ code, key }`
+  (`AppError` preserva os dois; erros desconhecidos viram `INTERNAL` sem
+  mensagem — `src/server/mcp-tools.ts`, `src/server/api-response.ts`).
+
+Tabela gerada de `src/server/mcp/tools/*.ts` (ordem do catálogo
+`MCP_TOOLS` em `src/server/mcp-tools.ts`): **160 ferramentas em 23 áreas**
+(verificado por extração das definições `tool({ id, scope })` em cada
+módulo de área).
+
+[cols="1,2,1.2",options="header"]
+|===
+| Área | Ferramenta | Escopo
+
+| .1+| workspace
+| `get_workspace`
+| `workspace:read`
+
+| .10+| projects
+| `archive_project`
+| `projects:write`
+| `unarchive_project`
+| `projects:write`
+| `trash_project`
+| `projects:write`
+| `restore_project`
+| `projects:write`
+| `list_projects`
+| `workspace:read`
+| `get_project`
+| `workspace:read`
+| `list_project_updates`
+| `workspace:read`
+| `create_project`
+| `projects:write`
+| `post_project_update`
+| `projects:write`
+| `update_project`
+| `projects:write`
+
+| .9+| artifacts
+| `list_artifacts`
+| `artifacts:read`
+| `get_artifact`
+| `artifacts:read`
+| `create_artifact`
+| `artifacts:write`
+| `update_artifact`
+| `artifacts:write`
+| `link_artifact`
+| `artifacts:write`
+| `unlink_artifact`
+| `artifacts:write`
+| `trash_artifact`
+| `artifacts:write`
+| `restore_artifact`
+| `artifacts:write`
+| `get_artifact_version`
+| `artifacts:read`
+
+| .8+| initiatives
+| `list_initiatives`
+| `workspace:read`
+| `get_initiative`
+| `workspace:read`
+| `list_initiative_updates`
+| `workspace:read`
+| `create_initiative`
+| `initiatives:write`
+| `update_initiative`
+| `initiatives:write`
+| `link_initiative_project`
+| `initiatives:write`
+| `unlink_initiative_project`
+| `initiatives:write`
+| `post_initiative_update`
+| `initiatives:write`
+
+| .7+| milestones
+| `list_milestones`
+| `workspace:read`
+| `create_milestone`
+| `projects:write`
+| `update_milestone`
+| `projects:write`
+| `complete_milestone`
+| `projects:write`
+| `reopen_milestone`
+| `projects:write`
+| `delete_milestone`
+| `projects:write`
+| `reorder_milestones`
+| `projects:write`
+
+| .4+| cycles
+| `list_cycles`
+| `issues:read`
+| `create_cycle`
+| `projects:write`
+| `complete_cycle`
+| `projects:write`
+| `delete_cycle`
+| `projects:write`
+
+| .25+| issues
+| `list_issues`
+| `issues:read`
+| `get_issue`
+| `issues:read`
+| `get_comment`
+| `issues:read`
+| `watch_issue`
+| `preferences:write`
+| `unwatch_issue`
+| `preferences:write`
+| `list_inbox`
+| `issues:read`
+| `create_issue`
+| `issues:write`
+| `update_issue_content`
+| `issues:write`
+| `update_issue_status`
+| `issues:write`
+| `update_issue_priority`
+| `issues:write`
+| `assign_issue`
+| `issues:write`
+| `set_issue_project`
+| `issues:write`
+| `move_issues_to_team`
+| `issues:write`
+| `set_issue_milestone`
+| `issues:write`
+| `set_issue_cycle`
+| `issues:write`
+| `update_issue_due_date`
+| `issues:write`
+| `update_issue_estimate`
+| `issues:write`
+| `set_issue_parent`
+| `issues:write`
+| `add_comment`
+| `issues:write`
+| `update_comment`
+| `issues:write`
+| `delete_comment`
+| `issues:write`
+| `delete_issue`
+| `issues:write`
+| `restore_issue`
+| `issues:write`
+| `archive_issue`
+| `issues:write`
+| `unarchive_issue`
+| `issues:write`
+
+| .5+| labels
+| `list_labels`
+| `issues:read`
+| `create_label`
+| `issues:write`
+| `update_label`
+| `issues:write`
+| `archive_label`
+| `issues:write`
+| `set_issue_labels`
+| `issues:write`
+
+| .3+| relations
+| `list_issue_relations`
+| `issues:read`
+| `add_issue_relation`
+| `issues:write`
+| `remove_issue_relation`
+| `issues:write`
+
+| .6+| views
+| `list_views`
+| `workspace:read`
+| `create_view`
+| `views:write`
+| `update_view`
+| `views:write`
+| `delete_view`
+| `views:write`
+| `favorite_view`
+| `views:write`
+| `unfavorite_view`
+| `views:write`
+
+| .3+| teams
+| `create_team`
+| `teams:write`
+| `update_team`
+| `teams:write`
+| `update_team_appearance`
+| `teams:write`
+
+| .5+| members
+| `list_invites`
+| `members:read`
+| `invite_member`
+| `members:write`
+| `revoke_invite`
+| `members:write`
+| `update_member_role`
+| `members:write`
+| `remove_member`
+| `members:write`
+
+| .6+| agent-members
+| `list_agents`
+| `workspace:read`
+| `create_agent`
+| `agents:write`
+| `update_agent`
+| `agents:write`
+| `create_agent_api_key`
+| `agents:write`
+| `list_agent_api_keys`
+| `agents:write`
+| `revoke_agent_api_key`
+| `agents:write`
+
+| .7+| agent
+| `list_agent_runs`
+| `agent:read`
+| `list_pending_agent_runs`
+| `agent:read`
+| `get_agent_run`
+| `agent:read`
+| `apply_agent_draft`
+| `agent:write`
+| `reject_agent_draft`
+| `agent:write`
+| `reject_agent_run`
+| `agent:write`
+| `set_agent_run_feedback`
+| `agent:write`
+
+| .6+| personal
+| `mark_notifications_read`
+| `inbox:write`
+| `mark_notifications_unread`
+| `inbox:write`
+| `mark_all_notifications_read`
+| `inbox:write`
+| `delete_notifications`
+| `inbox:write`
+| `set_preference`
+| `preferences:write`
+| `set_notification_preference`
+| `preferences:write`
+
+| .16+| reads
+| `get_view`
+| `workspace:read`
+| `get_cycle`
+| `issues:read`
+| `search_issues`
+| `issues:read`
+| `list_notifications`
+| `workspace:read`
+| `get_notification`
+| `workspace:read`
+| `count_unread_notifications`
+| `workspace:read`
+| `get_preferences`
+| `workspace:read`
+| `get_notification_preferences`
+| `workspace:read`
+| `list_workspace_activity`
+| `workspace:read`
+| `list_project_activity`
+| `workspace:read`
+| `list_my_activity`
+| `workspace:read`
+| `list_activity_link_options`
+| `workspace:read`
+| `project_progress_series`
+| `workspace:read`
+| `project_progress_series_batch`
+| `workspace:read`
+| `cycle_burnup`
+| `issues:read`
+| `get_ai_status`
+| `workspace:read`
+
+| .6+| skills
+| `list_skills`
+| `skills:read`
+| `get_skill`
+| `skills:read`
+| `create_skill`
+| `skills:write`
+| `create_skill_version`
+| `skills:write`
+| `set_skill_status`
+| `skills:write`
+| `update_skill_meta`
+| `skills:write`
+
+| .10+| intakes
+| `create_intake`
+| `intakes:write`
+| `list_intakes`
+| `intakes:read`
+| `get_intake`
+| `intakes:read`
+| `request_intake_clarification`
+| `intakes:write`
+| `respond_intake_clarification`
+| `intakes:write`
+| `snooze_intake`
+| `intakes:write`
+| `resume_intake`
+| `intakes:write`
+| `decline_intake`
+| `intakes:write`
+| `mark_intake_duplicate`
+| `intakes:write`
+| `promote_intake`
+| `intakes:write`
+
+| .4+| api-keys
+| `list_api_keys`
+| `api_keys:read`
+| `create_api_key`
+| `api_keys:write`
+| `revoke_api_key`
+| `api_keys:write`
+| `list_api_key_audit`
+| `api_keys:read`
+
+| .2+| workspaces
+| `create_workspace`
+| `workspaces:write`
+| `update_workspace`
+| `workspaces:write`
+
+| .7+| attachments
+| `begin_attachment`
+| `artifacts:write`
+| `put_attachment_chunk`
+| `artifacts:write`
+| `complete_attachment`
+| `artifacts:write`
+| `get_attachment`
+| `artifacts:read`
+| `list_attachments`
+| `artifacts:read`
+| `read_attachment_chunk`
+| `artifacts:read`
+| `cancel_attachment_upload`
+| `artifacts:write`
+
+| .6+| webhooks
+| `list_webhooks`
+| `webhooks:read`
+| `create_webhook`
+| `webhooks:write`
+| `disable_webhook`
+| `webhooks:write`
+| `enable_webhook`
+| `webhooks:write`
+| `delete_webhook`
+| `webhooks:write`
+| `list_webhook_deliveries`
+| `webhooks:read`
+
+| .4+| favorites
+| `list_favorites`
+| `workspace:read`
+| `add_favorite`
+| `preferences:write`
+| `remove_favorite`
+| `preferences:write`
+| `reorder_favorites`
+| `preferences:write`
+|===
+
+Scopes aceitos: o catálogo fechado de 22 em `src/server/api-scopes.ts`
+(`API_SCOPES`, formato `<resource>:<action>`); scopes desconhecidos são
+descartados na leitura (`fromStoredPermissions`), nunca herdados.
+
+`list_issues` expõe os mesmos filtros da lista de issues, incluindo
+`deleted` (booleano; ausente = issues vivas; `true` lista só a lixeira) e
+`archived` (booleano; ausente esconde as arquivadas) — lixeira prevalece
+sobre arquivo (`src/server/mcp/tools/issues.ts:74`; schema em
+`src/lib/issue-query.ts:129,136`). Os quatro tools de ciclo de vida
+(`delete_issue`, `restore_issue`, `archive_issue`, `unarchive_issue`) mapeiam
+para `deleteIssue`/`restoreIssue`/`archiveIssue`/`unarchiveIssue`
+(`src/server/commands/issue.ts`), idempotentes e sem exclusão permanente.
+
+==== `POST /ai/chat` — streaming de IA
+
+Handler `handleAiChatRequest` (`src/server/ai/chat-http.ts`), rota
+`src/routes/ai/chat.ts`; o cliente é o `ChatClient` do
+`@tanstack/ai-client` em `src/lib/ai/chat-client.ts` (SSE em `/ai/chat`).
+
+* *Limites de entrada* (`src/server/ai/chat-http.ts:17-19`): prompt do
+  último `user` ≤ 8.000 caracteres; corpo JSON ≤ 64 KiB (acima → 413 com a
+  chave `errors.ai.promptInvalid`); `context.type` ∈ `AGENT_CONTEXT_TYPES`
+  (`none` | `project` | `issue` | `artifact` | `initiative`).
+* *Limite de runs:* 20/hora por ator (`RUNS_PER_HOUR`, verificado no
+  `startAgentRun`, `src/server/commands/agent-run.ts`) → `429`
+  `errors.ai.rateLimited`; provider desligado → `503`
+  `errors.ai.notConfigured` (sem chave de IA configurada fora do local).
+* *Stream:* SSE com heartbeat `: ping` a cada 10 s quando o provider fica
+  silencioso (`HEARTBEAT_INTERVAL_MS`, `src/server/ai/run-chat.ts:27`);
+  timeout de run de 120 s (`RUN_TIMEOUT_MS`, `:28`); header
+  `x-agent-run-id` identifica o `agent_run` auditado
+  (`src/server/ai/run-chat.ts:401`).
+* *Erros no cliente:* o client mapeia status para chaves i18n
+  (`aiErrorKeyForHttpStatus`, `src/lib/ai/chat-client.ts`): 400 →
+  `errors.ai.promptInvalid`, 429 → `errors.ai.rateLimited`, 503 →
+  `errors.ai.notConfigured`, demais → `errors.ai.providerFailed`.
+* *Egress:* o worker só sai para os hosts do `allowNet` do manifesto EdgeR
+  (ver <<eng-seguranca>>); o header `x-opencode-session` carrega a sessão
+  do run ao provider.
+
+==== `POST /auth/root-token/sign-in` — break-glass
+
+[cols="1,3",options="header"]
+|===
+| Restrição | Onde
+
+| `CINZEL_ROOT_TOKEN` presente com 32+ caracteres; token curto ou ausente
+  → a rota responde 404 vazio (`src/server/auth/root-token.ts:16-19`,
+  `rootTokenRequestIsHidden` em `src/server/auth-http.ts`)
+| `src/server/auth/root-token.ts`, `src/server/auth-http.ts`
+
+| Somente requests *sem* nenhum de `cf-connecting-ip`, `x-forwarded-for`,
+  `x-real-ip`, `forwarded` (port-forward direto; o Traefik sempre adiciona os
+  headers de forwarding) — `requestCameThroughProxy`,
+  `src/server/auth/root-token.ts`. A exclusão de rota costuma ser feita no
+  manifesto de ingress do provedor
+| `src/server/auth/root-token.ts`
+
+| Comparação em tempo constante (SHA-256 dos dois lados + XOR byte a byte,
+  sem retorno antecipado — `rootTokensMatch`)
+| `src/server/auth/root-token.ts`
+
+| Cria/reutiliza o user `root@cinzel.local` (verificado, sem senha, sem
+  workspace) e emite *uma* sessão viva de 12 h, apagando as anteriores
+  (`ROOT_SESSION_TTL_SECONDS`); user com conta de credencial existente é
+  recusado
+| `src/server/auth/root-token.ts`
+
+| O e-mail é reservado na política de sign-up: só o endpoint break-glass
+  (com token configurado) pode criá-lo (`allowRootUserCreate`)
+| `src/server/auth/signup-policy.ts`
+|===
