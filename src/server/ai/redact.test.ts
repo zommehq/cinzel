@@ -266,7 +266,7 @@ describe("exact configured-secret redaction", () => {
     const redactor = createAiSecretStreamRedactor([KEY])
     const first = redactor.push("preface ")
     const second = redactor.push(KEY.slice(0, 12))
-    const third = redactor.push(KEY.slice(12) + " tail")
+    const third = redactor.push(`${KEY.slice(12)} tail`)
     const flushed = redactor.flush()
     const clientText = first + second + third + flushed
 
@@ -340,5 +340,33 @@ describe("diagnostic argument sanitizer", () => {
     expect(sanitized.length).toBeLessThanOrEqual(2_000)
     expect(sanitized).not.toContain("\r")
     expect(sanitized).not.toContain("\n")
+  })
+})
+
+describe("split-key tail regressions", () => {
+  const KEY = "opaque-gateway-key-12345"
+  const OTHER = "legacy-secret-value-999"
+
+  test("redacts a key started by a single character at the end of a delta", () => {
+    const redactor = createAiSecretStreamRedactor([KEY, OTHER])
+    const emitted =
+      redactor.push(`a ${KEY.slice(0, 1)}`) +
+      redactor.push(`${KEY.slice(1)} b ${KEY} ${OTHER}`) +
+      redactor.flush()
+
+    expect(emitted).not.toContain(KEY)
+    expect(emitted).not.toContain(KEY.slice(0, 2))
+    expect(emitted).toContain("[redacted]")
+  })
+
+  test("redacts a key sent character by character", () => {
+    const redactor = createAiSecretStreamRedactor([KEY])
+    const emitted =
+      [...KEY].map((character) => redactor.push(character)).join("") +
+      redactor.flush()
+
+    expect(emitted).not.toContain(KEY)
+    expect(emitted).not.toContain(KEY.slice(0, 2))
+    expect(emitted).toContain("[redacted]")
   })
 })

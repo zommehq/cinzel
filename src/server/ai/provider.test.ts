@@ -333,7 +333,7 @@ describe("provider log sanitization", () => {
     expect(flat).not.toContain("opaque-gateway-key-12345")
   })
 
-  test("the safe adapter logger passes clean logs through untouched", () => {
+  test("serializes the meta as JSON text even without secrets configured", () => {
     const errors: unknown[] = []
     const spy = vi.spyOn(console, "error").mockImplementation((...args) => {
       errors.push(...args)
@@ -345,7 +345,7 @@ describe("provider log sanitization", () => {
     })
     logger.error("plain message", { code: "llm_capacity" })
     spy.mockRestore()
-    expect(errors).toEqual(["plain message", { code: "llm_capacity" }])
+    expect(errors).toEqual(["plain message", '{"code":"llm_capacity"}'])
   })
 
   // Mutation captured: the SDK's default `maxRetries: 2` replays a 503
@@ -514,7 +514,7 @@ describe("safe logger diagnostics", () => {
       logger.error(
         `provider echoed opaque-gateway-key-12345\n${"x".repeat(20_000)}`,
         {
-          detail: "a\nmuch longer meta\n" + "b".repeat(20_000),
+          detail: `a\nmuch longer meta\n${"b".repeat(20_000)}`,
         },
       )
       const flat = logs.flat().map(String)
@@ -542,11 +542,38 @@ describe("safe logger diagnostics", () => {
         ENV: "test",
         OPENCODE_CINZEL_API_KEY: undefined,
       })
-      logger.error("line one\n" + "y".repeat(20_000))
+      logger.error(`line one\n${"y".repeat(20_000)}`)
       const flat = logs.flat().map(String)
       expect(flat[0]?.length).toBeLessThanOrEqual(2_000)
       expect(flat[0]).not.toContain("\r")
       expect(flat[0]).not.toContain("\n")
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  test("caps and escapes the meta even without secrets configured", () => {
+    const logs: unknown[] = []
+    const spy = vi.spyOn(console, "error").mockImplementation((...args) => {
+      logs.push(...args)
+    })
+    try {
+      const logger = createSafeAiLogger({
+        AI_API_KEY: undefined,
+        ENV: "test",
+        OPENCODE_CINZEL_API_KEY: undefined,
+      })
+      logger.error("plain message", {
+        detail: `a\nmuch longer meta\n${"b".repeat(20_000)}`,
+      })
+      const flat = logs.flat().map(String)
+      expect(flat[0]).toBe("plain message")
+      expect(flat[1]).toContain("detail")
+      expect(flat[1]).not.toContain("\r")
+      expect(flat[1]).not.toContain("\n")
+      for (const line of flat) {
+        expect(line.length).toBeLessThanOrEqual(2_000)
+      }
     } finally {
       spy.mockRestore()
     }

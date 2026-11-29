@@ -37,9 +37,11 @@ import {
   resolveAiConfig,
 } from "./provider"
 import {
+  type AiSecretStreamRedactor,
   createAiSecretStreamRedactor,
   redactAiSecrets,
   redactForAudit,
+  redactProviderValues,
   sanitizeDiagnosticText,
   sanitizeSseModel,
 } from "./redact"
@@ -292,6 +294,7 @@ export async function runAgentChat(
           }
         : undefined)
     await appendAgentRunEvent(input.db, run.id, {
+      keys: secretKeys,
       now: now(),
       payload: {
         key,
@@ -428,6 +431,7 @@ export async function runAgentChat(
         onFallback: async (model, category, status) => {
           try {
             await appendAgentRunEvent(input.db, run.id, {
+              keys: secretKeys,
               now: now(),
               payload: {
                 model: redactConfiguredSecrets(model, input.env),
@@ -498,29 +502,136 @@ export async function runAgentChat(
     const textRedactor = createAiSecretStreamRedactor(secretKeys)
     let lastTextMessageId: string | undefined
     const model = (value: string) => sanitizeSseModel(value, secretKeys)
-    const sanitizeMetadataModel = (metadata: unknown): unknown => {
-      if (
-        !metadata ||
-        typeof metadata !== "object" ||
-        Array.isArray(metadata)
-      ) {
-        return metadata
+    // Events that arrive while the redactor still holds a key-safe tail are
+    // held, not emitted: an event may not release a prefix of a key without
+    // redaction. The text redactor state is kept pending until the next text
+    // delta resolves it (or the end of the stream confirms there was no key),
+    // and the held events go out after the text is resolved, keeping the
+    // visible answer's order.
+    const buffered: StreamChunk[] = []
+    const emitBuffered = function* (): Generator<StreamChunk> {
+      while (buffered.length > 0) yield buffered.shift() as StreamChunk
+    }
+    // Tool-argument fragments carry the provider's arguments, so they get the
+    // same retention as the visible text (key-prefix hold-back + tail buffer),
+    // held per toolCallId. The retained tail is released redacted at the next
+    // fragment of the same call (the push), at the TOOL_CALL_END of it, or
+    // before any event that ends the call (a new TOOL_CALL_START, the stream
+    // end). The client concatenates only the safe parts and the redacted tail,
+    // so it never sees the key.
+    const argsRedactors = new Map<string, AiSecretStreamRedactor>()
+    const argsRedactorFor = (id: string): AiSecretStreamRedactor => {
+      let redactor = argsRedactors.get(id)
+      if (!redactor) {
+        redactor = createAiSecretStreamRedactor(secretKeys)
+        argsRedactors.set(id, redactor)
       }
-      const record = metadata as Record<string, unknown>
-      const tanstack = record.tanstack
-      if (
-        !tanstack ||
-        typeof tanstack !== "object" ||
-        Array.isArray(tanstack)
-      ) {
-        return metadata
-      }
-      const tanstackModel = (tanstack as { model?: unknown }).model
-      if (typeof tanstackModel !== "string") return metadata
+      return redactor
+    }
+    const toolCallIdOf = (chunk: StreamChunk): string =>
+      typeof (chunk as { toolCallId?: unknown }).toolCallId === "string"
+        ? (chunk as { toolCallId: string }).toolCallId
+        : "<unknown>"
+    const flushArgsTail = (id: string): StreamChunk | undefined => {
+      const redactor = argsRedactors.get(id)
+      if (!redactor) return undefined
+      argsRedactors.delete(id)
+      const tail = redactor.flush()
+      if (!tail) return undefined
       return {
-        ...record,
-        tanstack: { ...tanstack, model: model(tanstackModel) },
+        delta: tail,
+        toolCallId: id,
+        type: EventType.TOOL_CALL_ARGS,
+      } as StreamChunk
+    }
+    const flushAllArgsTails = (): StreamChunk[] => {
+      const tails: StreamChunk[] = []
+      for (const id of [...argsRedactors.keys()]) {
+        const tail = flushArgsTail(id)
+        if (tail) tails.push(tail)
       }
+      return tails
+    }
+    // Reasoning messages get the same retention as the tool arguments: a
+    // key split across reasoning deltas must never reach the client, and the
+    // client concatenates the deltas of a reasoning message in arrival order.
+    // The retained tail is released redacted at the next delta of the same
+    // message (the push), at the end of the message, or before any event that
+    // ends it.
+    const reasoningRedactors = new Map<string, AiSecretStreamRedactor>()
+    const reasoningRedactorFor = (id: string): AiSecretStreamRedactor => {
+      let redactor = reasoningRedactors.get(id)
+      if (!redactor) {
+        redactor = createAiSecretStreamRedactor(secretKeys)
+        reasoningRedactors.set(id, redactor)
+      }
+      return redactor
+    }
+    const reasoningMessageIdOf = (chunk: StreamChunk): string =>
+      typeof (chunk as { messageId?: unknown }).messageId === "string"
+        ? (chunk as { messageId: string }).messageId
+        : "<unknown>"
+    const flushReasoningTail = (id: string): StreamChunk | undefined => {
+      const redactor = reasoningRedactors.get(id)
+      if (!redactor) return undefined
+      reasoningRedactors.delete(id)
+      const tail = redactor.flush()
+      if (!tail) return undefined
+      return {
+        delta: tail,
+        messageId: id,
+        type: EventType.REASONING_MESSAGE_CONTENT,
+      } as StreamChunk
+    }
+    const flushAllReasoningTails = (): StreamChunk[] => {
+      const tails: StreamChunk[] = []
+      for (const id of [...reasoningRedactors.keys()]) {
+        const tail = flushReasoningTail(id)
+        if (tail) tails.push(tail)
+      }
+      return tails
+    }
+    const sanitizeChunk = (chunk: StreamChunk): StreamChunk => {
+      const next: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(
+        chunk as Record<string, unknown>,
+      )) {
+        // The text, tool-argument and reasoning deltas are redacted by the
+        // stream redactors (below); every
+        // other provider-controlled field is redacted here, recursively.
+        if (key === "delta") {
+          next[key] = value
+          continue
+        }
+        if (key === "model") {
+          next[key] = typeof value === "string" ? model(value) : value
+          continue
+        }
+        next[key] = redactProviderValues(value, secretKeys)
+      }
+      const metadata = next.metadata
+      if (
+        metadata &&
+        typeof metadata === "object" &&
+        !Array.isArray(metadata)
+      ) {
+        const record = metadata as Record<string, unknown>
+        const tanstack = record.tanstack
+        if (
+          tanstack &&
+          typeof tanstack === "object" &&
+          !Array.isArray(tanstack)
+        ) {
+          const tanstackModel = (tanstack as { model?: unknown }).model
+          if (typeof tanstackModel === "string") {
+            next.metadata = {
+              ...record,
+              tanstack: { ...tanstack, model: model(tanstackModel) },
+            }
+          }
+        }
+      }
+      return next as StreamChunk
     }
     const tailEvent = (): StreamChunk | undefined => {
       const tail = textRedactor.flush()
@@ -531,11 +642,17 @@ export async function runAgentChat(
         type: EventType.TEXT_MESSAGE_CONTENT,
       } as StreamChunk
     }
+    const yieldResolved = async function* (): AsyncGenerator<StreamChunk> {
+      const tail = tailEvent()
+      if (tail) yield tail
+      for (const argsTail of flushAllArgsTails()) yield argsTail
+      for (const reasoningTail of flushAllReasoningTails()) yield reasoningTail
+      yield* emitBuffered()
+    }
     const yieldTailThen = async function* (
       runError: StreamChunk,
     ): AsyncGenerator<StreamChunk> {
-      const tail = tailEvent()
-      if (tail) yield tail
+      yield* yieldResolved()
       yield runError
     }
     try {
@@ -590,51 +707,78 @@ export async function runAgentChat(
             (chunk as { messageId?: string }).messageId ?? lastTextMessageId
         }
         usage = finishedUsage(chunk) ?? usage
-        // A non-text-delta event closes a text segment: the tail that may still
-        // hide a split key is delivered first, so the visible answer keeps its
-        // order relative to the rest of the stream (RUN_FINISHED, tool
-        // tracing, and reasoning do not consume the text stream).
-        const isReasoningDelta =
-          !delta &&
-          chunk.type === EventType.REASONING_MESSAGE_CONTENT &&
-          "delta" in chunk &&
-          typeof chunk.delta === "string"
-        if (!delta && !isReasoningDelta) {
-          const tail = tailEvent()
-          if (tail) yield tail
-        }
-        const rawModel = (chunk as { model?: unknown }).model
-        const rawMetadata = (chunk as { metadata?: unknown }).metadata
-        let sanitized: StreamChunk =
-          typeof rawModel === "string" || rawMetadata !== undefined
-            ? ({
-                ...chunk,
-                metadata: sanitizeMetadataModel(rawMetadata),
-              } as StreamChunk)
-            : chunk
-        if (typeof rawModel === "string") {
-          sanitized = { ...sanitized, model: model(rawModel) } as StreamChunk
-        }
         if (delta) {
-          sanitized = {
-            ...sanitized,
-            delta: textRedactor.push(delta),
-          } as StreamChunk
-        } else if (isReasoningDelta) {
-          // Reasoning deltas travel on their own stream and are never part of
-          // the visible answer; a key can still ride in here, so exact keys are
-          // stripped per chunk. A key split across reasoning deltas is not
-          // caught (no cross-chunk buffer here: text deltas carry the run's
-          // visible answer).
-          sanitized = {
-            ...sanitized,
-            delta: redactAiSecrets(chunk.delta, secretKeys),
-          } as StreamChunk
+          const sanitized = sanitizeChunk(chunk)
+          // The text delta is redacted by the stream redactor: the tail is
+          // held back and only released once the key is resolved.
+          ;(sanitized as { delta?: string }).delta = textRedactor.push(delta)
+          yield sanitized
+          // Events held while the text was pending go out now, after the
+          // retained text is resolved, so the visible answer keeps its order.
+          yield* emitBuffered()
+          continue
         }
+        const sanitized = sanitizeChunk(chunk)
+        // Tool-argument deltas and reasoning fragments never join the visible
+        // answer; they get the same per-message retention as the visible
+        // text. Any other delta-bearing chunk (reasoning shorthand, reasoning
+        // encrypted value, ...) gets exact keys stripped per chunk.
+        const rawDelta = (sanitized as { delta?: unknown }).delta
+        if (
+          (chunk.type === EventType.TOOL_CALL_ARGS ||
+            chunk.type === EventType.REASONING_MESSAGE_CONTENT ||
+            chunk.type === EventType.REASONING_MESSAGE_CHUNK) &&
+          typeof rawDelta === "string" &&
+          rawDelta.length > 0
+        ) {
+          ;(sanitized as { delta?: string }).delta =
+            chunk.type === EventType.TOOL_CALL_ARGS
+              ? argsRedactorFor(toolCallIdOf(sanitized)).push(rawDelta)
+              : reasoningRedactorFor(reasoningMessageIdOf(sanitized)).push(
+                  rawDelta,
+                )
+        } else if (typeof rawDelta === "string" && rawDelta.length > 0) {
+          ;(sanitized as { delta?: string }).delta = redactAiSecrets(
+            rawDelta,
+            secretKeys,
+          )
+        }
+        // An event that ends a call (TOOL_CALL_END ends its call, TOOL_CALL_START
+        // ends every call still in flight) flushes the retained tail redacted
+        // before the event goes out. Same for the reasoning events that end a
+        // message (REASONING_MESSAGE_END closes that message, REASONING_END /
+        // REASONING_START / REASONING_MESSAGE_START close every message still
+        // in flight). The retained tail is held inside the same buffering as
+        // the event, so it never overtakes the text tail.
+        const tails: StreamChunk[] = []
+        if (chunk.type === EventType.TOOL_CALL_END) {
+          const tail = flushArgsTail(toolCallIdOf(sanitized))
+          if (tail) tails.push(tail)
+        } else if (chunk.type === EventType.TOOL_CALL_START) {
+          tails.push(...flushAllArgsTails())
+        }
+        if (chunk.type === EventType.REASONING_MESSAGE_END) {
+          const tail = flushReasoningTail(reasoningMessageIdOf(sanitized))
+          if (tail) tails.push(tail)
+        } else if (
+          chunk.type === EventType.REASONING_END ||
+          chunk.type === EventType.REASONING_START ||
+          chunk.type === EventType.REASONING_MESSAGE_START
+        ) {
+          tails.push(...flushAllReasoningTails())
+        }
+        if (textRedactor.hasPending()) {
+          buffered.push(...tails)
+          buffered.push(sanitized)
+          continue
+        }
+        for (const tail of tails) yield tail
         yield sanitized
       }
-      const tail = tailEvent()
-      if (tail) yield tail
+      // The end of the stream resolves the retained text: whatever is left
+      // is either fully redacted (a key) or ordinary text (no key), and the
+      // held events go out after it.
+      yield* yieldResolved()
       if (timedOut) {
         await failRun()
         finalized = true

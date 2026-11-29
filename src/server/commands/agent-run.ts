@@ -24,6 +24,7 @@ import { parseAgentContexts } from "@/server/ai/contexts"
 import {
   redactAiSecrets,
   redactForAudit,
+  redactProviderValues,
   truncateForAudit,
 } from "@/server/ai/redact"
 import { generateId } from "@/server/db/id"
@@ -578,11 +579,14 @@ export async function appendAgentRunEvent(
   }
   const now = input.now ?? new Date()
   const id = generateId()
+  // The exact keys are redacted from the payload's string values before the
+  // JSON is built, so a key never rides in a serialized payload (and never
+  // matches only its escaped form). The audit redaction stays as the outer
+  // shape pass.
   const payload = truncateForAudit(
-    redactAiSecrets(
-      JSON.stringify(redactForAudit(input.payload)) ?? "null",
-      input.keys ?? [],
-    ),
+    JSON.stringify(
+      redactProviderValues(redactForAudit(input.payload), input.keys ?? []),
+    ) ?? "null",
     MAX_EVENT_LENGTH,
   )
   const inserted = await db

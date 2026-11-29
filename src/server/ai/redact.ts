@@ -140,6 +140,8 @@ export interface AiSecretStreamRedactor {
   push: (delta: string) => string
   /** End of the stream: returns everything still held back, fully redacted. */
   flush: () => string
+  /** True while the tail that may still carry a key prefix is held back. */
+  hasPending: () => boolean
 }
 
 /**
@@ -190,7 +192,52 @@ export function createAiSecretStreamRedactor(
       pending = ""
       return redacted
     },
+    hasPending(): boolean {
+      return pending.length > 0
+    },
   }
+}
+
+/**
+ * Recursively replaces every string value in a provider-controlled value with
+ * its exact-key-redacted form, so a key never rides into a serialized JSON
+ * body from an object — the value is redacted before the JSON is built, which
+ * is why this never emits a raw key inside a still-unparsed fragment.
+ * Non-plain objects (class instances, Maps, Dates) and non-plain prototypes
+ * pass through untouched, mirroring the audit redaction.
+ */
+export function redactProviderValues(
+  value: unknown,
+  keys: readonly string[],
+): unknown {
+  const seen = new WeakMap<object, unknown>()
+
+  const visit = (current: unknown): unknown => {
+    if (typeof current === "string") return redactAiSecrets(current, keys)
+    if (current === null || typeof current !== "object") return current
+
+    const prior = seen.get(current)
+    if (prior !== undefined) return prior
+
+    if (Array.isArray(current)) {
+      const result: unknown[] = []
+      seen.set(current, result)
+      for (const item of current) result.push(visit(item))
+      return result
+    }
+
+    const prototype = Object.getPrototypeOf(current)
+    if (prototype !== Object.prototype && prototype !== null) return current
+
+    const result: Record<string, unknown> = {}
+    seen.set(current, result)
+    for (const [key, child] of Object.entries(current)) {
+      result[key] = visit(child)
+    }
+    return result
+  }
+
+  return visit(value)
 }
 
 const SSE_MODEL_MAX = 200

@@ -182,17 +182,13 @@ function redactedJson(value: unknown, env: AiEnvironment): string {
  * cannot ride a nested error object.
  */
 export function createSafeAiLogger(env: AiEnvironment) {
-  const hasSecrets = configuredKeyValues(env).length > 0
   const through =
     (target: (message: string, ...rest: unknown[]) => void) =>
     (message: string, meta?: Record<string, unknown>): void => {
-      const safeMessage = hasSecrets
-        ? redactConfiguredSecrets(message, env)
-        : message
-      if (!hasSecrets) {
-        target(sanitizeDiagnosticText(safeMessage), meta)
-        return
-      }
+      const safeMessage = redactConfiguredSecrets(message, env)
+      // The meta is serialized and sanitized on every path, secrets
+      // configured or not: an unbounded body or raw CR/LF in a provider
+      // error must not drown or split the log line either way.
       const metaText = meta === undefined ? undefined : redactedJson(meta, env)
       target(
         sanitizeDiagnosticText(safeMessage),
