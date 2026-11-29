@@ -12,6 +12,30 @@ import { loadRunContext } from "./context"
 import { fakeAiFetch } from "./fake-fetch"
 import { runAgentChat } from "./run-chat"
 
+/** The text the client actually renders: the concatenated TEXT_MESSAGE_CONTENT deltas. */
+function visibleText(body: string): string {
+  return body
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => {
+      try {
+        return JSON.parse(line.slice("data: ".length)) as {
+          type?: string
+          delta?: unknown
+        }
+      } catch {
+        return null
+      }
+    })
+    .filter(
+      (event): event is { type?: string; delta?: unknown } => event !== null,
+    )
+    .filter((event) => event.type === "TEXT_MESSAGE_CONTENT")
+    .map((event) => (typeof event.delta === "string" ? event.delta : ""))
+    .join("")
+}
+
 const testEnv = {
   AI_PROVIDER: "fake",
   APP_URL: "http://localhost:3000",
@@ -740,6 +764,6 @@ describe("POST /ai/chat HTTP handler", () => {
     expect(response.status).toBe(200)
     expect(response.headers.get("content-type")).toContain("text/event-stream")
     expect(runId).toBeTruthy()
-    expect(body).toContain("Rascunho pronto para revisão.")
+    expect(visibleText(body)).toContain("Rascunho pronto para revisão.")
   })
 })
