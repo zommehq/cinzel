@@ -167,6 +167,13 @@ test("o CI roda em PR para release/** e os jobs e2e só fora do draft com base m
     )
     expect(jobs[name]?.concurrency?.["cancel-in-progress"], name).toBe(true)
   }
-  // The four e2e shards must not share one group, or they cancel each other.
-  expect(jobs.e2e?.concurrency?.group).toContain("${{ matrix.shard }}")
+  // Each group is per pull request (or ref on push), so a new commit cancels
+  // the stale run of the same pull request; the four e2e shards must not share
+  // one group, or they cancel each other.
+  expect(jobs.e2e?.concurrency?.group).toBe(
+    "e2e-${{ github.event.pull_request.number || github.ref }}-${{ matrix.shard }}",
+  )
+  expect(jobs["edger-smoke"]?.concurrency?.group).toBe(
+    "edger-smoke-${{ github.event.pull_request.number || github.ref }}",
+  )
 })
