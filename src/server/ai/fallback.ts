@@ -49,6 +49,13 @@ export function classifyModelFailure(
   error: unknown,
   status: number | undefined,
   transportError: unknown,
+  /**
+   * The structured code the Gateway reported on the error: the SDK parses
+   * the body's `error.code` but drops it from the error object itself, so
+   * the caller extracts it and passes it here (the chat path attaches it
+   * to the error object instead). Explicit code wins over `error.code`.
+   */
+  structuredCode?: unknown,
 ): FailureKind {
   const details = error as {
     code?: unknown
@@ -57,7 +64,7 @@ export function classifyModelFailure(
   } | null
   const transport = transportError as { name?: unknown } | null
   const message = String(details?.message ?? error).toLowerCase()
-  const code = String(details?.code ?? "").toLowerCase()
+  const code = String(structuredCode ?? details?.code ?? "").toLowerCase()
   if (details?.name === "AbortError" || transport?.name === "AbortError")
     return "fatal"
   if (
