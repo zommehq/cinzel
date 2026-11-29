@@ -1397,6 +1397,20 @@ const call = (page: Page, name: string, ...args: unknown[]) =>
     args,
   })
 
+// Waits for a keyboard-driven focus move to land: the editor moves the
+// focus natively, but the key is dispatched and the page has to process it
+// before `document.activeElement` reflects it, so the assert waits on the
+// condition instead of trusting the keypress's return. The 10 s bound is the
+// failure case, never the success path — the wait resolves as soon as the
+// condition holds.
+async function waitFocus(page: Page, id: string): Promise<void> {
+  await page.waitForFunction(
+    (target) => document.activeElement === document.getElementById(target),
+    id,
+    { timeout: 10_000 },
+  )
+}
+
 test("list filter preserves pasted text versus base", async () => {
   const records = []
   try {
@@ -1876,29 +1890,35 @@ test("bubble menu buttons retain native Tab and Shift-Tab focus", async () => {
     })
     await page.locator("#bubble-first").waitFor({ state: "visible" })
     await page.locator("#bubble-link").focus()
+    await waitFocus(page, "bubble-link")
     await page.keyboard.press("Tab")
+    await waitFocus(page, "bubble-first")
     expect(
       await page
         .locator("#bubble-first")
         .evaluate((node) => node === document.activeElement),
     ).toBe(true)
     await page.keyboard.press("Shift+Tab")
+    await waitFocus(page, "bubble-link")
     expect(
       await page
         .locator("#bubble-link")
         .evaluate((node) => node === document.activeElement),
     ).toBe(true)
     await page.locator("#bubble-first").focus()
+    await waitFocus(page, "bubble-first")
     const before = await page.evaluate(() =>
       Reflect.get(window, "bubbleEditor").getJSON(),
     )
     await page.keyboard.press("Tab")
+    await waitFocus(page, "bubble-next")
     expect(
       await page
         .locator("#bubble-next")
         .evaluate((node) => node === document.activeElement),
     ).toBe(true)
     await page.keyboard.press("Shift+Tab")
+    await waitFocus(page, "bubble-first")
     expect(
       await page
         .locator("#bubble-first")
