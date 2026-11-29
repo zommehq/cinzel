@@ -844,6 +844,107 @@ describe("Gateway transcription", () => {
   })
 
   test.each([
+    ["ff fb (MPEG-1 Layer III)", Uint8Array.of(0xff, 0xfb)],
+    ["ff fa (MPEG-1 Layer III, CRC)", Uint8Array.of(0xff, 0xfa)],
+    ["ff f3 (MPEG-2 Layer III)", Uint8Array.of(0xff, 0xf3)],
+    ["ff f2 (MPEG-2 Layer III)", Uint8Array.of(0xff, 0xf2)],
+    ["ff e3 (MPEG-2.5 Layer III)", Uint8Array.of(0xff, 0xe3)],
+    ["ff e2 (MPEG-2.5 Layer III)", Uint8Array.of(0xff, 0xe2)],
+  ])("detects %s as an MP3 frame", async (_label, audio) => {
+    const { claimSlot, input } = await fixture()
+    const seen: Array<string | null> = []
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      seen.push(new Headers(init?.headers).get("ai-model-id"))
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        mediaType: "audio/mpeg",
+      })
+      if (seen.length < 3) return providerError(503)
+      return Response.json({ text: "ok" })
+    }
+    await expect(
+      transcribeAudio({ ...input, audio, fetchImpl }, { claimSlot }),
+    ).resolves.toEqual({ model: defaults[2], text: "ok" })
+    expect(seen).toEqual(defaults)
+  })
+
+  test.each([
+    ["ff eb (reserved version)", Uint8Array.of(0xff, 0xeb)],
+    ["ff fe (Layer I)", Uint8Array.of(0xff, 0xfe)],
+    ["ff fc (Layer II)", Uint8Array.of(0xff, 0xfc)],
+    ["0x00 0x00 (sync absent)", Uint8Array.of(0x00, 0x00)],
+    ["a lone 0xff byte", Uint8Array.of(0xff)],
+  ])("refuses %s and skips MAI", async (_label, audio) => {
+    const { claimSlot, input } = await fixture()
+    const seen: Array<string | null> = []
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      seen.push(new Headers(init?.headers).get("ai-model-id"))
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        mediaType: "audio/webm",
+      })
+      return providerError(503)
+    }
+    await expect(
+      transcribeAudio({ ...input, audio, fetchImpl }, { claimSlot }),
+    ).rejects.toMatchObject({ code: "PROVIDER_FAILED" })
+    expect(seen).toEqual(defaults.slice(0, 2))
+  })
+
+  test("stops the chain on a 429 carrying code insufficient_quota with an unrecognized message", async () => {
+    const { claimSlot, input } = await fixture()
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(async () =>
+      Response.json(
+        {
+          error: {
+            code: "insufficient_quota",
+            message: "unrecognized provider rejection",
+            type: "rate_limit_exceeded",
+          },
+        },
+        { status: 429 },
+      ),
+    )
+    await expect(
+      transcribeAudio({ ...input, fetchImpl }, { claimSlot }),
+    ).rejects.toMatchObject({ code: "PROVIDER_FAILED" })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  test("stops the chain on a 429 with a recognized message and no code", async () => {
+    const { claimSlot, input } = await fixture()
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(async () =>
+        providerError(429, "insufficient credits"),
+      )
+    await expect(
+      transcribeAudio({ ...input, fetchImpl }, { claimSlot }),
+    ).rejects.toMatchObject({ code: "PROVIDER_FAILED" })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  test("advances the chain on a 429 with no code and an unrecognized message", async () => {
+    const { claimSlot, input } = await fixture()
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(async () =>
+        Response.json(
+          {
+            error: {
+              message: "unrecognized provider rejection",
+              type: "rate_limit_exceeded",
+            },
+          },
+          { status: 429 },
+        ),
+      )
+      .mockImplementation(async () => Response.json({ text: "ok" }))
+    await expect(
+      transcribeAudio({ ...input, fetchImpl }, { claimSlot }),
+    ).resolves.toEqual({ model: defaults[1], text: "ok" })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  test.each([
     [400, "malformed request"],
     [402, "payment required"],
     [429, "insufficient credits"],

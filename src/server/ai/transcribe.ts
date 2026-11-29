@@ -199,6 +199,20 @@ function isCapacityBody(body: string): boolean {
   return body.slice(0, 8_000).includes(CAPACITY_ERROR_CODE)
 }
 
+/**
+ * True when the bytes are an MPEG audio Layer III frame header: byte 0 is
+ * `0xff` and the second byte carries the 3 sync bits, a non-reserved
+ * version (`00`/`10`/`11`) and Layer III (`layer bits 01`). Any protection
+ * bit (CRC present or not) is accepted.
+ */
+function isMp3Layer3Frame(audio: Uint8Array): boolean {
+  if (audio.length < 2 || audio[0] !== 0xff) return false
+  const b = audio[1]
+  return (
+    (b & 0xe0) === 0xe0 && ((b >> 3) & 0x3) !== 0x1 && ((b >> 1) & 0x3) === 0x1
+  )
+}
+
 /** MAI accepts WAV (RIFF/WAVE) and MP3 (ID3 or a Layer III frame header). */
 function maiMediaType(audio: Uint8Array): string | undefined {
   if (
@@ -218,10 +232,47 @@ function maiMediaType(audio: Uint8Array): string | undefined {
       audio[0] === 0x49 &&
       audio[1] === 0x44 &&
       audio[2] === 0x33) ||
-    (audio[0] === 0xff &&
-      (audio[1] === 0xfb || audio[1] === 0xf3 || audio[1] === 0xf2))
+    isMp3Layer3Frame(audio)
   )
     return "audio/mpeg"
+}
+
+/**
+ * The structured code the Gateway reported on an error. The SDK parses the
+ * body's `error.code` but drops it from the error object itself, so the
+ * code is read off the wrapped cause chain (the APICallError carrying the
+ * parsed body). Returns undefined when the code is absent.
+ */
+function gatewayStructuredCode(error: unknown): string | undefined {
+  let current: unknown = error
+  for (let depth = 0; current !== undefined && depth < 4; depth += 1) {
+    if (typeof current !== "object") break
+    const candidate = current as {
+      code?: unknown
+      cause?: unknown
+      data?: unknown
+      error?: unknown
+    }
+    if (
+      typeof candidate.code === "string" ||
+      typeof candidate.code === "number"
+    ) {
+      const value = String(candidate.code)
+      if (value) return value
+    }
+    if (candidate.data !== undefined && typeof candidate.data === "object") {
+      const inner = (candidate.data as { error?: unknown }).error
+      if (inner !== undefined && typeof inner === "object") {
+        const innerCode = (inner as { code?: unknown }).code
+        if (typeof innerCode === "string" || typeof innerCode === "number") {
+          const value = String(innerCode)
+          if (value) return value
+        }
+      }
+    }
+    current = candidate.cause ?? candidate.error
+  }
+  return undefined
 }
 
 function gatewayTranscriptionFailure(
@@ -230,7 +281,12 @@ function gatewayTranscriptionFailure(
 ) {
   const status = gatewayError?.statusCode
   const transport = gatewayError?.cause
-  const category = classifyModelFailure(error, status, transport)
+  const category = classifyModelFailure(
+    error,
+    status,
+    transport,
+    gatewayStructuredCode(gatewayError ?? error),
+  )
   if (
     category === "budget" ||
     (gatewayError &&
