@@ -2,6 +2,7 @@ import { openaiCompatibleText } from "@tanstack/ai-openai/compatible"
 import type { AppEnv } from "@/server/env"
 import { AppError } from "@/server/errors"
 import { fakeAiFetch } from "./fake-fetch"
+import { MIN_REDACTABLE_KEY_LENGTH, sanitizeDiagnosticText } from "./redact"
 
 const DEFAULT_API = "responses"
 const DEFAULT_BASE_URL = "https://opencode.ai/zen/v1"
@@ -116,6 +117,18 @@ function configuredKeyValues(env: AiEnvironment): string[] {
 }
 
 /**
+ * The exact AI credential values configured in the environment of this request,
+ * long enough to carry an exact marker without rewriting unrelated text.
+ * Used by the provider-output redaction; the audit path keeps the stricter
+ * all-values behavior of configuredKeyValues.
+ */
+export function aiSecretKeys(env: AiEnvironment): string[] {
+  return configuredKeyValues(env).filter(
+    (value) => value.length >= MIN_REDACTABLE_KEY_LENGTH,
+  )
+}
+
+/**
  * Replaces the exact configured key values in a diagnostic string with a
  * fixed marker. Provider error messages embed the request body (headers
  * included on some gateways), so the key can ride in a 401 message; this
@@ -169,18 +182,17 @@ function redactedJson(value: unknown, env: AiEnvironment): string {
  * cannot ride a nested error object.
  */
 export function createSafeAiLogger(env: AiEnvironment) {
-  const hasSecrets = configuredKeyValues(env).length > 0
   const through =
     (target: (message: string, ...rest: unknown[]) => void) =>
     (message: string, meta?: Record<string, unknown>): void => {
-      if (!hasSecrets) {
-        target(message, meta)
-        return
-      }
+      const safeMessage = redactConfiguredSecrets(message, env)
+      // The meta is serialized and sanitized on every path, secrets
+      // configured or not: an unbounded body or raw CR/LF in a provider
+      // error must not drown or split the log line either way.
       const metaText = meta === undefined ? undefined : redactedJson(meta, env)
       target(
-        redactConfiguredSecrets(message, env),
-        ...(metaText === undefined ? [] : [metaText]),
+        sanitizeDiagnosticText(safeMessage),
+        ...(metaText === undefined ? [] : [sanitizeDiagnosticText(metaText)]),
       )
     }
   return {

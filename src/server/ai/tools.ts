@@ -13,6 +13,8 @@ import type { AppDatabase } from "@/server/commands/types"
 import type { agentRun } from "@/server/db/schema"
 import type { AppEnv } from "@/server/env"
 import { ValidationError } from "@/server/errors"
+import { aiSecretKeys } from "./provider"
+import { redactProviderValues } from "./redact"
 
 type RunRecord = typeof agentRun.$inferSelect
 
@@ -31,7 +33,9 @@ async function auditTool<T>(
   input: unknown,
   work: () => Promise<T>,
 ): Promise<T> {
+  const keys = aiSecretKeys(context.env)
   await appendAgentRunEvent(context.db, context.run.id, {
+    keys,
     name,
     payload: input,
     type: "tool_call",
@@ -39,6 +43,7 @@ async function auditTool<T>(
   try {
     const result = await work()
     await appendAgentRunEvent(context.db, context.run.id, {
+      keys,
       name,
       payload: result,
       type: "tool_result",
@@ -46,6 +51,7 @@ async function auditTool<T>(
     return result
   } catch (error) {
     await appendAgentRunEvent(context.db, context.run.id, {
+      keys,
       name,
       payload: {
         key: error instanceof Error ? error.message : "errors.common.unknown",
@@ -54,6 +60,16 @@ async function auditTool<T>(
     })
     throw error
   }
+}
+
+/**
+ * The draft payload is provider-controlled (it is parsed from the provider's
+ * arguments), so the exact configured keys are redacted from its string
+ * values before the draft row is written — the stored draft must never carry
+ * a key, even though the draft is the record a human applies later.
+ */
+function redactedDraftPayload(context: ToolContext, payload: unknown) {
+  return redactProviderValues(payload, aiSecretKeys(context.env))
 }
 
 function parse<T>(schema: z.ZodType<T>, input: unknown): T {
@@ -191,7 +207,7 @@ export function createAgentTools(context: ToolContext) {
     return auditTool(context, "propose_artifact", input, async () => {
       const draft = await proposeDraft(context.db, {
         kind: "artifact.create",
-        payload: input,
+        payload: redactedDraftPayload(context, input),
         run: context.run,
       })
       return { draftId: draft.id, kind: draft.kind, status: draft.status }
@@ -223,7 +239,7 @@ export function createAgentTools(context: ToolContext) {
     return auditTool(context, "propose_artifact_update", input, async () => {
       const draft = await proposeDraft(context.db, {
         kind: "artifact.update",
-        payload: input,
+        payload: redactedDraftPayload(context, input),
         run: context.run,
       })
       return { draftId: draft.id, kind: draft.kind, status: draft.status }
@@ -257,7 +273,7 @@ export function createAgentTools(context: ToolContext) {
     return auditTool(context, "propose_issue", input, async () => {
       const draft = await proposeDraft(context.db, {
         kind: "issue.create",
-        payload: input,
+        payload: redactedDraftPayload(context, input),
         run: context.run,
       })
       return { draftId: draft.id, kind: draft.kind, status: draft.status }
@@ -291,7 +307,7 @@ export function createAgentTools(context: ToolContext) {
     return auditTool(context, "propose_intake", input, async () => {
       const draft = await proposeDraft(context.db, {
         kind: "intake.create",
-        payload: input,
+        payload: redactedDraftPayload(context, input),
         run: context.run,
       })
       return { draftId: draft.id, kind: draft.kind, status: draft.status }

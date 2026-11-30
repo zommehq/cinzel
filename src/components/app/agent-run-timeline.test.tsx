@@ -24,6 +24,27 @@ function fail(status: 503 | 429 | "capacity") {
     : Response.json({ error: { message: upstreamMessage } }, { status })
 }
 
+/** The text the client actually renders: the concatenated TEXT_MESSAGE_CONTENT deltas. */
+function visibleText(body: string): string {
+  return body
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => {
+      try {
+        return JSON.parse(line.slice(6)) as { type?: string; delta?: unknown }
+      } catch {
+        return null
+      }
+    })
+    .filter(
+      (event): event is { type?: string; delta?: unknown } => event !== null,
+    )
+    .filter((event) => event.type === "TEXT_MESSAGE_CONTENT")
+    .map((event) => (typeof event.delta === "string" ? event.delta : ""))
+    .join("")
+}
+
 async function runCase(models: string[], respond: (model: string) => Response) {
   const { db, close } = createFileDb(":memory:")
   try {
@@ -89,7 +110,7 @@ test.each([503, 429, "capacity"] as const)(
       model: answered,
       errorKey: null,
     })
-    expect(body).toContain("Recovered answer")
+    expect(visibleText(body)).toContain("Recovered answer")
     const markup = timeline(run.events)
     expect(markup).not.toContain('role="alert"')
     expect(markup).toContain(`O modelo ${failed} falhou.`)

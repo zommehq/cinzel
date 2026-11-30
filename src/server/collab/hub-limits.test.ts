@@ -1075,6 +1075,13 @@ describe.sequential("cinzel-collab limits", () => {
     // path (secrev5, F3_AWARENESS).
     const f = await fixture({
       logger: (entry) => entries.push(entry),
+      // The revalidation is out of the way too: the test measures the
+      // outbound bound, and the 250 ms fixture default closes the
+      // connections under load (the hub's auth check does not settle in
+      // the interval, so both consecutive indeterminate rounds close),
+      // which is not what the test measures. The bound self-terminates the
+      // socket long before 45 s.
+      revalidateMs: 45_000,
       storeDebounceMs: 600_000,
       storeMaxDebounceMs: 600_000,
       broadcastBurstBytes: 2 ** 31,
@@ -1116,24 +1123,86 @@ describe.sequential("cinzel-collab limits", () => {
         .getConnections()
         .filter((c) => c.messageAddress.startsWith(`${name}\0sink`))
     }
-    // The source floods awareness at the per-session rate; every
-    // application is broadcast to the sink's ten paused sessions.
+    // The source floods awareness in sub-rounds (one frame per session per
+    // round); every application is broadcast to the sink's ten paused
+    // sessions. The loop sends a sub-round from inside each waitFor poll —
+    // so the sends keep happening while the loop observes the quantity —
+    // and stops only when the outbound bound actually fires or the deadline
+    // is reached. Each waitFor wakes on observed growth or the
+    // collab.outboundBuffer log: the loop advances on growth, never on a
+    // fixed cadence (a loaded machine may need more sub-rounds, never
+    // fewer). A stagnant buffer or disappearing connections fails the test
+    // immediately with that reason instead of waiting out the 45 s deadline.
+    // The 45 s deadline is a safety net only, never the mechanism.
+    // The F1 review finding: the 45 s clock alone passed while the bound
+    // never fired (the rep-3 failure), so the loop must not depend on the
+    // clock as its only driver.
     let peak = 0
+    let lastSeen = 0
     const blob = "x".repeat(7_500)
     const clocks = sourceKeys.map(() => 0)
-    for (let tick = 0; tick < 150 && sinkServerConns().length > 0; tick += 1) {
-      sourceKeys.forEach((key, index) => {
-        const clock = (clocks[index] ?? 0) + 1
-        clocks[index] = clock
-        source.awareness(key, 900_000 + index, clock, { blob, n: clock })
-      })
-      await new Promise((r) => setTimeout(r, 100))
+    const sinkBuffer = () => {
+      let max = 0
       for (const connection of sinkServerConns()) {
         const buffered = (
           connection.webSocket as unknown as { bufferedAmount?: number }
         ).bufferedAmount
-        if (typeof buffered === "number" && buffered > peak) peak = buffered
+        if (typeof buffered === "number" && buffered > max) max = buffered
       }
+      return max
+    }
+    const outboundCut = () =>
+      entries.some(
+        (entry) =>
+          entry.type === "failure" && entry.key === "collab.outboundBuffer",
+      )
+    const deadline = Date.now() + 45_000
+    while (Date.now() < deadline) {
+      if (outboundCut()) break
+      if (sinkServerConns().length === 0) {
+        throw new Error(
+          "the sink's connections disappeared before the outbound bound was logged",
+        )
+      }
+      try {
+        await waitFor(
+          async () => {
+            sourceKeys.forEach((key, index) => {
+              const clock = (clocks[index] ?? 0) + 1
+              clocks[index] = clock
+              source.awareness(key, 900_000 + index, clock, { blob, n: clock })
+            })
+            const value = sinkBuffer()
+            if (value > peak) peak = value
+            return value
+          },
+          (value) => value > lastSeen || outboundCut(),
+          2_000,
+        )
+      } catch {
+        // No growth within the window: the buffer stopped or never started.
+        // Distinguish the two failure shapes by the sink's connections.
+        if (outboundCut()) break
+        if (sinkServerConns().length === 0) {
+          throw new Error(
+            "the sink's connections disappeared before the outbound bound was logged",
+          )
+        }
+        throw new Error(
+          "the sink's buffer did not grow within 2 s and the outbound bound did not fire",
+        )
+      }
+      lastSeen = sinkBuffer()
+      if (peak > COLLAB_MAX_OUTBOUND_BYTES + 32_768) {
+        // The buffer blew past the bound without the bound firing: the cut
+        // is not working. Fail here, fast — not at the deadline.
+        throw new Error(
+          "the sink's buffer grew past the outbound bound without the bound firing",
+        )
+      }
+    }
+    if (!outboundCut()) {
+      throw new Error("the outbound bound did not fire within 45 s")
     }
     // The check runs on the socket's send: the buffer holds the limit plus
     // at most the last accepted frames (an awareness frame is ~8 KiB of
@@ -1146,16 +1215,6 @@ describe.sequential("cinzel-collab limits", () => {
           entry.type === "failure" && entry.key === "collab.outboundBuffer",
       ).length,
     ).toBeGreaterThanOrEqual(1)
-    // The source socket reads its frames: the outbound bound must not
-    // close it, and its sessions stay in the room.
-    await new Promise((r) => setTimeout(r, 200))
-    expect(sourceClosed).toBeUndefined()
-    const connsNow =
-      f.hub.hocuspocus.documents.get(name)?.getConnections() ?? []
-    expect(
-      connsNow.filter((c) => c.messageAddress.startsWith(`${name}\0src`))
-        .length,
-    ).toBe(10)
     // The buffer stopped growing when the socket was terminated: the hub
     // dropped every connection of the paused socket, and with them their
     // buffers (the pre-fix run queued ~85 MB of awareness on the paused
@@ -1173,6 +1232,29 @@ describe.sequential("cinzel-collab limits", () => {
       (value) => value !== undefined,
       15_000,
     )
+    // The source socket reads its frames: the outbound bound must not close
+    // it, and its sessions stay in the room. Observe the source for a
+    // defined window after the peer saw the sink's close before asserting:
+    // the sink and the source are independent TCP sockets, and the hub
+    // closes sockets asynchronously, so a close of the source can arrive
+    // after the peer saw the sink's close (the delayed-close mutant fires
+    // ~50 ms past it). The 250 ms window covers a close that arrives
+    // shortly after the sink's close; the absence is observable only
+    // within a defined window.
+    const lateClose = await Promise.race([
+      source.closed,
+      new Promise<undefined>((resolve) =>
+        setTimeout(() => resolve(undefined), 250),
+      ),
+    ])
+    expect(lateClose).toBeUndefined()
+    expect(sourceClosed).toBeUndefined()
+    const connsNow =
+      f.hub.hocuspocus.documents.get(name)?.getConnections() ?? []
+    expect(
+      connsNow.filter((c) => c.messageAddress.startsWith(`${name}\0src`))
+        .length,
+    ).toBe(10)
     source.ws.terminate()
   }, 60_000)
 
@@ -1822,8 +1904,18 @@ describe.sequential("cinzel-collab limits", () => {
     client.closed.then((value) => {
       closed = value
     })
-    const start = Date.now()
-    while (Date.now() - start < 10_000) {
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      // The drop is the guard's observable event: a budget that refuses the
+      // typing must fail fast, not after the full window. The loop is
+      // otherwise bounded by the safety-net deadline.
+      if (
+        entries.some(
+          (entry) =>
+            entry.type === "failure" && entry.key === "collab.broadcastBudget",
+        )
+      )
+        break
       client.writer.transact(() => {
         const text = lastText(paragraph)
         text.insert(text.length, "a".repeat(50))
@@ -1831,6 +1923,16 @@ describe.sequential("cinzel-collab limits", () => {
       client.sendUpdate()
       await new Promise((resolve) => setTimeout(resolve, 200))
     }
+    // Observe the socket for a window after the sustained typing: an absence
+    // is only observable within a defined window, not at the instant the
+    // loop ends (a late close would arrive shortly after).
+    const lateClose = await Promise.race([
+      client.closed,
+      new Promise<undefined>((resolve) =>
+        setTimeout(() => resolve(undefined), 250),
+      ),
+    ])
+    expect(lateClose).toBeUndefined()
     expect(closed).toBeUndefined()
     expect(
       entries.filter(
@@ -1963,6 +2065,11 @@ describe.sequential("cinzel-collab limits", () => {
     const entries: CollabLog[] = []
     const f = await fixture({
       logger: (entry) => entries.push(entry),
+      // Out of the way, like the other tests that measure a dropped or
+      // terminated socket: the 250 ms default closes connections whose auth
+      // check does not settle in the interval, which is not what the test
+      // measures.
+      revalidateMs: 45_000,
       storeDebounceMs: 600_000,
       storeMaxDebounceMs: 600_000,
     })
@@ -2014,11 +2121,20 @@ describe.sequential("cinzel-collab limits", () => {
     ).toBeGreaterThanOrEqual(1)
     // The source socket was never closed by the drops, and no strike
     // accumulated (a strike closes with collab.forbidden after two invalid
-    // packets; the drops are not invalid packets).
+    // packets; the drops are not invalid packets). Observe the source for a
+    // window after the drop — an absence is only observable within a
+    // defined window, not at the instant the loop ends.
     let sourceClosed: { code: number; reason: string } | undefined
     source.closed.then((value) => {
       sourceClosed = value
     })
+    const lateClose = await Promise.race([
+      source.closed,
+      new Promise<undefined>((resolve) =>
+        setTimeout(() => resolve(undefined), 250),
+      ),
+    ])
+    expect(lateClose).toBeUndefined()
     expect(sourceClosed).toBeUndefined()
     expect(
       entries.filter((entry) => entry.type === "awarenessRejected"),
@@ -2045,6 +2161,7 @@ describe.sequential("cinzel-collab limits", () => {
     const entries: CollabLog[] = []
     const f = await fixture({
       logger: (entry) => entries.push(entry),
+      revalidateMs: 45_000,
       storeDebounceMs: 600_000,
       storeMaxDebounceMs: 600_000,
     })
@@ -2117,10 +2234,20 @@ describe.sequential("cinzel-collab limits", () => {
       code: 4403,
       reason: "collab.tooManyRequests",
     })
+    // Observe the source for a window after the refusal: an absence is
+    // only observable within a defined window, not at the instant the
+    // fresh socket closed.
     let sourceClosed: { code: number; reason: string } | undefined
     source.closed.then((value) => {
       sourceClosed = value
     })
+    const lateClose = await Promise.race([
+      source.closed,
+      new Promise<undefined>((resolve) =>
+        setTimeout(() => resolve(undefined), 250),
+      ),
+    ])
+    expect(lateClose).toBeUndefined()
     expect(sourceClosed).toBeUndefined()
     expect(
       entries.filter((entry) => entry.type === "awarenessRejected"),
