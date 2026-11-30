@@ -193,6 +193,7 @@ import {
   getNotificationPreferences,
   setNotificationPreference,
 } from "@/server/commands/notification-preference"
+import { listPendingDecisions } from "@/server/commands/pending-decisions"
 import { getPreferences, setPreference } from "@/server/commands/preference"
 import {
   cycleBurnup,
@@ -2823,6 +2824,20 @@ export const listPendingAgentDraftRunsFn = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     const { actor } = await requireWorkspaceMember()
     return listPendingAgentDraftRuns(getDb(getEnv()), actor, data)
+  })
+
+/**
+ * The actor's pending decisions (CIN-133): AI drafts awaiting their
+ * approval, intakes awaiting their answer, and projects they lead overdue
+ * for an update. A read: it never resolves an item, and every item is
+ * derived from live state, so an item a decision (or a lost access) moved
+ * is simply gone from the next read.
+ */
+export const listPendingDecisionsFn = createServerFn({ method: "GET" })
+  .validator(z.object({}).strict())
+  .handler(async () => {
+    const { actor } = await requireWorkspaceMember()
+    return listPendingDecisions(getDb(getEnv()), actor)
   })
 
 export const getAgentRunFn = createServerFn({ method: "GET" })

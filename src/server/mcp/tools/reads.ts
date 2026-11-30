@@ -129,7 +129,7 @@ export const READS_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Pages the caller's own inbox in this workspace, newest first: { items: [{ id, createdAt, readAt (null = unread), actor, event { id, type, createdAt, raw JSON payload }, issue { id, key, title } or null, project { id, name } or null }], nextCursor }. Personal data: a key only ever sees the rows of the user who owns it. Pass nextCursor back as `before` until it is null; it is null on the page that holds the last row, even when that page is full. Notification ids feed mark_notifications_read, mark_notifications_unread, delete_notifications and get_notification; count_unread_notifications gives the unread total.",
+      "Pages the caller's own inbox in this workspace, newest first: { items: [{ id, createdAt, readAt (null = unread), actor, event { id, type, createdAt, payload (JSON string) }, issue { id, key, title } or null, project { id, name } or null, decisionTarget { kind (run or intake), id } or null }], nextCursor }. decisionTarget is the confirmed AI run or intake for the recipient of a draft review or clarification notice. Personal data: a key only ever sees the rows of the user who owns it. Pass nextCursor back as `before` until it is null; it is null on the page that holds the last row, even when that page is full. Notification ids feed mark_notifications_read, mark_notifications_unread, delete_notifications and get_notification; count_unread_notifications gives the unread total.",
     id: "list_notifications",
     input: z
       .object({

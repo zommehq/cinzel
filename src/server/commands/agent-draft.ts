@@ -46,6 +46,7 @@ import {
   activityEventRow,
   prepareIssueCreate,
 } from "./issue"
+import { directedNotificationFanOut, fanOutEvent } from "./notification"
 import type { PreparedWrite } from "./prepared-write"
 import { prepareProjectUpdate } from "./project-update"
 import type { AppDatabase } from "./types"
@@ -458,7 +459,28 @@ export async function proposeDraft(
     targetType,
     workspaceId: run.workspaceId,
   }
-  const created = await db
+  // The draft proposal is one audit event with the member who requested the
+  // run as its inbox audience (CIN-133). The actor is always the agent
+  // executing the run (`ai_agent`), whose `actorUserId` is that member;
+  // `directedNotificationFanOut` therefore does not exclude them the way
+  // human-actor writes do. The event is correlated to the run through its
+  // payload because `targetId` already names the run (the record the
+  // decision happens on is the draft's run page).
+  const eventId = generateId()
+  const eventRow = {
+    actorCredentialId: run.actorCredentialId,
+    actorKind: "ai_agent",
+    actorUserId: run.actorUserId,
+    createdAt: now,
+    id: eventId,
+    issueId: null,
+    payload: JSON.stringify({ draftId: row.id, runId: run.id }),
+    targetId: run.id,
+    targetType: "agent_run",
+    type: "agent_draft.proposed",
+    workspaceId: run.workspaceId,
+  }
+  const draftInsert = db
     .insert(agentDraft)
     .select(sql`
       select
@@ -474,6 +496,39 @@ export async function proposeDraft(
         ${weeklySlotGuard}
     `)
     .returning()
+  // The rest of the batch follows the draft: if the insert above matched no
+  // row (the per-run cap), nothing below it writes either.
+  const draftLanded = sql`exists (select 1 from ${agentDraft} where ${agentDraft.id} = ${row.id})`
+  const fanOut = directedNotificationFanOut(db, {
+    events: eq(fanOutEvent.id, eventId),
+    now,
+    recipients: sql`select ar.actorUserId from ${agentRun} as ar
+      where ar.id = json_extract(${fanOutEvent.payload}, '$.runId')
+        and ar.workspaceId = ${fanOutEvent.workspaceId}
+        and ar.actorUserId is not null`,
+    workspaceId: run.workspaceId,
+  })
+  const [created] = await runAtomic(db, [
+    draftInsert,
+    db
+      .update(agentRun)
+      .set({ reviewStatus: "pending" })
+      .where(
+        and(
+          eq(agentRun.id, run.id),
+          eq(agentRun.workspaceId, run.workspaceId),
+          draftLanded,
+        ),
+      ),
+    insertWhen(
+      db,
+      activityEvent,
+      eventRow,
+      agentDraft,
+      eq(agentDraft.id, row.id),
+    ),
+    ...fanOut.statements,
+  ])
   if (!created[0]) {
     if (weeklyPayload) {
       throw new AppError(
@@ -484,12 +539,6 @@ export async function proposeDraft(
     }
     throw new ValidationError("errors.draft.limitReached")
   }
-  await db
-    .update(agentRun)
-    .set({ reviewStatus: "pending" })
-    .where(
-      and(eq(agentRun.id, run.id), eq(agentRun.workspaceId, run.workspaceId)),
-    )
   return created[0]
 }
 

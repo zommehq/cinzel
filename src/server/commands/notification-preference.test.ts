@@ -14,12 +14,15 @@ import { createWorkspaceWithOwner } from "./workspace"
 const now = new Date("2026-09-21T12:00:00Z")
 
 const allOn = {
+  agent_draft_review: true,
   assigned: true,
   commented: true,
   initiative_update: true,
+  intake_clarification: true,
   issue_updates: true,
   mentioned: true,
   project_update: true,
+  project_update_overdue: true,
   status_changed: true,
 }
 

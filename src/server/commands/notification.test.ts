@@ -7,6 +7,7 @@ import {
 import { generateId } from "@/server/db/id"
 import {
   activityEvent,
+  agentRun,
   issueSubscription,
   notification,
   user,
@@ -22,8 +23,11 @@ import {
   seedOwner,
 } from "@/server/test/memory-db"
 import type { WorkspaceActor } from "./actor"
+import { proposeDraft } from "./agent-draft"
+import { startAgentRun } from "./agent-run"
 import { completeCycle, createCycle, setIssueCycle } from "./cycle"
 import { createInitiative, postInitiativeUpdate } from "./initiative"
+import { createIntake, requestIntakeClarification } from "./intake"
 import {
   addComment,
   assignIssue,
@@ -1147,12 +1151,15 @@ describe("notification preferences gate the fan-out", () => {
       ["project.priority_changed"],
     )
     expect(await getNotificationPreferences(db, bruno.actor)).toEqual({
+      agent_draft_review: false,
       assigned: false,
       commented: false,
       initiative_update: false,
+      intake_clarification: false,
       issue_updates: false,
       mentioned: false,
       project_update: false,
+      project_update_overdue: false,
       status_changed: false,
     })
   })
@@ -1413,4 +1420,145 @@ describe("fan-out cost", () => {
     expect(recipients.has(owner.userId)).toBe(false)
     expect(elapsed).toBeLessThan(1000)
   }, 30_000)
+})
+
+describe("decision link targets (CIN-133)", () => {
+  /** Propose a draft through the real path; returns the run it was audited to. */
+  async function seedDraftNotice(
+    db: AppDatabase,
+    actor: WorkspaceActor,
+    teamId: string,
+    title: string,
+  ) {
+    const run = await startAgentRun(db, actor, {
+      contextType: "none",
+      model: "test-model",
+      prompt: "Draft a triage intake",
+      provider: "fake",
+    })
+    await proposeDraft(db, {
+      kind: "intake.create",
+      payload: { teamId, title },
+      run,
+    })
+    return run
+  }
+
+  /** A hand-written inbox row for `userId` on an existing event. */
+  async function crossNotice(
+    db: AppDatabase,
+    eventId: string,
+    userId: string,
+    workspaceId: string,
+  ) {
+    await db.insert(notification).values({
+      activityEventId: eventId,
+      createdAt: now,
+      id: generateId(),
+      issueId: null,
+      readAt: null,
+      userId,
+      workspaceId,
+    })
+  }
+
+  test("a draft-review notice links to the run audited to its recipient", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db, { name: "Ana", now })
+    const run = await seedDraftNotice(
+      db,
+      owner.actor,
+      owner.teamId,
+      "Triage draft",
+    )
+
+    const [row] = await inbox(db, owner.actor)
+    // The run page is the decision surface; the target names it, server-
+    // confirmed (workspace + run audited to this recipient), nothing else.
+    expect(row?.decisionTarget).toEqual({ id: run.id, kind: "run" })
+  })
+
+  test("a clarification notice links to the creator's intake", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    const intake = await createIntake(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Weekly export",
+    })
+    await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: intake.id,
+      now,
+      question: "Which metrics?",
+    })
+
+    const [row] = await inbox(db, bruno.actor)
+    expect(row?.event.type).toBe("intake.clarification_requested")
+    expect(row?.decisionTarget).toEqual({ id: intake.id, kind: "intake" })
+    // The asker's own row (a human actor is excluded) is not here at all.
+    expect(await inbox(db, owner.actor)).toEqual([])
+  })
+
+  test("a foreign inbox row on a draft event gets no run target", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await seedDraftNotice(db, owner.actor, owner.teamId, "Ana's draft")
+    const [event] = await db.query.activityEvent.findMany({
+      where: eq(activityEvent.type, "agent_draft.proposed"),
+    })
+    if (!event) throw new Error("the draft proposal event is missing")
+    // The hostile row: a notification pointing at someone else's run event.
+    // Reading the inbox must not hand Ana's run to Bruno.
+    await crossNotice(db, event.id, bruno.userId, owner.workspaceId)
+
+    const [row] = await inbox(db, bruno.actor)
+    expect(row?.event.type).toBe("agent_draft.proposed")
+    expect(row?.decisionTarget).toBeNull()
+  })
+
+  test("a removed run leaves the draft notice without a target", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db, { name: "Ana", now })
+    const run = await seedDraftNotice(
+      db,
+      owner.actor,
+      owner.teamId,
+      "Gone draft",
+    )
+    await db.delete(agentRun).where(eq(agentRun.id, run.id))
+
+    const [row] = await inbox(db, owner.actor)
+    // The notice and its wording stay; the target only exists with the run.
+    expect(row?.event.type).toBe("agent_draft.proposed")
+    expect(row?.decisionTarget).toBeNull()
+  })
+
+  test("a foreign inbox row on a clarification event gets no intake target", async () => {
+    const db = createMemoryDb()
+    const { bruno, carla, owner } = await seed(db)
+    const intake = await createIntake(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Bruno's intake",
+    })
+    await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: intake.id,
+      now,
+      question: "What scope?",
+    })
+    const [event] = await db.query.activityEvent.findMany({
+      where: eq(activityEvent.type, "intake.clarification_requested"),
+    })
+    if (!event) throw new Error("the clarification event is missing")
+    await crossNotice(db, event.id, carla.userId, owner.workspaceId)
+
+    const [row] = await inbox(db, carla.actor)
+    expect(row?.event.type).toBe("intake.clarification_requested")
+    // The intake lives in this workspace, but it is not Carla's: no target.
+    expect(row?.decisionTarget).toBeNull()
+  })
 })

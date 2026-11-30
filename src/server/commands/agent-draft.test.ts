@@ -12,13 +12,15 @@ import {
   artifactLink,
   intake,
   issue,
+  notification,
   skill,
   skillVersion,
   team,
   workspace,
+  workspaceMembership,
 } from "@/server/db/schema"
 import { ForbiddenError, NotFoundError } from "@/server/errors"
-import { createMemoryDb, seedOwner } from "@/server/test/memory-db"
+import { createMemoryDb, seedMember, seedOwner } from "@/server/test/memory-db"
 import {
   applyDraft,
   proposeDraft,
@@ -1191,5 +1193,119 @@ describe("agent draft commands", () => {
       workspaceId: owner.workspaceId,
     })
     expect(await listPendingAgentDraftRuns(db, owner.actor)).toEqual([])
+  })
+})
+
+describe("draft proposals as pending decisions (CIN-133)", () => {
+  async function proposedEvents(
+    db: ReturnType<typeof createMemoryDb>,
+  ): Promise<(typeof activityEvent.$inferSelect)[]> {
+    return db
+      .select()
+      .from(activityEvent)
+      .where(eq(activityEvent.type, "agent_draft.proposed"))
+  }
+
+  async function proposalNotices(
+    db: ReturnType<typeof createMemoryDb>,
+    userId: string,
+  ) {
+    return db
+      .select({ id: notification.id })
+      .from(notification)
+      .innerJoin(
+        activityEvent,
+        eq(notification.activityEventId, activityEvent.id),
+      )
+      .where(
+        sql`${notification.userId} = ${userId} and ${activityEvent.type} = 'agent_draft.proposed'`,
+      )
+  }
+
+  test("proposing a draft tells the member who requested the run", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const run = await makeRun(db, owner.actor)
+    const draft = await proposeDraft(db, {
+      kind: "intake.create",
+      payload: { teamId: owner.teamId, title: "Tell the requester" },
+      run,
+    })
+
+    const events = await proposedEvents(db)
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({
+      actorKind: "ai_agent",
+      actorUserId: owner.userId,
+      issueId: null,
+      targetId: run.id,
+      targetType: "agent_run",
+      workspaceId: owner.workspaceId,
+    })
+    expect(JSON.parse(events[0]?.payload ?? "{}")).toEqual({
+      draftId: draft.id,
+      runId: run.id,
+    })
+
+    // The requester is the audience of an AI-actor event: unlike a human
+    // write, the agent acting for them does not self-exclude them.
+    expect(await proposalNotices(db, owner.userId)).toHaveLength(1)
+    const [row] = await db
+      .select()
+      .from(notification)
+      .where(eq(notification.userId, owner.userId))
+    expect(row?.activityEventId).toBe(events[0]?.id)
+  })
+
+  test("the per-run cap refuses a sixth draft without event or notice", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const run = await makeRun(db, owner.actor)
+    for (let index = 0; index < 5; index += 1) {
+      await proposeDraft(db, {
+        kind: "intake.create",
+        payload: { teamId: owner.teamId, title: `Capped ${index}` },
+        run,
+      })
+    }
+    await expect(
+      proposeDraft(db, {
+        kind: "intake.create",
+        payload: { teamId: owner.teamId, title: "Sixth" },
+        run,
+      }),
+    ).rejects.toMatchObject({ key: "errors.draft.limitReached" })
+
+    expect(await proposedEvents(db)).toHaveLength(5)
+    expect(await proposalNotices(db, owner.userId)).toHaveLength(5)
+    const drafts = await db
+      .select({ id: agentDraft.id })
+      .from(agentDraft)
+      .where(eq(agentDraft.runId, run.id))
+    expect(drafts).toHaveLength(5)
+  })
+
+  test("a requester who left the workspace is not notified, the audit stays", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const peer = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    const run = await makeRun(db, peer.actor)
+    await db
+      .delete(workspaceMembership)
+      .where(eq(workspaceMembership.userId, peer.userId))
+
+    await proposeDraft(db, {
+      kind: "intake.create",
+      payload: { teamId: owner.teamId, title: "Orphaned requester" },
+      run,
+    })
+
+    // The audit event still lands (the run happened); the inbox row does
+    // not, because the recipient is no longer a member.
+    expect(await proposedEvents(db)).toHaveLength(1)
+    expect(await proposalNotices(db, peer.userId)).toHaveLength(0)
   })
 })

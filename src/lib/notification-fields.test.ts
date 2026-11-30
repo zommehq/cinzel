@@ -35,6 +35,9 @@ describe("notification preference catalog", () => {
       ],
       mentioned: ["issue.mentioned"],
       project_update: ["project.update_posted"],
+      agent_draft_review: ["agent_draft.proposed"],
+      intake_clarification: ["intake.clarification_requested"],
+      project_update_overdue: ["project.update_overdue"],
       status_changed: ["issue.status_changed"],
     })
     expect(notificationEvents).toEqual([
@@ -45,6 +48,9 @@ describe("notification preference catalog", () => {
       "initiative_update",
       "mentioned",
       "issue_updates",
+      "agent_draft_review",
+      "intake_clarification",
+      "project_update_overdue",
     ])
     for (const event of notificationEvents) {
       for (const activityType of notificationActivityTypes[event]) {
@@ -64,6 +70,9 @@ describe("notification preference catalog", () => {
       mentioned: true,
       project_update: true,
       status_changed: true,
+      agent_draft_review: true,
+      intake_clarification: true,
+      project_update_overdue: true,
     })
     expect(notificationPreferenceDefault).toBe("on")
   })

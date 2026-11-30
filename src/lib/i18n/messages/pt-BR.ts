@@ -8,6 +8,7 @@ export const ptBR = {
     memberRecovered: "recuperou o papel de proprietário",
     memberUpdated: "atualizou um membro",
     agentDraftApplied: "aprovou um rascunho da IA",
+    agentDraftProposed: "propôs um rascunho da IA para revisão",
     agentDraftRejected: "rejeitou um rascunho da IA",
     archived: "arquivou a issue",
     deleted: "moveu a issue para a lixeira",
@@ -41,6 +42,7 @@ export const ptBR = {
     initiativeUpdatePosted: "publicou um update da iniciativa",
     initiativeUpdated: "alterou os dados da iniciativa",
     projectUpdatePosted: "publicou um update do projeto",
+    projectUpdateOverdue: "lembrou o update do projeto",
     relationAdded: "adicionou uma relação",
     relationRemoved: "removeu uma relação",
     statusChanged: "alterou o status",
@@ -957,6 +959,7 @@ export const ptBR = {
   inbox: {
     all: "Todas",
     badgeAria: "{{ count }} notificações não lidas",
+    decisions: "Decisões",
     delete: "Apagar",
     empty: "Sua inbox está vazia.",
     emptyUnread: "Nenhuma notificação não lida.",
@@ -1479,6 +1482,7 @@ export const ptBR = {
     priorityChanged: "alterou a prioridade de {{ key }}",
     projectChanged: "alterou o projeto de {{ key }}",
     projectUpdate: "publicou um update em {{ project }}",
+    projectUpdateOverdue: "lembrou você de publicar um update em {{ project }}",
     relationAdded: "adicionou uma relação a {{ key }}",
     relationRemoved: "removeu uma relação de {{ key }}",
     restored: "restaurou {{ key }} da lixeira",
@@ -1600,6 +1604,20 @@ export const ptBR = {
     medium: "Média",
     none: "Nenhuma",
     urgent: "Urgente",
+  },
+  pendingDecision: {
+    agentDraft: "Rascunho da IA para revisar",
+    empty: "Nenhuma decisão esperando por você.",
+    intakeClarification: "Intake esperando sua resposta",
+    lead: "Líder: {{ name }}",
+    open: "Abrir",
+    openIntake: "Abrir o intake",
+    openRun: "Abrir a execução de IA",
+    projectUpdate: "Update do projeto atrasado",
+    recommendation: "Sugestão: {{ health }}",
+    system: "Cinzel",
+    title: "Decisões pendentes",
+    waitingSince: "esperando desde {{ when }}",
   },
   project: {
     actions: "Ações do projeto",
@@ -2129,6 +2147,9 @@ export const ptBR = {
     workspaces: "Workspaces",
     updateWorkspace: "Salvar alterações",
     notifications: {
+      agentDraftReview: "Revisão de rascunho da IA",
+      agentDraftReviewHint:
+        "Quando um rascunho gerado por IA espera a sua aprovação.",
       assigned: "Atribuição",
       assignedHint: "Quando uma issue é atribuída a você.",
       commented: "Comentários",
@@ -2138,6 +2159,9 @@ export const ptBR = {
       initiativeUpdate: "Updates de iniciativa",
       initiativeUpdateHint:
         "Quando uma iniciativa que você acompanha recebe um update.",
+      intakeClarification: "Pedido de informação em intake",
+      intakeClarificationHint:
+        "Quando o autor de um intake precisa responder a uma pergunta antes de ele avançar.",
       issueUpdates: "Outras mudanças na issue",
       issueUpdatesHint:
         "Prioridade, labels, prazo, estimativa, ciclo, projeto, título, descrição, relações, arquivamento e lixeira de uma issue que você acompanha.",
@@ -2147,6 +2171,9 @@ export const ptBR = {
       projectUpdate: "Updates de projeto",
       projectUpdateHint:
         "Quando um projeto que você acompanha recebe um update.",
+      projectUpdateOverdue: "Update de projeto atrasado",
+      projectUpdateOverdueHint:
+        "Quando um projeto que você lidera passa do intervalo de updates sem um.",
       statusChanged: "Mudança de status",
       statusChangedHint:
         "Quando o status de uma issue que você acompanha muda.",
