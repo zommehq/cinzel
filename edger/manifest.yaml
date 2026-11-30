@@ -63,8 +63,8 @@ cron:
     path: /_internal/attachments/gc
     method: POST
   # CIN-133: the overdue-update pass over the project update cadence. The
-  # write is idempotent per cycle (the project's `lastUpdateAt` is the cycle
-  # key), so a missed or duplicated tick changes nothing but the delay.
+  # write is idempotent per update cycle and recipient. Reassigning the
+  # project within a cycle notifies the new lead once.
   - schedule: "@every 1h"
     path: /_internal/pending-decisions/scan
     method: POST
