@@ -20,6 +20,7 @@ import AdjustmentsIcon from "~icons/tabler/adjustments-horizontal"
 import BellIcon from "~icons/tabler/bell"
 import BuildingIcon from "~icons/tabler/building"
 import KeyIcon from "~icons/tabler/key"
+import PlugConnectedIcon from "~icons/tabler/plug-connected"
 import RobotIcon from "~icons/tabler/robot"
 import SparklesIcon from "~icons/tabler/sparkles"
 import TagIcon from "~icons/tabler/tag"
@@ -145,6 +146,12 @@ export const settingsNavItems: readonly SettingsNavItem[] = [
     icon: RobotIcon,
     id: "agents",
     label: "settings.agents.title",
+    section: "administration",
+  },
+  {
+    icon: PlugConnectedIcon,
+    id: "mcp",
+    label: "settings.mcp.title",
     section: "administration",
   },
   {
