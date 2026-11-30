@@ -300,3 +300,56 @@ test("o modal abre à vista com a página rolada e o envio fica visível com tex
     ratio: 1,
   })
 })
+
+test("revisa o rascunho semanal antes de publicar o update", async ({
+  page,
+}) => {
+  test.setTimeout(120_000)
+  await signUpWithWorkspace(page)
+  await createProject(page, "Revisão semanal")
+  const projectUrl = page.url()
+  const source = "O piloto entrou em produção de teste."
+  const editedUpdate = "Texto confirmado na revisão semanal."
+  await postUpdate(page, { body: source, health: "No caminho" })
+
+  const generateButton = page.getByRole("button", {
+    name: "Gerar rascunho semanal",
+  })
+  const draft = page.getByTestId("assistant-draft")
+  const updates = page.locator("[data-project-updates] [data-project-update]")
+  await generateButton.click()
+  await expect(page).toHaveURL(/\/assistant\/runs\/[0-9a-f-]+$/)
+  const firstRun = page.url()
+  await expect(draft).toContainText("Fontes usadas")
+  await expect(draft).toContainText(source)
+  await expect(draft).toContainText("Faltam dados:")
+
+  await gotoHydrated(page, projectUrl)
+  await expect(updates).toHaveCount(1)
+  await page.getByRole("link", { name: "Revisar rascunho" }).press("Enter")
+  await expect(page).toHaveURL(firstRun)
+  await draft.getByRole("button", { name: "Rejeitar", exact: true }).click()
+  await draft.getByRole("button", { name: "Confirmar rejeição" }).click()
+  await expect(draft).toContainText("Rejeitado")
+
+  await gotoHydrated(page, projectUrl)
+  await expect(updates).toHaveCount(1)
+  await generateButton.click()
+  await expect(page).toHaveURL(/\/assistant\/runs\/[0-9a-f-]+$/)
+  await expect(page).not.toHaveURL(firstRun)
+  const editAndApply = draft.getByRole("button", { name: "Editar e aplicar" })
+  await editAndApply.click()
+  await draft
+    .getByRole("textbox", { name: "Texto do update" })
+    .fill(editedUpdate)
+  await editAndApply.click()
+  await expect(draft).toContainText("Aplicado.")
+  const appliedProject = draft.getByRole("link", { name: "Abrir registro" })
+  await expect(appliedProject).toBeVisible()
+  await appliedProject.click()
+  await expect(page).toHaveURL(projectUrl)
+  await expect(updates).toHaveCount(2)
+  await expect(updates.first()).toContainText(editedUpdate)
+  await expect(updates.first()).toContainText("Piloto")
+  await expect(updates.last()).toContainText(source)
+})

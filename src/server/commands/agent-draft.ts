@@ -4,6 +4,11 @@ import type { AgentDraftKind } from "@/lib/agent-fields"
 import { ARTIFACT_KINDS } from "@/lib/artifact-fields"
 import { INTAKE_MARKDOWN_MAX, INTAKE_TITLE_MAX } from "@/lib/intake-fields"
 import { issuePriorities } from "@/lib/issue-fields"
+import {
+  WEEKLY_UPDATE_DRAFT_KIND,
+  type WeeklyProjectUpdateDraftPayload,
+  weeklyProjectUpdateDraftSchema,
+} from "@/lib/weekly-update-fields"
 import { redactForAudit, truncateForAudit } from "@/server/ai/redact"
 import { generateId } from "@/server/db/id"
 import {
@@ -42,6 +47,7 @@ import {
   prepareIssueCreate,
 } from "./issue"
 import type { PreparedWrite } from "./prepared-write"
+import { prepareProjectUpdate } from "./project-update"
 import type { AppDatabase } from "./types"
 
 const MAX_DRAFTS_PER_RUN = 5
@@ -90,6 +96,7 @@ export const AGENT_DRAFT_PAYLOAD_SCHEMAS = {
   "artifact.update": artifactUpdateSchema,
   "intake.create": intakeCreateSchema,
   "issue.create": issueCreateSchema,
+  "project.update": weeklyProjectUpdateDraftSchema,
 } as const
 
 type AgentDraftPayload = {
@@ -392,6 +399,24 @@ export async function proposeDraft(
     targetType = "team"
   }
 
+  // A weekly update draft is always the run's own project: the payload's
+  // `projectId` is server-fixed, never model- or client-chosen.
+  const weeklyPayload =
+    input.kind === WEEKLY_UPDATE_DRAFT_KIND
+      ? (payload as WeeklyProjectUpdateDraftPayload)
+      : undefined
+  if (weeklyPayload) {
+    if (
+      run.contextType !== "project" ||
+      !run.contextId ||
+      run.contextId !== weeklyPayload.projectId
+    ) {
+      throw invalidTarget()
+    }
+    targetId = run.contextId
+    targetType = "project"
+  }
+
   const countRows = await db
     .select({ value: count() })
     .from(agentDraft)
@@ -399,6 +424,19 @@ export async function proposeDraft(
   if ((countRows[0]?.value ?? 0) >= MAX_DRAFTS_PER_RUN) {
     throw new ValidationError("errors.draft.limitReached")
   }
+  // At most one weekly draft per project is decidable at a time: the guard
+  // lives in the insert itself, so two generations racing for the same
+  // project cannot both land a pending draft.
+  const weeklySlotGuard = weeklyPayload
+    ? sql`and not exists (
+        select 1 from ${agentDraft}
+        where ${agentDraft.kind} = ${WEEKLY_UPDATE_DRAFT_KIND}
+          and ${agentDraft.targetType} = 'project'
+          and ${agentDraft.targetId} = ${weeklyPayload.projectId}
+          and ${agentDraft.workspaceId} = ${run.workspaceId}
+          and ${agentDraft.status} in ('pending', 'applying')
+      )`
+    : sql``
 
   const now = new Date()
   const row = {
@@ -433,9 +471,17 @@ export async function proposeDraft(
       where ${agentRun.id} = ${run.id}
         and ${agentRun.workspaceId} = ${run.workspaceId}
         and (select count(*) from ${agentDraft} where ${agentDraft.runId} = ${run.id}) < ${MAX_DRAFTS_PER_RUN}
+        ${weeklySlotGuard}
     `)
     .returning()
   if (!created[0]) {
+    if (weeklyPayload) {
+      throw new AppError(
+        "errors.weeklyProjectUpdate.pendingExists",
+        "CONFLICT",
+        409,
+      )
+    }
     throw new ValidationError("errors.draft.limitReached")
   }
   await db
@@ -464,7 +510,11 @@ function applyEdits(
       ? new Set(["title", "bodyMarkdown"])
       : kind === "intake.create"
         ? new Set(["context", "expectedOutcome", "teamId", "title"])
-        : new Set(["title", "description"])
+        : kind === WEEKLY_UPDATE_DRAFT_KIND
+          ? // The project, the window and the source trail are server-fixed;
+            // the reviewer edits only the text and the health it suggests.
+            new Set(["body", "health"])
+          : new Set(["title", "description"])
   if (Object.keys(edits).some((key) => !allowed.has(key)))
     throw invalidPayload()
   const merged = { ...payload, ...edits }
@@ -792,6 +842,27 @@ export async function applyDraft(
       })
       await updateReviewStatus(db, draft.runId, actor.workspaceId)
       return applied
+    } else if (draft.kind === WEEKLY_UPDATE_DRAFT_KIND) {
+      const weekly = edited.payload as WeeklyProjectUpdateDraftPayload
+      // The decision publishes through the normal update domain. Both the
+      // draft target and the run context must agree with the payload: a
+      // stored payload aimed at another project never posts there.
+      if (
+        draft.targetType !== "project" ||
+        draft.targetId !== weekly.projectId ||
+        run.contextType !== "project" ||
+        run.contextId !== weekly.projectId
+      ) {
+        throw invalidTarget()
+      }
+      plan = await prepareProjectUpdate(db, actor, {
+        body: weekly.body,
+        health: weekly.health,
+        now,
+        projectId: weekly.projectId,
+      })
+      appliedRecordId = weekly.projectId
+      appliedRecordType = "project"
     } else {
       throw invalidPayload()
     }

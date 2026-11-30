@@ -615,6 +615,7 @@ export const en: Dictionary = {
       artifactUpdate: "Document update",
       intakeCreate: "New intake",
       issueCreate: "New issue",
+      projectUpdate: "Weekly project update",
     },
     noTarget: "No target",
     noTeams: "No teams in this workspace.",
@@ -638,6 +639,18 @@ export const en: Dictionary = {
     teamRequired: "Choose a team in this workspace before applying the edit.",
     teamSearch: "Search teams",
     title: "Title",
+    weekly: {
+      body: "Update text",
+      health: "Suggested health",
+      missing: "Missing data: {{ fields }}",
+      missingField: {
+        activity: "activity",
+        issues: "issues",
+        milestones: "milestones",
+        updates: "posted updates",
+      },
+      sources: "Sources used",
+    },
   },
   live: {
     presenceLabel: "Also viewing: {{ names }}",
@@ -925,6 +938,11 @@ export const en: Dictionary = {
         "The webhook URL host is internal (private, loopback or cluster network)",
       urlInvalid: "Invalid webhook URL",
       urlPortNotAllowed: "The webhook URL port must be 443",
+    },
+    weeklyProjectUpdate: {
+      noDraft:
+        "The weekly draft generation produced no draft. Try generating again.",
+      pendingExists: "A weekly draft is already pending review",
     },
     workspace: {
       createFirst: "Create a workspace to continue",
@@ -1673,6 +1691,12 @@ export const en: Dictionary = {
     updateMissing: "No update for {{ days }}d",
     updatePlaceholder: "How is the project doing this week?",
     updates: "Updates",
+    weekly: {
+      action: "Generate weekly draft",
+      generating: "Generating draft…",
+      pending: "A weekly draft is waiting for review.",
+      review: "Review draft",
+    },
     dateRange: "{{ start }} → {{ target }}",
     noStartDate: "No date",
     priority: "Priority",

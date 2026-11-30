@@ -613,6 +613,7 @@ export const ptBR = {
       artifactUpdate: "Atualização de documento",
       intakeCreate: "Novo intake",
       issueCreate: "Nova issue",
+      projectUpdate: "Update semanal do projeto",
     },
     noTarget: "Sem alvo",
     noTeams: "Nenhum time neste workspace.",
@@ -636,6 +637,18 @@ export const ptBR = {
     teamRequired: "Escolha um time deste workspace antes de aplicar a edição.",
     teamSearch: "Buscar times",
     title: "Título",
+    weekly: {
+      body: "Texto do update",
+      health: "Saúde sugerida",
+      missing: "Faltam dados: {{ fields }}",
+      missingField: {
+        activity: "atividade",
+        issues: "issues",
+        milestones: "marcos",
+        updates: "updates publicados",
+      },
+      sources: "Fontes usadas",
+    },
   },
   live: {
     presenceLabel: "Também vendo: {{ names }}",
@@ -927,6 +940,11 @@ export const ptBR = {
         "O host da URL do webhook é interno (rede privada, loopback ou de cluster)",
       urlInvalid: "URL do webhook inválida",
       urlPortNotAllowed: "A porta da URL do webhook precisa ser 443",
+    },
+    weeklyProjectUpdate: {
+      noDraft:
+        "A geração do rascunho semanal não produziu um rascunho. Tente gerar de novo.",
+      pendingExists: "Já existe um rascunho semanal pendente de revisão",
     },
     workspace: {
       createFirst: "Crie um workspace para continuar",
@@ -1672,6 +1690,12 @@ export const ptBR = {
     updateMissing: "Sem update há {{ days }}d",
     updatePlaceholder: "Como está o projeto esta semana?",
     updates: "Updates",
+    weekly: {
+      action: "Gerar rascunho semanal",
+      generating: "Gerando rascunho…",
+      pending: "Há um rascunho semanal aguardando revisão.",
+      review: "Revisar rascunho",
+    },
     dateRange: "{{ start }} → {{ target }}",
     noStartDate: "Sem data",
     priority: "Prioridade",

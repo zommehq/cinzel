@@ -24,6 +24,7 @@ import {
   webhookUrlMax,
 } from "@/lib/webhook-fields"
 import { resolveAiConfig } from "@/server/ai/provider"
+import { generateWeeklyProjectUpdate } from "@/server/ai/weekly-generation"
 import { API_SCOPES } from "@/server/api-scopes"
 import { createAuth } from "@/server/auth"
 import { sendInviteEmail } from "@/server/auth/invite-email"
@@ -252,6 +253,7 @@ import {
   setWebhookDisabled,
 } from "@/server/commands/webhook"
 import { kickWebhookDelivery } from "@/server/commands/webhook-delivery"
+import { getPendingWeeklyProjectUpdate } from "@/server/commands/weekly-project-update"
 import {
   createTeam,
   createWorkspaceWithOwner,
@@ -1612,6 +1614,43 @@ export const listProjectUpdatesFn = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     const { actor } = await requireWorkspaceMember()
     return listProjectUpdates(getDb(getEnv()), { actor, ...data })
+  })
+
+/**
+ * Generates this project's weekly update draft through the AI path (audited
+ * agent run + pending draft; nothing is published here). A pending weekly
+ * draft answers the call directly, so retrying after a failure or double
+ * clicking never stacks drafts or updates.
+ */
+export const generateWeeklyProjectUpdateFn = createServerFn({ method: "POST" })
+  .validator(z.object({ projectId: z.string() }))
+  .handler(async ({ data }) => {
+    const { actor } = await requireWorkspaceMember()
+    try {
+      const env = getEnv()
+      const result = await generateWeeklyProjectUpdate(getDb(env), actor, env, {
+        locale: resolveLocale().locale,
+        projectId: data.projectId,
+      })
+      return {
+        deduped: result.deduped,
+        draftId: result.draft.id,
+        runId: result.runId,
+      }
+    } catch (error) {
+      asAppError(error)
+    }
+  })
+
+/** The project's pending weekly draft (id + run to deep-link), or null. */
+export const pendingWeeklyProjectUpdateFn = createServerFn({ method: "GET" })
+  .validator(z.object({ projectId: z.string() }))
+  .handler(async ({ data }) => {
+    const { actor } = await requireWorkspaceMember()
+    const draft = await getPendingWeeklyProjectUpdate(getDb(getEnv()), actor, {
+      projectId: data.projectId,
+    })
+    return draft ? { draftId: draft.id, runId: draft.runId } : null
   })
 
 export const setIssueProjectFn = createServerFn({ method: "POST" })
