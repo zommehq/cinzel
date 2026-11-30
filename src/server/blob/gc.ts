@@ -1,15 +1,21 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm"
+import { and, asc, eq, gt, inArray, lt, or, type SQL, sql } from "drizzle-orm"
+import { uploadDeleteStatements } from "@/server/commands/attachment-read"
 import type { AppDatabase } from "@/server/commands/types"
 import {
   attachment,
   attachmentBlobChunk,
   attachmentChunk,
 } from "@/server/db/schema"
+import { runAtomic } from "@/server/db/transaction"
 import type { BlobStore } from "./types"
 
 const GRACE_MS = 24 * 60 * 60 * 1000
 const PAGE_LIMIT = 10
 const REFERENCE_BATCH = 100
+/** Upload expiry reads its candidates in fixed pages of this size… */
+const EXPIRE_PAGE_SIZE = 10
+/** …and never touches more than 10 pages (100 rows) in one round. */
+const EXPIRE_PAGE_LIMIT = 10
 /** Marks a row that protects every chunk position of its attachment. */
 const EVERY_INDEX = -1
 
@@ -91,6 +97,91 @@ async function unreferenced(
       !used.has(`${item.attachmentId}/${item.index}`) &&
       !used.has(`${item.attachmentId}/${EVERY_INDEX}`),
   )
+}
+
+/**
+ * A row whose newest blob reference is newer than the cutoff was written
+ * effectively, even if an older build never reflected that write in the
+ * upload's `updatedAt`. In a candidate `SELECT` and in the delete guard
+ * alike, `attachment.id` is the row under evaluation.
+ */
+function noFreshChunkRef(cutoffMs: number): SQL {
+  return sql`not exists (select 1 from ${attachmentBlobChunk} where ${attachmentBlobChunk.attachmentId} = ${attachment.id} and ${attachmentBlobChunk.createdAt} >= ${cutoffMs})`
+}
+
+/**
+ * Expires abandoned uploads: an `uploading` row whose last effective chunk
+ * write (its `updatedAt`, refreshed monotonically by every accepted write, or
+ * the newest blob reference an older build left unreflected) sits strictly
+ * more than the GC grace behind `now` loses its row and its chunks, exactly as
+ * a cancel does, but without an audit event — the system removes the upload,
+ * nobody did. Ready rows survive: their bytes belong to the target now.
+ *
+ * The round is bounded (≤10 pages of 10, keyset-ordered by `(updatedAt, id)`)
+ * and every delete re-validates status and age inside its own statement: a
+ * writer that lands between the page read and the delete keeps its row and
+ * its chunks, and a concurrent complete keeps the ready row. Blob objects
+ * freed here are collected by the same round's `collectAttachmentBlobs`, or
+ * by a later one once the object itself is old enough.
+ */
+export async function expireAbandonedUploads(
+  db: AppDatabase,
+  options: { now?: Date; pageLimit?: number } = {},
+): Promise<{ expired: number }> {
+  const cutoffMs = (options.now ?? new Date()).getTime() - GRACE_MS
+  const cutoff = new Date(cutoffMs)
+  const limit = options.pageLimit ?? EXPIRE_PAGE_LIMIT
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > EXPIRE_PAGE_LIMIT)
+    throw new Error("UPLOAD_EXPIRE_LIMIT")
+  const stale = and(
+    eq(attachment.status, "uploading"),
+    lt(attachment.updatedAt, cutoff),
+    noFreshChunkRef(cutoffMs),
+  ) as SQL
+  let expired = 0
+  let pages = 0
+  let cursor: { updatedAt: Date; id: string } | undefined
+  while (pages < limit) {
+    const rows = await db
+      .select({ id: attachment.id, updatedAt: attachment.updatedAt })
+      .from(attachment)
+      .where(
+        and(
+          stale,
+          cursor
+            ? (or(
+                gt(attachment.updatedAt, cursor.updatedAt),
+                and(
+                  eq(attachment.updatedAt, cursor.updatedAt),
+                  gt(attachment.id, cursor.id),
+                ),
+              ) as SQL)
+            : undefined,
+        ),
+      )
+      .orderBy(asc(attachment.updatedAt), asc(attachment.id))
+      .limit(EXPIRE_PAGE_SIZE)
+    pages++
+    if (rows.length === 0) break
+    // The guard re-reads status and age at delete time; the chunk deletes
+    // follow only the landed row delete (see uploadDeleteStatements).
+    for (const row of rows)
+      await runAtomic(db, uploadDeleteStatements(db, row.id, stale))
+    const last = rows[rows.length - 1]
+    cursor = { updatedAt: last.updatedAt, id: last.id }
+    const left = await db
+      .select({ id: attachment.id })
+      .from(attachment)
+      .where(
+        inArray(
+          attachment.id,
+          rows.map((row) => row.id),
+        ),
+      )
+    expired += rows.length - left.length
+    if (rows.length < EXPIRE_PAGE_SIZE) break
+  }
+  return { expired }
 }
 
 export async function collectAttachmentBlobs(
