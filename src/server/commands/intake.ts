@@ -63,6 +63,7 @@ import {
   normalizeMilestoneDescription,
   normalizeMilestoneName,
 } from "./milestone"
+import { directedNotificationFanOut, fanOutEvent } from "./notification"
 import { normalizeProjectDescription, normalizeProjectName } from "./project"
 import { assertProjectLive } from "./project-lifecycle"
 import type { AppDatabase } from "./types"
@@ -1135,6 +1136,22 @@ export async function requestIntakeClarification(
       .set({ status: "needs_info", updatedAt: now })
       .where(and(claim.where, claim.claimed, clarificationExists))
       .returning({ id: intake.id }),
+    // The creator hears about the question (CIN-133), while the intake is
+    // still theirs to answer. Correlated on the event's intake, read inside
+    // the batch: a lost claim notifies nobody, and a creator who is no
+    // longer a member (or who silenced `intake_clarification`) gets no row.
+    // Answering, promoting, declining or deleting moves the intake out of
+    // `needs_info` — the queue drops it then; a new question claims again
+    // with a fresh event and re-notifies.
+    ...directedNotificationFanOut(db, {
+      events: eq(fanOutEvent.id, claim.eventId),
+      now,
+      recipients: sql`select i.createdByUserId from ${intake} as i
+        where i.id = ${fanOutEvent.targetId}
+          and i.workspaceId = ${fanOutEvent.workspaceId}
+          and i.createdByUserId is not null`,
+      workspaceId: actor.workspaceId,
+    }).statements,
   ])
   if (updated.length !== 1) throw intakeConflict()
   return getIntake(db, { actor, intakeId: current.id, now })

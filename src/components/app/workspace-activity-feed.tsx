@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router"
 import { AgentBadge, MemberAvatar } from "@/components/app/member-identity"
 import { relativeTime } from "@/components/app/notification-row"
 import { Chip } from "@/components/ui/chip"
+import { activityActorLabel } from "@/lib/activity-actor-label"
 import { useI18n } from "@/lib/i18n/context"
 import { activityKey } from "@/lib/issue-fields"
 import { useHydrated } from "@/lib/use-hydrated"
@@ -101,7 +102,7 @@ function WorkspaceActivityRow({
 }) {
   const { formatDateTime, locale, t } = useI18n()
   const hydrated = useHydrated()
-  const actorName = item.actor.name || t("inbox.someone")
+  const actorName = activityActorLabel(item.type, item.actor.name, t)
   const createdAt = hydrated ? instant(item.createdAt) : null
 
   return (

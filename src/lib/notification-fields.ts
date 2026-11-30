@@ -16,6 +16,12 @@ export const notificationEvents = [
   "initiative_update",
   "mentioned",
   "issue_updates",
+  // CIN-133: the three pending-decision notices (AI draft awaiting a
+  // decision, intake waiting for the creator's answer, project update past
+  // the cadence).
+  "agent_draft_review",
+  "intake_clarification",
+  "project_update_overdue",
 ] as const
 
 export type NotificationEvent = (typeof notificationEvents)[number]
@@ -55,6 +61,11 @@ export const notificationActivityTypes = {
   ],
   mentioned: ["issue.mentioned"],
   project_update: ["project.update_posted"],
+  // CIN-133 pending-decision notices. The queue itself always derives from
+  // live state; these switches only gate the inbox rows.
+  agent_draft_review: ["agent_draft.proposed"],
+  intake_clarification: ["intake.clarification_requested"],
+  project_update_overdue: ["project.update_overdue"],
   status_changed: ["issue.status_changed"],
 } as const satisfies Record<NotificationEvent, readonly string[]>
 
@@ -86,12 +97,15 @@ export function notificationEventForActivityType(
 
 export function defaultNotificationPreferences(): NotificationPreferences {
   return {
+    agent_draft_review: true,
     assigned: true,
     commented: true,
     initiative_update: true,
+    intake_clarification: true,
     issue_updates: true,
     mentioned: true,
     project_update: true,
+    project_update_overdue: true,
     status_changed: true,
   }
 }

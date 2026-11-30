@@ -6,6 +6,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty"
+import { activityActorLabel } from "@/lib/activity-actor-label"
 import { useI18n } from "@/lib/i18n/context"
 import { activityKey } from "@/lib/issue-fields"
 import { useHydrated } from "@/lib/use-hydrated"
@@ -82,8 +83,8 @@ export function ProjectActivityFeed({
     if (date === utcDay(-1)) return t("myIssues.yesterday")
     return formatUtcDay(date, locale)
   }
-  const actorName = (actor: ProjectActivityFeedItem["actor"]) =>
-    actor?.name || t("inbox.someone")
+  const actorName = (item: ProjectActivityFeedItem) =>
+    activityActorLabel(item.type, item.actor?.name, t)
 
   if (groups.length === 0) {
     return (
@@ -123,11 +124,11 @@ export function ProjectActivityFeed({
                 >
                   <MemberAvatar
                     decorative={false}
-                    member={{ ...item.actor, name: actorName(item.actor) }}
+                    member={{ ...item.actor, name: actorName(item) }}
                     size="xs"
                   />
                   <span className="shrink-0 font-medium text-foreground">
-                    {actorName(item.actor)}
+                    {actorName(item)}
                   </span>
                   <AgentBadge member={item.actor} />
                   <span className="min-w-0 truncate text-muted-foreground">

@@ -24,10 +24,15 @@ import { ListEmpty } from "@/components/app/my-issues-groups"
 import {
   type NotificationItem,
   NotificationRow,
+  notificationActorLabel,
   notificationSummary,
   relativeTime,
 } from "@/components/app/notification-row"
 import { PageHeader } from "@/components/app/page-header"
+import {
+  type PendingDecisionItem,
+  PendingDecisionRow,
+} from "@/components/app/pending-decision-row"
 import { VirtualList } from "@/components/app/virtual-list"
 import { Button, buttonVariants } from "@/components/ui/button"
 import {
@@ -40,6 +45,7 @@ import { Markdown, MentionMembersProvider } from "@/components/ui/markdown"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { useI18n } from "@/lib/i18n/context"
+import type { Translate } from "@/lib/i18n/dictionary"
 import { translateError } from "@/lib/i18n/errors"
 import { activityKey } from "@/lib/issue-fields"
 import { invalidateShellCache } from "@/lib/router-data-cache"
@@ -58,6 +64,7 @@ import {
   getNotificationFn,
   listMembersFn,
   listNotificationsFn,
+  listPendingDecisionsFn,
   listProjectsFn,
   markAllReadFn,
   markNotificationsReadFn,
@@ -74,11 +81,15 @@ const appRoute = getRouteApi("/_app")
  * and `issue` the record it is about. Both ids travel in the URL so the
  * loader fetches the list and the detail in parallel, and so the detail
  * survives the row leaving an unread-only list once it is read.
+ * `tab=decisions` switches the page to the pending-decisions queue
+ * (CIN-133): a different surface over the same inbox entry point, so the
+ * notification params play no part while it stands.
  */
 type InboxSearch = {
   filter?: "unread"
   issue?: string
   n?: string
+  tab?: "decisions"
 }
 
 type IssueDetail = Awaited<ReturnType<typeof getIssueFn>>
@@ -132,12 +143,14 @@ export const Route = createFileRoute("/_app/inbox")({
   staleTime: 0,
   component: InboxPage,
   loader: async ({ deps }) => {
-    const [list, detail, unread] = await Promise.all([
+    const [list, detail, unread, decisions] = await Promise.all([
       loadList(deps),
       deps.issue ? loadDetail(deps.issue) : Promise.resolve(null),
       countUnreadFn(),
+      deps.tab === "decisions" ? listPendingDecisionsFn({ data: {} }) : null,
     ])
     return {
+      decisions,
       detail,
       opened: list.opened,
       page: list.page,
@@ -148,6 +161,7 @@ export const Route = createFileRoute("/_app/inbox")({
     filter: search.filter,
     issue: search.issue,
     n: search.n,
+    tab: search.tab,
   }),
   validateSearch: (search: Record<string, unknown>): InboxSearch => ({
     ...(search.filter === "unread" ? { filter: "unread" as const } : {}),
@@ -155,6 +169,7 @@ export const Route = createFileRoute("/_app/inbox")({
       ? { issue: search.issue }
       : {}),
     ...(typeof search.n === "string" && search.n ? { n: search.n } : {}),
+    ...(search.tab === "decisions" ? { tab: "decisions" as const } : {}),
   }),
 })
 
@@ -171,6 +186,7 @@ function InboxPage() {
 
   const currentUserId = shell.authenticated ? shell.user.id : ""
   const unreadOnly = search.filter === "unread"
+  const decisionsMode = search.tab === "decisions"
 
   /**
    * Pages after the first, fetched by cursor ("load more"). They belong to
@@ -513,14 +529,22 @@ function InboxPage() {
   // Linear's inbox keys on the row in focus, else on the open one: `U`
   // toggles read, `Backspace` (or `Delete`) removes it. The listener reads
   // the latest handlers through a ref.
-  const keyState = useRef({ items, remove, selected, toggleRead })
-  keyState.current = { items, remove, selected, toggleRead }
+  const keyState = useRef({
+    decisionsMode,
+    items,
+    remove,
+    selected,
+    toggleRead,
+  })
+  keyState.current = { decisionsMode, items, remove, selected, toggleRead }
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.metaKey || event.ctrlKey) return
       if (activeShortcutMode() === "off") return
       if (isTypingTarget(event.target, event)) return
       const state = keyState.current
+      // The queue tab has no notification rows; the inbox keys stay silent.
+      if (state.decisionsMode) return
       const focusedId = (event.target as HTMLElement | null)?.closest?.(
         "[data-notification-id]",
       ) as HTMLElement | null
@@ -573,11 +597,14 @@ function InboxPage() {
           <Tabs
             onValueChange={(value) =>
               void navigate({
-                search: filterSearch(value === "unread" ? "unread" : undefined),
+                search:
+                  value === "decisions"
+                    ? { tab: "decisions" as const }
+                    : filterSearch(value === "unread" ? "unread" : undefined),
                 to: "/inbox",
               })
             }
-            value={unreadOnly ? "unread" : "all"}
+            value={decisionsMode ? "decisions" : unreadOnly ? "unread" : "all"}
           >
             <TabsList aria-label={t("inbox.filterAria")}>
               <TabsTrigger data-testid="inbox-tab-all" value="all">
@@ -586,158 +613,223 @@ function InboxPage() {
               <TabsTrigger data-testid="inbox-tab-unread" value="unread">
                 {t("inbox.unread")}
               </TabsTrigger>
+              <TabsTrigger data-testid="inbox-tab-decisions" value="decisions">
+                {t("inbox.decisions")}
+              </TabsTrigger>
             </TabsList>
           </Tabs>
         }
       />
-      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <section
-          aria-label={t("inbox.title")}
-          className={cn(
-            "min-h-0 flex-col md:flex md:w-80 md:shrink-0 md:border-border md:border-r",
-            detailOpen ? "hidden" : "flex flex-1 md:flex-none",
-          )}
-          data-testid="inbox-list"
-        >
-          {error ? (
-            <p className="px-3 py-2 text-destructive text-xs" role="alert">
-              {error}
-            </p>
-          ) : null}
-          {items.length > 0 ? (
-            <ul
-              className="min-h-0 flex-1 overflow-auto"
-              // Past `VIRTUAL_MIN_COUNT` rows only the window is mounted; the
-              // full count stays readable here.
-              data-row-count={items.length}
-              data-testid="inbox-rows"
-              ref={setListScroller}
-            >
-              <VirtualList
-                estimateSize={56}
-                items={items}
-                keyOf={(item) => item.id}
-                renderItem={(item) => (
-                  <NotificationRow
-                    active={search.n === item.id}
-                    age={age(item)}
-                    ageTitle={
-                      hydrated ? formatDateTime(new Date(item.createdAt)) : ""
-                    }
-                    currentUserId={currentUserId}
-                    item={item}
-                    onDelete={(row) => void remove(row)}
-                    onOpen={open}
-                    onToggleRead={toggleRead}
-                    t={t}
-                    target={targetOf(item)}
-                  />
-                )}
-                scrollElement={listScroller}
-                spacer="li"
-              />
-            </ul>
-          ) : (
-            <Empty>
-              <EmptyHeader>
-                <EmptyMedia aria-hidden="true" variant="icon">
-                  <InboxIcon />
-                </EmptyMedia>
-                <EmptyDescription>
-                  {unreadOnly ? t("inbox.emptyUnread") : t("inbox.empty")}
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          )}
-          {hasMore ? (
-            <div className="flex shrink-0 justify-center border-border border-t p-2">
-              <Button
-                data-testid="inbox-load-more"
-                disabled={loadingMore}
-                onClick={() => void loadMore()}
-                size="default"
-                type="button"
-                variant="outline"
-              >
-                {t("inbox.loadMore")}
-              </Button>
-            </div>
-          ) : null}
-        </section>
-        <section
-          className={cn(
-            "min-h-0 flex-1 flex-col overflow-auto md:flex",
-            detailOpen ? "flex" : "hidden",
-          )}
-          data-testid="inbox-detail"
-        >
-          <div className="flex h-12 shrink-0 items-center border-border border-b px-2 md:hidden">
-            <Link
-              className={buttonVariants({ size: "sm", variant: "ghost" })}
-              data-testid="inbox-back"
-              search={listSearch()}
-              to="/inbox"
-            >
-              <ChevronRightIcon className="rotate-180" />
-              <span>{t("nav.back")}</span>
-            </Link>
-          </div>
-          {data.detail ? (
-            // Mention chips in the pane show the members' current names.
-            <MentionMembersProvider members={data.detail.members}>
-              <InboxIssuePane
-                currentUserId={currentUserId}
-                data={data.detail}
-                notification={selected}
-                onError={setError}
-              />
-            </MentionMembersProvider>
-          ) : selected?.project ? (
-            <div className="p-6" data-testid="inbox-project">
-              <h2
-                className="font-medium text-sm leading-snug outline-none"
-                data-focus-target=""
-                data-testid="inbox-project-title"
-                tabIndex={-1}
-              >
-                {selected.project.name}
-              </h2>
-              <p className="mt-1 text-xs/relaxed">
-                <span className="font-medium">
-                  {selected.actor?.name || t("inbox.someone")}
-                </span>
-                <AgentBadge member={selected.actor} /> {summaryOf(selected)}
+      {decisionsMode ? (
+        <PendingDecisionsSection
+          decisions={data.decisions ?? []}
+          formatDateTime={formatDateTime}
+          hydrated={hydrated}
+          locale={locale}
+          now={now}
+          t={t}
+        />
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+          <section
+            aria-label={t("inbox.title")}
+            className={cn(
+              "min-h-0 flex-col md:flex md:w-80 md:shrink-0 md:border-border md:border-r",
+              detailOpen ? "hidden" : "flex flex-1 md:flex-none",
+            )}
+            data-testid="inbox-list"
+          >
+            {error ? (
+              <p className="px-3 py-2 text-destructive text-xs" role="alert">
+                {error}
               </p>
-              <Link
-                className={cn(buttonVariants({ variant: "outline" }), "mt-4")}
-                params={{ projectId: selected.project.id }}
-                to="/projects/$projectId"
+            ) : null}
+            {items.length > 0 ? (
+              <ul
+                className="min-h-0 flex-1 overflow-auto"
+                // Past `VIRTUAL_MIN_COUNT` rows only the window is mounted; the
+                // full count stays readable here.
+                data-row-count={items.length}
+                data-testid="inbox-rows"
+                ref={setListScroller}
               >
-                {t("inbox.openProject")}
+                <VirtualList
+                  estimateSize={56}
+                  items={items}
+                  keyOf={(item) => item.id}
+                  renderItem={(item) => (
+                    <NotificationRow
+                      active={search.n === item.id}
+                      age={age(item)}
+                      ageTitle={
+                        hydrated ? formatDateTime(new Date(item.createdAt)) : ""
+                      }
+                      currentUserId={currentUserId}
+                      item={item}
+                      onDelete={(row) => void remove(row)}
+                      onOpen={open}
+                      onToggleRead={toggleRead}
+                      t={t}
+                      target={targetOf(item)}
+                    />
+                  )}
+                  scrollElement={listScroller}
+                  spacer="li"
+                />
+              </ul>
+            ) : (
+              <Empty>
+                <EmptyHeader>
+                  <EmptyMedia aria-hidden="true" variant="icon">
+                    <InboxIcon />
+                  </EmptyMedia>
+                  <EmptyDescription>
+                    {unreadOnly ? t("inbox.emptyUnread") : t("inbox.empty")}
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            )}
+            {hasMore ? (
+              <div className="flex shrink-0 justify-center border-border border-t p-2">
+                <Button
+                  data-testid="inbox-load-more"
+                  disabled={loadingMore}
+                  onClick={() => void loadMore()}
+                  size="default"
+                  type="button"
+                  variant="outline"
+                >
+                  {t("inbox.loadMore")}
+                </Button>
+              </div>
+            ) : null}
+          </section>
+          <section
+            className={cn(
+              "min-h-0 flex-1 flex-col overflow-auto md:flex",
+              detailOpen ? "flex" : "hidden",
+            )}
+            data-testid="inbox-detail"
+          >
+            <div className="flex h-12 shrink-0 items-center border-border border-b px-2 md:hidden">
+              <Link
+                className={buttonVariants({ size: "sm", variant: "ghost" })}
+                data-testid="inbox-back"
+                search={listSearch()}
+                to="/inbox"
+              >
+                <ChevronRightIcon className="rotate-180" />
+                <span>{t("nav.back")}</span>
               </Link>
             </div>
-          ) : search.issue ? (
-            <div className="flex flex-1 items-center justify-center p-8 text-muted-foreground text-xs">
-              <p
-                className="outline-none"
-                data-focus-target=""
-                data-testid="inbox-unavailable"
-                tabIndex={-1}
-              >
-                {t("inbox.issueUnavailable")}
-              </p>
-            </div>
-          ) : (
-            <div className="flex flex-1 items-center justify-center p-8">
-              <ListEmpty
-                description={emptyDescription}
-                icon={InboxIcon}
-                title={emptyTitle}
-              />
-            </div>
-          )}
-        </section>
-      </div>
+            {data.detail ? (
+              // Mention chips in the pane show the members' current names.
+              <MentionMembersProvider members={data.detail.members}>
+                <InboxIssuePane
+                  currentUserId={currentUserId}
+                  data={data.detail}
+                  notification={selected}
+                  onError={setError}
+                />
+              </MentionMembersProvider>
+            ) : selected?.project ? (
+              <div className="p-6" data-testid="inbox-project">
+                <h2
+                  className="font-medium text-sm leading-snug outline-none"
+                  data-focus-target=""
+                  data-testid="inbox-project-title"
+                  tabIndex={-1}
+                >
+                  {selected.project.name}
+                </h2>
+                <p className="mt-1 text-xs/relaxed">
+                  <span className="font-medium">
+                    {notificationActorLabel(selected, t)}
+                  </span>
+                  <AgentBadge member={selected.actor} /> {summaryOf(selected)}
+                </p>
+                <Link
+                  className={cn(buttonVariants({ variant: "outline" }), "mt-4")}
+                  params={{ projectId: selected.project.id }}
+                  to="/projects/$projectId"
+                >
+                  {t("inbox.openProject")}
+                </Link>
+              </div>
+            ) : selected?.decisionTarget ? (
+              // A draft-review or clarification notice: the decision happens
+              // on the run/intake page, reached through the same routes and
+              // permissions the pending-decisions queue uses. The target id
+              // is server-confirmed for this recipient (`decisionTarget`);
+              // the pane adds no record data of its own.
+              <div className="p-6" data-testid="inbox-decision">
+                <h2
+                  className="font-medium text-sm leading-snug outline-none"
+                  data-focus-target=""
+                  data-testid="inbox-decision-title"
+                  tabIndex={-1}
+                >
+                  {t(
+                    selected.decisionTarget.kind === "run"
+                      ? "pendingDecision.agentDraft"
+                      : "pendingDecision.intakeClarification",
+                  )}
+                </h2>
+                <p className="mt-1 text-xs/relaxed">
+                  <span className="font-medium">
+                    {notificationActorLabel(selected, t)}
+                  </span>
+                  <AgentBadge member={selected.actor} /> {summaryOf(selected)}
+                </p>
+                {selected.decisionTarget.kind === "run" ? (
+                  <Link
+                    className={cn(
+                      buttonVariants({ variant: "outline" }),
+                      "mt-4",
+                    )}
+                    data-testid="inbox-decision-link"
+                    params={{ runId: selected.decisionTarget.id }}
+                    to="/assistant/runs/$runId"
+                  >
+                    {t("pendingDecision.openRun")}
+                  </Link>
+                ) : (
+                  <Link
+                    className={cn(
+                      buttonVariants({ variant: "outline" }),
+                      "mt-4",
+                    )}
+                    data-testid="inbox-decision-link"
+                    params={{ intakeId: selected.decisionTarget.id }}
+                    to="/intakes/$intakeId"
+                  >
+                    {t("pendingDecision.openIntake")}
+                  </Link>
+                )}
+              </div>
+            ) : search.issue ? (
+              <div className="flex flex-1 items-center justify-center p-8 text-muted-foreground text-xs">
+                <p
+                  className="outline-none"
+                  data-focus-target=""
+                  data-testid="inbox-unavailable"
+                  tabIndex={-1}
+                >
+                  {t("inbox.issueUnavailable")}
+                </p>
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center p-8">
+                <ListEmpty
+                  description={emptyDescription}
+                  icon={InboxIcon}
+                  title={emptyTitle}
+                />
+              </div>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   )
 }
@@ -967,5 +1059,76 @@ function PropertyRow({
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="min-w-0">{children}</dd>
     </div>
+  )
+}
+
+/**
+ * The pending-decisions tab (CIN-133): the queue derived by
+ * `listPendingDecisionsFn`, oldest wait first. Rows link to the records
+ * where the decisions happen; nothing here writes, and resolving an item
+ * anywhere else simply leaves it out of the next load.
+ */
+function PendingDecisionsSection(props: {
+  decisions: PendingDecisionItem[]
+  formatDateTime: (value: Date) => string
+  hydrated: boolean
+  locale: string
+  now: Date
+  t: Translate
+}) {
+  const { decisions, formatDateTime, hydrated, locale, now, t } = props
+  const [scroller, setScroller] = useState<HTMLUListElement | null>(null)
+  return (
+    <section
+      aria-label={t("pendingDecision.title")}
+      className="flex min-h-0 flex-1 flex-col"
+      data-testid="pending-decisions"
+    >
+      {decisions.length > 0 ? (
+        <ul
+          className="min-h-0 flex-1 overflow-auto"
+          data-row-count={decisions.length}
+          data-testid="pending-decision-rows"
+          ref={setScroller}
+        >
+          <VirtualList
+            estimateSize={56}
+            items={decisions}
+            keyOf={(item) => item.id}
+            renderItem={(item) => (
+              <PendingDecisionRow
+                item={item}
+                t={t}
+                waiting={
+                  hydrated
+                    ? t("pendingDecision.waitingSince", {
+                        when: relativeTime(
+                          new Date(item.createdAt),
+                          now,
+                          locale,
+                        ),
+                      })
+                    : ""
+                }
+                waitingTitle={
+                  hydrated ? formatDateTime(new Date(item.createdAt)) : ""
+                }
+              />
+            )}
+            scrollElement={scroller}
+            spacer="li"
+          />
+        </ul>
+      ) : (
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia aria-hidden="true" variant="icon">
+              <InboxIcon />
+            </EmptyMedia>
+            <EmptyDescription>{t("pendingDecision.empty")}</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      )}
+    </section>
   )
 }

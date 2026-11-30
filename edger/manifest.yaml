@@ -62,6 +62,12 @@ cron:
   - schedule: "@every 1h"
     path: /_internal/attachments/gc
     method: POST
+  # CIN-133: the overdue-update pass over the project update cadence. The
+  # write is idempotent per cycle (the project's `lastUpdateAt` is the cycle
+  # key), so a missed or duplicated tick changes nothing but the delay.
+  - schedule: "@every 1h"
+    path: /_internal/pending-decisions/scan
+    method: POST
 # DJA-612: webhook deliveries leave through the EdgeR egress guard, which
 # refuses private, cluster and metadata destinations and revalidates every
 # redirect hop (up to five). The app fails closed without the guard, so
