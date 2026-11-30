@@ -91,6 +91,15 @@ bearer_token_env_var = "CINZEL_SESSION_TOKEN"
 }
 ----
 
+A seção MCP das configurações gera estes mesmos exemplos com a URL
+pública da instância em uso e a seleção de toolsets feita na UI (o
+conjunto aceito pelo servidor é a fonte dos nomes; seleção vazia
+mantém o catálogo completo). A chave continua sendo emitida na seção
+Agentes, com as permissões de sempre, e o guia mostra apenas o
+marcador `CINZEL_SESSION_TOKEN`, nunca um valor. Copiar a
+configuração não confirma a conexão: o cliente precisa reiniciar e
+mostrar o Cinzel conectado.
+
 ==== Tamanhos medidos
 
 O catálogo atual tem 160 ferramentas em 23 áreas (verificar em

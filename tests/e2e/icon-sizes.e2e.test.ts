@@ -1,5 +1,6 @@
 import { expect, type Page, test } from "@playwright/test"
 import { dictionaryFor } from "@/lib/i18n/dictionary"
+import { SETTINGS_SECTIONS } from "@/lib/settings-sections"
 
 /**
  * CIN-100 (operator decision, 2026-11-03; round 3, 2026-11-04): every
@@ -41,21 +42,6 @@ const APP_SECTIONS = [
   "documents",
   "assistant",
   "activity",
-] as const
-
-/** `src/lib/settings-sections.ts` sections — the settings modal. */
-const SETTINGS_SECTIONS = [
-  "profile",
-  "preferences",
-  "notifications",
-  "api-keys",
-  "labels",
-  "skills",
-  "workspace",
-  "teams",
-  "members",
-  "agents",
-  "webhooks",
 ] as const
 
 /** Every rendered Tabler icon carries this viewBox. */
@@ -420,6 +406,7 @@ const SETTINGS_ANCHOR_KEY: Record<(typeof SETTINGS_SECTIONS)[number], string> =
     workspace: "settings.workspaces",
     teams: "settings.teams",
     agents: "settings.agents.title",
+    mcp: "settings.mcp.title",
     members: "settings.members.title",
     webhooks: "settings.webhooks.title",
   }
@@ -427,7 +414,9 @@ const SETTINGS_ANCHOR_KEY: Record<(typeof SETTINGS_SECTIONS)[number], string> =
 /** `pt-BR` labels, pinned like the spec's locale. */
 const PT_BR = dictionaryFor("pt-BR")
 
-test("modal de configurações nas 11 seções mede 16px", async ({ page }) => {
+test("modal de configurações mede 16px em todas as seções", async ({
+  page,
+}) => {
   test.setTimeout(120_000)
   await signUpWithWorkspace(page)
   for (const section of SETTINGS_SECTIONS) {

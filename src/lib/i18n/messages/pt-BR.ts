@@ -1878,6 +1878,43 @@ export const ptBR = {
       title: "Labels",
       updated: "Label atualizada.",
     },
+    mcp: {
+      clients: {
+        claude: "Claude Code",
+        codex: "Codex",
+        pi: "pi",
+      },
+      copyFailed:
+        "Não foi possível copiar para a área de transferência. Selecione o texto e copie manualmente, ou tente de novo.",
+      guideEntry: "Abrir o guia de configuração do MCP",
+      origin: {
+        retry: "Tentar novamente",
+        unavailable: "Não foi possível ler a URL pública desta instância.",
+        waiting: "Determinando a URL desta instância…",
+      },
+      stepConnect: {
+        body: "Copiar e colar não confirma nada: reinicie o cliente e confirme que o Cinzel aparece nele como servidor conectado, com as tools esperadas. Sem isso, a configuração não está concluída.",
+        title: "Confirme a conexão",
+      },
+      stepKey: {
+        body: "Crie a chave de um agente do workspace na seção Agentes: escopo do workspace, escopos escolhidos e expiração obrigatória. Guarde-a ao criar: ela não será mostrada de novo. No cliente, a chave fica na variável {{ marker }} — a configuração referencia só o nome dela, e o Cinzel não a lê.",
+        cta: "Abrir Agentes",
+        title: "Emita a chave de agente",
+      },
+      stepSnippet: {
+        body: "Cole a configuração no arquivo que o cliente lê, na máquina que vai executá-lo, e defina a variável {{ marker }} com a chave.",
+        title: "Configure o cliente",
+      },
+      stepToolsets: {
+        body: "A lista é o conjunto que este servidor aceita. Sem seleção, o catálogo completo fica disponível; com seleção, só os toolsets escolhidos mais o grupo core. A seleção é fixa na URL: para mudar, reconfigure o cliente.",
+        core: "Selecione apenas core para limitar o catálogo a esse grupo.",
+        empty: "Sem seleção: catálogo completo.",
+        title: "Escolha os toolsets",
+      },
+      subtitle:
+        "Conecte Claude Code, Codex e pi a esta instância do Cinzel pelo MCP.",
+      title: "MCP",
+    },
     members: {
       changeRole: "Alterar papel",
       changeRoleFor: "Alterar papel de {{ name }}",

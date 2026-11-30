@@ -1878,6 +1878,43 @@ export const en: Dictionary = {
       title: "Labels",
       updated: "Label updated.",
     },
+    mcp: {
+      clients: {
+        claude: "Claude Code",
+        codex: "Codex",
+        pi: "pi",
+      },
+      copyFailed:
+        "Could not copy to the clipboard. Select the text and copy it by hand, or try again.",
+      guideEntry: "Open the MCP setup guide",
+      origin: {
+        retry: "Try again",
+        unavailable: "Could not read this instance's public URL.",
+        waiting: "Determining this instance's URL…",
+      },
+      stepConnect: {
+        body: "Copying and pasting confirms nothing: restart the client and check that Cinzel shows there as a connected server, with the expected tools. Until it does, the setup is not done.",
+        title: "Confirm the connection",
+      },
+      stepKey: {
+        body: "Create a workspace agent key in the Agents section: workspace scope, the scopes you choose, and a mandatory expiry. Save it when it is created — it will not be shown again. In the client, the key lives in the {{ marker }} variable: the configuration only references its name, and Cinzel never reads it.",
+        cta: "Open Agents",
+        title: "Issue the agent key",
+      },
+      stepSnippet: {
+        body: "Paste the configuration into the file the client reads, on the machine that will run it, and set the {{ marker }} variable to the key.",
+        title: "Configure the client",
+      },
+      stepToolsets: {
+        body: "The list is the set this server accepts. With no selection the full catalog stays available; with one, only the chosen toolsets plus the core group. The selection is fixed in the URL: to change it, reconfigure the client.",
+        core: "Select only core to limit the catalog to this group.",
+        empty: "No selection: full catalog.",
+        title: "Choose the toolsets",
+      },
+      subtitle:
+        "Connect Claude Code, Codex and pi to this Cinzel instance over MCP.",
+      title: "MCP",
+    },
     members: {
       changeRole: "Change role",
       changeRoleFor: "Change role of {{ name }}",
