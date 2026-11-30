@@ -18,10 +18,15 @@ import {
 } from "@/lib/project-fields"
 import { generateId } from "@/server/db/id"
 import { project, projectUpdate, user } from "@/server/db/schema"
-import { insertWhen, runAtomic } from "@/server/db/transaction"
+import {
+  type AtomicStatement,
+  insertWhen,
+  runAtomic,
+} from "@/server/db/transaction"
 import { ConflictError, NotFoundError, ValidationError } from "@/server/errors"
 import { assertWorkspaceWrite, type WorkspaceActor } from "./actor"
 import { type ActivityTargetType, claimEvent } from "./issue"
+import type { PreparedWrite } from "./prepared-write"
 import type { AppDatabase } from "./types"
 
 /** Activity events about a project (`issueId` null). */
@@ -45,13 +50,13 @@ function parseHealth(value: string): ProjectUpdateHealth {
   return value
 }
 
-async function loadProjectInWorkspace(
+export async function loadProjectInWorkspace(
   db: AppDatabase,
   actor: WorkspaceActor,
   projectId: string,
 ) {
   const row = await db.query.project.findFirst({
-    columns: { id: true, status: true, deletedAt: true },
+    columns: { id: true, name: true, status: true, deletedAt: true },
     where: and(
       eq(project.id, projectId),
       eq(project.workspaceId, actor.workspaceId),
@@ -115,25 +120,24 @@ function toView(row: {
 }
 
 /**
- * Posts one update and makes the project reflect it: `health` and
- * `lastUpdateAt` are copied inside the same batch as the row and its
- * `project.update_posted` event, which fans out to the project lead's inbox.
- * The event doubles as the claim, guarded by "project still in the workspace
- * and not closed" at write time, so a project completed between the read
- * and the batch takes nothing.
- * Updates are append-only: there is no edit or delete command.
+ * Prepares one project update as a `PreparedWrite`: the same claim, guarded
+ * insert and project copy `postProjectUpdate` runs, built lazily so a draft
+ * application can execute it together with its decision in one batch. The
+ * caller executes `statements`; `finish` names the guard that refused the
+ * write from the fresh state, and `succeeded` lets a caller condition its own
+ * statement on the update landing.
  */
-export async function postProjectUpdate(
+export async function prepareProjectUpdate(
   db: AppDatabase,
+  actorInput: WorkspaceActor,
   input: {
-    actor: WorkspaceActor
     body: string
     health: string
     now?: Date
     projectId: string
   },
-): Promise<ProjectUpdateView> {
-  const actor = assertWorkspaceWrite(input.actor)
+): Promise<PreparedWrite<ProjectUpdateView>> {
+  const actor = assertWorkspaceWrite(actorInput)
   const health = parseHealth(input.health)
   const body = normalizeBody(input.body)
   const current = await loadProjectInWorkspace(db, actor, input.projectId)
@@ -159,7 +163,7 @@ export async function postProjectUpdate(
     project,
     open,
   )
-  const [, inserted] = await runAtomic(db, [
+  const statements: AtomicStatement[] = [
     claim.insert,
     insertWhen(
       db,
@@ -199,22 +203,65 @@ export async function postProjectUpdate(
       ),
     // The project lead (if still a member and not the author) hears about it.
     ...claim.notify,
-  ])
-  if (inserted.length !== 1) {
-    // The guard failed at write time: name the reason from the fresh state.
+  ]
+  /** Name the guard that refused the write, from the state after the batch. */
+  const diagnose = async (): Promise<never> => {
     const fresh = await loadProjectInWorkspace(db, actor, current.id)
     if (isClosedProjectStatus(fresh.status)) {
       throw new ValidationError("errors.projectUpdate.projectClosed")
     }
     throw new ConflictError()
   }
-  const [row] = await db
-    .select(updateView)
-    .from(projectUpdate)
-    .leftJoin(user, eq(user.id, projectUpdate.authorUserId))
-    .where(eq(projectUpdate.id, id))
-  if (!row) throw new NotFoundError("errors.projectUpdate.notFound")
-  return toView(row)
+  return {
+    id,
+    statements,
+    succeeded: sql`exists (select 1 from ${projectUpdate} where ${projectUpdate.id} = ${id})`,
+    diagnose,
+    rethrow: async (error) => {
+      throw error
+    },
+    finish: async () => {
+      // The claim's guarded insert is statement 1: one row only when the
+      // project was still open and live when the batch reached it.
+      const [row] = await db
+        .select(updateView)
+        .from(projectUpdate)
+        .leftJoin(user, eq(user.id, projectUpdate.authorUserId))
+        .where(eq(projectUpdate.id, id))
+      if (!row) {
+        await diagnose()
+      }
+      return toView(row)
+    },
+  }
+}
+
+/**
+ * Posts one update and makes the project reflect it: `health` and
+ * `lastUpdateAt` are copied inside the same batch as the row and its
+ * `project.update_posted` event, which fans out to the project lead's inbox.
+ * The event doubles as the claim, guarded by "project still in the workspace
+ * and not closed" at write time, so a project completed between the read
+ * and the batch takes nothing.
+ * Updates are append-only: there is no edit or delete command.
+ */
+export async function postProjectUpdate(
+  db: AppDatabase,
+  input: {
+    actor: WorkspaceActor
+    body: string
+    health: string
+    now?: Date
+    projectId: string
+  },
+): Promise<ProjectUpdateView> {
+  const plan = await prepareProjectUpdate(db, input.actor, input)
+  const inserted = await runAtomic(db, plan.statements)
+  // The guard failed at write time when the guarded insert landed nothing.
+  if ((inserted[1] as { id: string }[]).length !== 1) {
+    await plan.diagnose()
+  }
+  return plan.finish(inserted)
 }
 
 /**

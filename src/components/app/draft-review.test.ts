@@ -1,5 +1,10 @@
 import { describe, expect, test } from "vitest"
 import { INTAKE_TITLE_MAX } from "@/lib/intake-fields"
+import { projectUpdateBodyMax } from "@/lib/project-fields"
+import {
+  parseWeeklyProjectUpdateDraft,
+  weeklyApplyRequest,
+} from "@/lib/weekly-update-fields"
 import {
   intakeApplyRequest,
   intakeLinkTeamId,
@@ -127,6 +132,61 @@ describe("intake draft review", () => {
       intakeLinkTeamId({
         appliedPayload: null,
         teams: sessionTeams,
+      }),
+    ).toBeUndefined()
+  })
+})
+
+describe("weekly project update draft review", () => {
+  const draftPayload = {
+    body: "Avanços da semana.",
+    health: "on_track",
+    missing: [],
+    projectId: "project-1",
+    sources: [{ id: "project-1", ref: "project", title: "P", type: "project" }],
+    windowEndMs: 2_000,
+    windowStartMs: 1_000,
+  }
+
+  test("reads a well-formed weekly payload", () => {
+    const parsed = parseWeeklyProjectUpdateDraft(JSON.stringify(draftPayload))
+    expect(parsed?.body).toBe("Avanços da semana.")
+    expect(parsed?.sources).toHaveLength(1)
+  })
+
+  test("returns null for a foreign or malformed payload", () => {
+    expect(parseWeeklyProjectUpdateDraft("not json")).toBeNull()
+    expect(
+      parseWeeklyProjectUpdateDraft(JSON.stringify({ title: "issue draft" })),
+    ).toBeNull()
+  })
+
+  test("apply without edits sends the draft id only", () => {
+    expect(
+      weeklyApplyRequest("draft-1", false, { body: "", health: "on_track" }),
+    ).toEqual({ draftId: "draft-1" })
+  })
+
+  test("an edit sends only the trimmed body and the health", () => {
+    expect(
+      weeklyApplyRequest("draft-1", true, {
+        body: "  Texto revisado.  ",
+        health: "at_risk",
+      }),
+    ).toEqual({
+      draftId: "draft-1",
+      edits: { body: "Texto revisado.", health: "at_risk" },
+    })
+  })
+
+  test("refuses an empty or over-long edited body", () => {
+    expect(
+      weeklyApplyRequest("draft-1", true, { body: "   ", health: "on_track" }),
+    ).toBeUndefined()
+    expect(
+      weeklyApplyRequest("draft-1", true, {
+        body: "x".repeat(projectUpdateBodyMax + 1),
+        health: "on_track",
       }),
     ).toBeUndefined()
   })

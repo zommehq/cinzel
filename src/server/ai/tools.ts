@@ -3,6 +3,12 @@ import { z } from "zod"
 import { ARTIFACT_KINDS } from "@/lib/artifact-fields"
 import { INTAKE_MARKDOWN_MAX, INTAKE_TITLE_MAX } from "@/lib/intake-fields"
 import { issuePriorities, issueStatuses } from "@/lib/issue-fields"
+import {
+  WEEKLY_UPDATE_DRAFT_KIND,
+  type WeeklyDraftSource,
+  type WeeklyMissingField,
+  weeklyUpdateProposalSchema,
+} from "@/lib/weekly-update-fields"
 import type { WorkspaceActor } from "@/server/commands/actor"
 import { proposeDraft } from "@/server/commands/agent-draft"
 import { appendAgentRunEvent } from "@/server/commands/agent-run"
@@ -325,4 +331,55 @@ export function createAgentTools(context: ToolContext) {
     proposeIssueTool,
     proposeIntakeTool,
   ] as const
+}
+
+/** The server-fixed context of one weekly generation. */
+export interface WeeklyToolContext {
+  missing: readonly WeeklyMissingField[]
+  projectId: string
+  sources: readonly WeeklyDraftSource[]
+  windowEnd: Date
+  windowStart: Date
+}
+
+/**
+ * The propose tool of one weekly generation run. The model supplies only
+ * the body and the suggested health: the project, the seven-day window and
+ * the source references come from the server context (read through the
+ * requesting actor's scoped commands), so the model can neither widen the
+ * sources nor address another project. The result is a pending draft — a
+ * human approval posts the update through the normal path.
+ */
+export function createWeeklyProjectUpdateTool(
+  context: ToolContext & { weekly: WeeklyToolContext },
+) {
+  return toolDefinition({
+    name: "propose_weekly_update",
+    description:
+      "Propose the weekly project update draft of the project in context for human review. The project, the seven-day window and the source records are fixed by the server; this tool only sets the body text and the suggested health. It creates a pending draft, never a project update. Call it exactly once.",
+    inputSchema: weeklyUpdateProposalSchema,
+  }).server(async (rawInput) => {
+    const input = parse(weeklyUpdateProposalSchema, rawInput)
+    return auditTool(
+      context,
+      "propose_weekly_update",
+      { body: input.body, health: input.health },
+      async () => {
+        const draft = await proposeDraft(context.db, {
+          kind: WEEKLY_UPDATE_DRAFT_KIND,
+          payload: redactedDraftPayload(context, {
+            body: input.body,
+            health: input.health,
+            missing: context.weekly.missing,
+            projectId: context.weekly.projectId,
+            sources: context.weekly.sources,
+            windowEndMs: context.weekly.windowEnd.getTime(),
+            windowStartMs: context.weekly.windowStart.getTime(),
+          }),
+          run: context.run,
+        })
+        return { draftId: draft.id, kind: draft.kind, status: draft.status }
+      },
+    )
+  })
 }

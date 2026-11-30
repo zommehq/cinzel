@@ -30,7 +30,19 @@ import { diffLines } from "@/lib/diff/markdown"
 import { useI18n } from "@/lib/i18n/context"
 import { translateError } from "@/lib/i18n/errors"
 import { INTAKE_MARKDOWN_MAX, INTAKE_TITLE_MAX } from "@/lib/intake-fields"
+import {
+  healthKey,
+  isProjectUpdateHealth,
+  type ProjectUpdateHealth,
+  projectUpdateBodyMax,
+  projectUpdateHealths,
+} from "@/lib/project-fields"
 import { cn } from "@/lib/utils"
+import {
+  parseWeeklyProjectUpdateDraft,
+  WEEKLY_UPDATE_DRAFT_KIND,
+  weeklyApplyRequest,
+} from "@/lib/weekly-update-fields"
 import {
   applyDraftFn,
   type getAgentRunFn,
@@ -38,6 +50,7 @@ import {
   getIntakeFn,
   rejectDraftFn,
 } from "@/server/fns"
+import CalendarTimeIcon from "~icons/tabler/calendar-time"
 import CircleDotIcon from "~icons/tabler/circle-dot"
 import FilePencilIcon from "~icons/tabler/file-pencil"
 import FilePlusIcon from "~icons/tabler/file-plus"
@@ -102,6 +115,7 @@ function kindName(kind: string, t: ReturnType<typeof useI18n>["t"]) {
   if (kind === "artifact.create") return t("drafts.kind.artifactCreate")
   if (kind === "artifact.update") return t("drafts.kind.artifactUpdate")
   if (kind === INTAKE_DRAFT_KIND) return t("drafts.kind.intakeCreate")
+  if (kind === WEEKLY_UPDATE_DRAFT_KIND) return t("drafts.kind.projectUpdate")
   return t("drafts.kind.issueCreate")
 }
 
@@ -110,6 +124,7 @@ function DraftKindGlyph(props: { kind: string }) {
   if (props.kind === "artifact.create") return <FilePlusIcon />
   if (props.kind === "artifact.update") return <FilePencilIcon />
   if (props.kind === INTAKE_DRAFT_KIND) return <InboxIcon />
+  if (props.kind === WEEKLY_UPDATE_DRAFT_KIND) return <CalendarTimeIcon />
   return <CircleDotIcon />
 }
 
@@ -223,6 +238,17 @@ function AppliedRecordLink(props: {
       />
     )
   }
+  if (props.type === "project") {
+    return (
+      <Link
+        className="text-primary underline underline-offset-2"
+        params={{ projectId: id }}
+        to="/projects/$projectId"
+      >
+        {t("drafts.openRecord")}
+      </Link>
+    )
+  }
   return null
 }
 
@@ -249,6 +275,16 @@ function DraftCard(props: {
   const [context, setContext] = useState("")
   const [expectedOutcome, setExpectedOutcome] = useState("")
   const [teamId, setTeamId] = useState("")
+  const [weeklyBody, setWeeklyBody] = useState("")
+  const [weeklyHealth, setWeeklyHealth] =
+    useState<ProjectUpdateHealth>("on_track")
+
+  // A weekly draft carries its own payload shape; a stored draft that does
+  // not parse gets the generic (read-only) surface, never a crash.
+  const weekly =
+    props.draft.kind === WEEKLY_UPDATE_DRAFT_KIND
+      ? parseWeeklyProjectUpdateDraft(props.draft.payload)
+      : null
 
   const before = props.currentArtifact?.bodyMarkdown
   const after = payload.bodyMarkdown
@@ -283,6 +319,13 @@ function DraftCard(props: {
     editing &&
     props.draft.kind === INTAKE_DRAFT_KIND &&
     !intakeApplyRequest(props.draft.id, true, intakeFields, props.teams)
+  const weeklyEditBlocked =
+    editing &&
+    props.draft.kind === WEEKLY_UPDATE_DRAFT_KIND &&
+    !weeklyApplyRequest(props.draft.id, true, {
+      body: weeklyBody,
+      health: weeklyHealth,
+    })
 
   function beginEditing() {
     const existingTitle =
@@ -295,6 +338,8 @@ function DraftCard(props: {
     setContext(payload.context ?? "")
     setExpectedOutcome(payload.expectedOutcome ?? "")
     setTeamId(sessionTeamId(payload.teamId, props.teams) ?? "")
+    setWeeklyBody(weekly?.body ?? "")
+    setWeeklyHealth(weekly?.health ?? "on_track")
     setEditing(true)
     setError(null)
   }
@@ -308,11 +353,24 @@ function DraftCard(props: {
       setError(intakeEditError(intakeFields, props.teams))
       return
     }
+    const weeklyRequest =
+      props.draft.kind === WEEKLY_UPDATE_DRAFT_KIND
+        ? weeklyApplyRequest(props.draft.id, edited, {
+            body: weeklyBody,
+            health: weeklyHealth,
+          })
+        : undefined
+    if (props.draft.kind === WEEKLY_UPDATE_DRAFT_KIND && !weeklyRequest) {
+      setError("errors.projectUpdate.bodyRequired")
+      return
+    }
     setBusy(true)
     setError(null)
     try {
       if (intakeRequest) {
         await applyDraftFn({ data: intakeRequest })
+      } else if (weeklyRequest) {
+        await applyDraftFn({ data: weeklyRequest })
       } else {
         const edits: Record<string, unknown> = {}
         if (edited) {
@@ -361,190 +419,267 @@ function DraftCard(props: {
 
   const stale = error === "errors.draft.stale"
   const isIntake = props.draft.kind === INTAKE_DRAFT_KIND
-
-  const readView = isIntake ? (
-    <div className="space-y-3">
+  // Weekly drafts carry their own read surface; a stored weekly payload that
+  // does not parse falls back to the generic one, never a crash.
+  const weeklyRead = weekly ? (
+    <div className="space-y-2">
+      {weekly.body ? <Markdown expandable source={weekly.body} /> : null}
       <div className="space-y-1">
-        <p className="text-muted-foreground text-xs">{t("drafts.team")}</p>
-        {originalTeam ? (
-          <p className="text-foreground text-xs/relaxed">
-            {teamOptionLabel(originalTeam)}
-          </p>
-        ) : (
-          <p className="text-muted-foreground text-xs" role="status">
-            {teamAvailability === "missing"
-              ? t("drafts.teamMissing")
-              : t("drafts.teamRequired")}
-          </p>
-        )}
+        <p className="text-muted-foreground text-xs">
+          {t("drafts.weekly.health")}
+        </p>
+        <p className="text-foreground text-xs/relaxed">
+          {t(healthKey(weekly.health))}
+        </p>
       </div>
-      <div className="space-y-1">
-        <p className="text-muted-foreground text-xs">{t("drafts.title")}</p>
+      {weekly.missing.length > 0 ? (
+        <p className="text-muted-foreground text-xs" role="status">
+          {t("drafts.weekly.missing", {
+            fields: weekly.missing
+              .map((field) => t(`drafts.weekly.missingField.${field}`))
+              .join(", "),
+          })}
+        </p>
+      ) : null}
+      {weekly.sources.length > 0 ? (
+        <div className="space-y-1">
+          <p className="text-muted-foreground text-xs">
+            {t("drafts.weekly.sources")}
+          </p>
+          <ul className="text-foreground text-xs/relaxed">
+            {weekly.sources.map((source) => (
+              <li key={source.id}>
+                {source.ref} · {source.title}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  ) : null
+
+  const readView =
+    weeklyRead ??
+    (isIntake ? (
+      <div className="space-y-3">
+        <div className="space-y-1">
+          <p className="text-muted-foreground text-xs">{t("drafts.team")}</p>
+          {originalTeam ? (
+            <p className="text-foreground text-xs/relaxed">
+              {teamOptionLabel(originalTeam)}
+            </p>
+          ) : (
+            <p className="text-muted-foreground text-xs" role="status">
+              {teamAvailability === "missing"
+                ? t("drafts.teamMissing")
+                : t("drafts.teamRequired")}
+            </p>
+          )}
+        </div>
+        <div className="space-y-1">
+          <p className="text-muted-foreground text-xs">{t("drafts.title")}</p>
+          {payload.title ? (
+            <h3 className="font-medium text-foreground">{payload.title}</h3>
+          ) : null}
+        </div>
+        <div className="space-y-1">
+          <p className="text-muted-foreground text-xs">{t("drafts.context")}</p>
+          {payload.context ? (
+            <Markdown expandable source={payload.context} />
+          ) : (
+            <p className="text-muted-foreground text-xs">
+              {t("intakes.emptyContext")}
+            </p>
+          )}
+        </div>
+        <div className="space-y-1">
+          <p className="text-muted-foreground text-xs">
+            {t("drafts.expectedOutcome")}
+          </p>
+          {payload.expectedOutcome ? (
+            <Markdown expandable source={payload.expectedOutcome} />
+          ) : (
+            <p className="text-muted-foreground text-xs">
+              {t("intakes.emptyExpectedOutcome")}
+            </p>
+          )}
+        </div>
+      </div>
+    ) : (
+      <div className="space-y-2">
         {payload.title ? (
           <h3 className="font-medium text-foreground">{payload.title}</h3>
         ) : null}
+        {payload.bodyMarkdown ? (
+          <Markdown expandable source={payload.bodyMarkdown} />
+        ) : null}
+        {payload.description ? (
+          <Markdown expandable source={payload.description} />
+        ) : null}
       </div>
-      <div className="space-y-1">
-        <p className="text-muted-foreground text-xs">{t("drafts.context")}</p>
-        {payload.context ? (
-          <Markdown expandable source={payload.context} />
-        ) : (
-          <p className="text-muted-foreground text-xs">
-            {t("intakes.emptyContext")}
-          </p>
-        )}
-      </div>
-      <div className="space-y-1">
-        <p className="text-muted-foreground text-xs">
-          {t("drafts.expectedOutcome")}
-        </p>
-        {payload.expectedOutcome ? (
-          <Markdown expandable source={payload.expectedOutcome} />
-        ) : (
-          <p className="text-muted-foreground text-xs">
-            {t("intakes.emptyExpectedOutcome")}
-          </p>
-        )}
-      </div>
-    </div>
-  ) : (
-    <div className="space-y-2">
-      {payload.title ? (
-        <h3 className="font-medium text-foreground">{payload.title}</h3>
-      ) : null}
-      {payload.bodyMarkdown ? (
-        <Markdown expandable source={payload.bodyMarkdown} />
-      ) : null}
-      {payload.description ? (
-        <Markdown expandable source={payload.description} />
-      ) : null}
-    </div>
-  )
+    ))
 
-  const editView = isIntake ? (
-    <div className="space-y-2">
-      {teamAvailability === "missing" ? (
-        <p className="text-muted-foreground text-xs" role="status">
-          {t("drafts.teamMissing")}
-        </p>
-      ) : null}
-      {teamAvailability === "unspecified" &&
-      !sessionTeamId(teamId, props.teams) ? (
-        <p className="text-muted-foreground text-xs" role="status">
-          {t("drafts.teamRequired")}
-        </p>
-      ) : null}
-      <Field>
-        <FieldLabel htmlFor={`draft-team-${props.draft.id}`}>
-          {t("drafts.team")}
-        </FieldLabel>
-        <OptionPicker
-          aria-label={t("drafts.team")}
-          data-testid="draft-intake-team"
-          emptyText={t("drafts.noTeams")}
-          id={`draft-team-${props.draft.id}`}
-          onSelect={(value: string) => {
-            const selected = sessionTeamId(value, props.teams)
-            if (!selected) return false
-            setTeamId(selected)
-            return true
-          }}
-          options={props.teams.map((team) => ({
-            icon: <TeamGlyph team={team} />,
-            label: teamOptionLabel(team),
-            value: team.id,
-          }))}
-          placeholder={t("drafts.teamPlaceholder")}
-          searchPlaceholder={t("drafts.teamSearch")}
-          value={sessionTeamId(teamId, props.teams) ?? null}
-          variant="outline"
-        />
-      </Field>
-      <Field>
-        <FieldLabel htmlFor={`draft-title-${props.draft.id}`}>
-          {t("drafts.title")}
-        </FieldLabel>
-        <Input
-          aria-label={t("drafts.title")}
-          id={`draft-title-${props.draft.id}`}
-          maxLength={INTAKE_TITLE_MAX}
-          onChange={(event) => setTitle(event.currentTarget.value)}
-          value={title}
-        />
-      </Field>
-      <Field>
-        <FieldLabel htmlFor={`draft-context-${props.draft.id}`}>
-          {t("drafts.context")}
-        </FieldLabel>
-        <Textarea
-          aria-label={t("drafts.context")}
-          className="min-h-24"
-          id={`draft-context-${props.draft.id}`}
-          maxLength={INTAKE_MARKDOWN_MAX}
-          onChange={(event) => setContext(event.currentTarget.value)}
-          value={context}
-        />
-      </Field>
-      <Field>
-        <FieldLabel htmlFor={`draft-outcome-${props.draft.id}`}>
-          {t("drafts.expectedOutcome")}
-        </FieldLabel>
-        <Textarea
-          aria-label={t("drafts.expectedOutcome")}
-          className="min-h-24"
-          id={`draft-outcome-${props.draft.id}`}
-          maxLength={INTAKE_MARKDOWN_MAX}
-          onChange={(event) => setExpectedOutcome(event.currentTarget.value)}
-          value={expectedOutcome}
-        />
-      </Field>
-    </div>
-  ) : (
-    <div className="space-y-2">
-      <Field>
-        <FieldLabel htmlFor={`draft-title-${props.draft.id}`}>
-          {t("drafts.title")}
-        </FieldLabel>
-        <Input
-          aria-label={t("drafts.title")}
-          id={`draft-title-${props.draft.id}`}
-          maxLength={200}
-          onChange={(event) => setTitle(event.currentTarget.value)}
-          value={title}
-        />
-      </Field>
-      {props.draft.kind.startsWith("artifact.") ? (
-        <Field>
-          <FieldLabel htmlFor={`draft-body-${props.draft.id}`}>
-            {t("drafts.body")}
+  const editView =
+    props.draft.kind === WEEKLY_UPDATE_DRAFT_KIND ? (
+      <div className="space-y-2">
+        <Field className="sm:w-64">
+          <FieldLabel htmlFor={`draft-weekly-health-${props.draft.id}`}>
+            {t("drafts.weekly.health")}
           </FieldLabel>
-          <Textarea
-            aria-label={t("drafts.body")}
-            className="min-h-40"
-            id={`draft-body-${props.draft.id}`}
-            maxLength={200_000}
-            onChange={(event) => setBodyMarkdown(event.currentTarget.value)}
-            value={bodyMarkdown}
+          <OptionPicker
+            aria-label={t("drafts.weekly.health")}
+            id={`draft-weekly-health-${props.draft.id}`}
+            options={projectUpdateHealths.map((value) => ({
+              label: t(healthKey(value)),
+              value,
+            }))}
+            placeholder={t("drafts.weekly.health")}
+            value={weeklyHealth}
+            variant="outline"
+            onSelect={(value: string) => {
+              if (isProjectUpdateHealth(value)) setWeeklyHealth(value)
+              return true
+            }}
           />
         </Field>
-      ) : null}
-      {props.draft.kind === "issue.create" ? (
         <Field>
-          <FieldLabel htmlFor={`draft-description-${props.draft.id}`}>
-            {t("drafts.description")}
+          <FieldLabel htmlFor={`draft-weekly-body-${props.draft.id}`}>
+            {t("drafts.weekly.body")}
           </FieldLabel>
           <Textarea
-            aria-label={t("drafts.description")}
+            aria-label={t("drafts.weekly.body")}
             className="min-h-24"
-            id={`draft-description-${props.draft.id}`}
-            maxLength={20_000}
-            onChange={(event) => setDescription(event.currentTarget.value)}
-            value={description}
+            id={`draft-weekly-body-${props.draft.id}`}
+            maxLength={projectUpdateBodyMax}
+            onChange={(event) => setWeeklyBody(event.currentTarget.value)}
+            value={weeklyBody}
           />
         </Field>
-      ) : null}
-    </div>
-  )
+      </div>
+    ) : isIntake ? (
+      <div className="space-y-2">
+        {teamAvailability === "missing" ? (
+          <p className="text-muted-foreground text-xs" role="status">
+            {t("drafts.teamMissing")}
+          </p>
+        ) : null}
+        {teamAvailability === "unspecified" &&
+        !sessionTeamId(teamId, props.teams) ? (
+          <p className="text-muted-foreground text-xs" role="status">
+            {t("drafts.teamRequired")}
+          </p>
+        ) : null}
+        <Field>
+          <FieldLabel htmlFor={`draft-team-${props.draft.id}`}>
+            {t("drafts.team")}
+          </FieldLabel>
+          <OptionPicker
+            aria-label={t("drafts.team")}
+            data-testid="draft-intake-team"
+            emptyText={t("drafts.noTeams")}
+            id={`draft-team-${props.draft.id}`}
+            onSelect={(value: string) => {
+              const selected = sessionTeamId(value, props.teams)
+              if (!selected) return false
+              setTeamId(selected)
+              return true
+            }}
+            options={props.teams.map((team) => ({
+              icon: <TeamGlyph team={team} />,
+              label: teamOptionLabel(team),
+              value: team.id,
+            }))}
+            placeholder={t("drafts.teamPlaceholder")}
+            searchPlaceholder={t("drafts.teamSearch")}
+            value={sessionTeamId(teamId, props.teams) ?? null}
+            variant="outline"
+          />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`draft-title-${props.draft.id}`}>
+            {t("drafts.title")}
+          </FieldLabel>
+          <Input
+            aria-label={t("drafts.title")}
+            id={`draft-title-${props.draft.id}`}
+            maxLength={INTAKE_TITLE_MAX}
+            onChange={(event) => setTitle(event.currentTarget.value)}
+            value={title}
+          />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`draft-context-${props.draft.id}`}>
+            {t("drafts.context")}
+          </FieldLabel>
+          <Textarea
+            aria-label={t("drafts.context")}
+            className="min-h-24"
+            id={`draft-context-${props.draft.id}`}
+            maxLength={INTAKE_MARKDOWN_MAX}
+            onChange={(event) => setContext(event.currentTarget.value)}
+            value={context}
+          />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`draft-outcome-${props.draft.id}`}>
+            {t("drafts.expectedOutcome")}
+          </FieldLabel>
+          <Textarea
+            aria-label={t("drafts.expectedOutcome")}
+            className="min-h-24"
+            id={`draft-outcome-${props.draft.id}`}
+            maxLength={INTAKE_MARKDOWN_MAX}
+            onChange={(event) => setExpectedOutcome(event.currentTarget.value)}
+            value={expectedOutcome}
+          />
+        </Field>
+      </div>
+    ) : (
+      <div className="space-y-2">
+        <Field>
+          <FieldLabel htmlFor={`draft-title-${props.draft.id}`}>
+            {t("drafts.title")}
+          </FieldLabel>
+          <Input
+            aria-label={t("drafts.title")}
+            id={`draft-title-${props.draft.id}`}
+            maxLength={200}
+            onChange={(event) => setTitle(event.currentTarget.value)}
+            value={title}
+          />
+        </Field>
+        {props.draft.kind.startsWith("artifact.") ? (
+          <Field>
+            <FieldLabel htmlFor={`draft-body-${props.draft.id}`}>
+              {t("drafts.body")}
+            </FieldLabel>
+            <Textarea
+              aria-label={t("drafts.body")}
+              className="min-h-40"
+              id={`draft-body-${props.draft.id}`}
+              maxLength={200_000}
+              onChange={(event) => setBodyMarkdown(event.currentTarget.value)}
+              value={bodyMarkdown}
+            />
+          </Field>
+        ) : null}
+        {props.draft.kind === "issue.create" ? (
+          <Field>
+            <FieldLabel htmlFor={`draft-description-${props.draft.id}`}>
+              {t("drafts.description")}
+            </FieldLabel>
+            <Textarea
+              aria-label={t("drafts.description")}
+              className="min-h-24"
+              id={`draft-description-${props.draft.id}`}
+              maxLength={20_000}
+              onChange={(event) => setDescription(event.currentTarget.value)}
+              value={description}
+            />
+          </Field>
+        ) : null}
+      </div>
+    )
 
   return (
     <Item
@@ -685,7 +820,7 @@ function DraftCard(props: {
               {editing ? (
                 <>
                   <Button
-                    disabled={busy || intakeEditBlocked}
+                    disabled={busy || intakeEditBlocked || weeklyEditBlocked}
                     onClick={() => void apply(true)}
                     size="sm"
                     type="button"

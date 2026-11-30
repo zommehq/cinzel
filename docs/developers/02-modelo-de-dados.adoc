@@ -303,10 +303,12 @@ sempre lido/escrito para o próprio ator (sem trilha de atividade).
 
 | `agent_draft` (0019)
 | Muda a geração da decisão: `kind` ∈ `artifact.create` \|
-  `artifact.update` \| `intake.create` \| `issue.create`; `status` ∈
-  `pending` \| `applying` \| `applied` \| `rejected` (CAS `pending → applying`
+  `artifact.update` \| `intake.create` \| `issue.create` \| `project.update`;
+  `status` ∈ `pending` \| `applying` \| `applied` \| `rejected` (CAS `pending → applying`
   no apply, `src/server/commands/agent-draft.ts`); `edited` marca payload
-  editado por humano antes do apply; no máximo 5 drafts por run
+  editado por humano antes do apply; no máximo 5 drafts por run. A aprovação
+  de `project.update` publica uma atualização do projeto do run. A revisão
+  pode alterar `body` e `health` e preserva o período e as fontes da proposta.
 
 | `agent_run_skill` (0019)
 | PK `(runId, skillVersionId)` + `position`: as versões exatas e a ordem
