@@ -1907,7 +1907,7 @@ export const ptBR = {
       },
       stepToolsets: {
         body: "A lista é o conjunto que este servidor aceita. Sem seleção, o catálogo completo fica disponível; com seleção, só os toolsets escolhidos mais o grupo core. A seleção é fixa na URL: para mudar, reconfigure o cliente.",
-        core: "O grupo core é sempre incluído na seleção.",
+        core: "Selecione apenas core para limitar o catálogo a esse grupo.",
         empty: "Sem seleção: catálogo completo.",
         title: "Escolha os toolsets",
       },

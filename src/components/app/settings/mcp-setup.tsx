@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { SettingsCard } from "@/components/app/settings-nav"
-import { Button } from "@/components/ui/button"
+import { Button, buttonVariants } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   CodeBlock,
@@ -160,14 +160,12 @@ export function McpSettingsSection() {
           </p>
           {/* The key form itself stays in the Agents section, with its own
               permissions: this is a link, not a privileged creation path. */}
-          <Button
-            render={<SettingsLink section="agents" />}
-            size="sm"
-            type="button"
-            variant="outline"
+          <SettingsLink
+            className={buttonVariants({ size: "sm", variant: "outline" })}
+            section="agents"
           >
             {t("settings.mcp.stepKey.cta")}
-          </Button>
+          </SettingsLink>
         </section>
         <section className="space-y-2">
           <h3 className="font-medium text-sm" id="mcp-step-toolsets">

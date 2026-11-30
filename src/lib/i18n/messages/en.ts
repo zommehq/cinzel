@@ -1907,7 +1907,7 @@ export const en: Dictionary = {
       },
       stepToolsets: {
         body: "The list is the set this server accepts. With no selection the full catalog stays available; with one, only the chosen toolsets plus the core group. The selection is fixed in the URL: to change it, reconfigure the client.",
-        core: "The core group is always part of the selection.",
+        core: "Select only core to limit the catalog to this group.",
         empty: "No selection: full catalog.",
         title: "Choose the toolsets",
       },

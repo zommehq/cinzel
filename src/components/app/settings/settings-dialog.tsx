@@ -179,7 +179,7 @@ export function SettingsDialog() {
               >
                 <SelectTrigger
                   aria-label={t("settings.nav.section")}
-                  className="w-full"
+                  className="w-full bg-muted text-foreground transition-none dark:bg-muted dark:hover:bg-accent"
                 >
                   <SelectValue />
                 </SelectTrigger>
