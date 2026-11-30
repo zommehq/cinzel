@@ -107,6 +107,16 @@ export function truncateForAudit(json: string, max: number): string {
 export const MIN_REDACTABLE_KEY_LENGTH = 8
 
 /**
+ * Minimum length for a retained run that matches a key prefix to count as a
+ * sensitive fragment. A stream that ended cleanly cannot have cut a key
+ * inside a shorter run without losing the rest of the answer, so a clean end
+ * releases runs below this size as the ordinary text they are; runs of this
+ * size or larger may be the start of a key and go out redacted on every
+ * path.
+ */
+export const MIN_SENSITIVE_KEY_PREFIX_LENGTH = 5
+
+/**
  * Distinct, longest-first list of keys long enough to guard. The longest key
  * is tried first so a key that contains another cannot mask it.
  */
@@ -139,10 +149,19 @@ export interface AiSecretStreamRedactor {
    */
   push: (delta: string) => string
   /**
-   * End of the stream: returns everything still held back, fully redacted —
-   * every key prefix (length two or more) goes out as `[redacted]`.
+   * End of the stream on an error or a cancel: returns everything still held
+   * back, fully redacted — every key prefix (length two or more) goes out as
+   * `[redacted]`, because the stream may have cut the key at any point.
    */
   flush: () => string
+  /**
+   * Clean end of the stream: returns everything still held back. A run that
+   * matches a key prefix of `MIN_SENSITIVE_KEY_PREFIX_LENGTH` characters or
+   * more (and every whole key) goes out as `[redacted]`; a shorter run is
+   * indistinguishable from an ordinary sentence ending and goes out as the
+   * text it is, so the released answer matches what the run stores.
+   */
+  flushAtCleanEnd: () => string
   /**
    * Boundary: returns the safe part of the tail that may be emitted now —
    * the text before the earliest key prefix — and keeps the rest in the
@@ -164,12 +183,14 @@ export interface AiSecretStreamRedactor {
  * of an ordinary word and are left alone (one such character is the only
  * residue left after the hold-back ends).
  *
- * Two releases of the retained tail exist. `push` emits the safe part of
+ * Three releases of the retained tail exist. `push` emits the safe part of
  * every delta and keeps the rest. `flushForBoundary` emits the safe part of
  * the retained tail at a boundary event and keeps the rest, so a continuation
- * of the same id can still resolve a key that is in flight; `flush` is only
- * for the end of the stream, and emits the whole retained tail with every
- * key prefix replaced by `[redacted]`.
+ * of the same id can still resolve a key that is in flight. `flush` is for
+ * the end of a stream that did not end cleanly, and emits the whole retained
+ * tail with every key prefix replaced by `[redacted]`; `flushAtCleanEnd` is
+ * for the clean end, and releases a trailing run under the sensitive-prefix
+ * size as the ordinary text it is.
  */
 export function createAiSecretStreamRedactor(
   keys: readonly string[],
@@ -194,36 +215,37 @@ export function createAiSecretStreamRedactor(
   }
 
   const longestPrefixAt = (text: string, index: number): number => {
+    let longest = 0
     for (const key of active) {
       const limit = Math.min(key.length, text.length - index)
-      for (let length = limit; length >= 2; length -= 1) {
-        if (text.slice(index, index + length) === key.slice(0, length)) {
-          return length
-        }
+      if (limit <= longest) continue
+      let length = 0
+      while (length < limit && text[index + length] === key[length]) {
+        length += 1
       }
+      longest = Math.max(longest, length)
     }
-    return 0
+    return longest
   }
 
-  // The emission of a retained tail that no longer needs to be kept: every
-  // key prefix (length two or more) goes out as `[redacted]`, everything
-  // else goes out unchanged, with full keys redacted. Ordinary text is
-  // never lost — only characters that could be the start of a key are
-  // replaced.
-  const redactedRetained = (text: string): string => {
+  // The emission of a retained tail that no longer needs to be kept. Runs
+  // matching a key prefix of `sensitiveMin` characters or more (and full
+  // keys) go out as `[redacted]`; every other character goes out unchanged.
+  // Ordinary text is never lost — only characters that could be the start
+  // of a key of a sensitive size are replaced.
+  const retainedEmission = (text: string, sensitiveMin: number): string => {
     let emission = ""
-    let index = 0
-    while (index < text.length) {
-      const start = earliestPrefixStart(text.slice(index), text.length - index)
-      if (start < 0) {
-        emission += redactAiSecrets(text.slice(index), active)
-        break
+    let maskedThrough = 0
+    for (let index = 0; index < text.length; index += 1) {
+      const length = longestPrefixAt(text, index)
+      if (length < sensitiveMin) continue
+      if (index >= maskedThrough) {
+        emission += `${text.slice(maskedThrough, index)}[redacted]`
       }
-      emission += redactAiSecrets(text.slice(index, index + start), active)
-      emission += "[redacted]"
-      index += start + longestPrefixAt(text, index + start)
+      // A second match can start inside this one and extend beyond it.
+      maskedThrough = Math.max(maskedThrough, index + length)
     }
-    return emission
+    return emission + text.slice(maskedThrough)
   }
 
   return {
@@ -238,7 +260,15 @@ export function createAiSecretStreamRedactor(
       return redactAiSecrets(emission, active)
     },
     flush(): string {
-      const redacted = redactedRetained(pending)
+      const redacted = retainedEmission(pending, 2)
+      pending = ""
+      return redacted
+    },
+    flushAtCleanEnd(): string {
+      const redacted = retainedEmission(
+        pending,
+        MIN_SENSITIVE_KEY_PREFIX_LENGTH,
+      )
       pending = ""
       return redacted
     },

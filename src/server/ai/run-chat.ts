@@ -35,6 +35,7 @@ import {
   isCapacityErrorPayload,
   redactConfiguredSecrets,
   resolveAiConfig,
+  withholdToolArgsSample,
 } from "./provider"
 import {
   type AiSecretStreamRedactor,
@@ -278,7 +279,13 @@ export async function runAgentChat(
         typeof redacted === "string"
           ? redactConfiguredSecrets(redacted, input.env)
           : undefined
-      if (safeMessage) console.error(sanitizeDiagnosticText(safeMessage))
+      // A thrown tool-argument parse failure embeds the provider's raw
+      // sample in the message: the log keeps the identified failure and
+      // withholds the sample.
+      if (safeMessage)
+        console.error(
+          sanitizeDiagnosticText(withholdToolArgsSample(safeMessage)),
+        )
     }
     const attempt =
       gatewayFailure ??
@@ -662,18 +669,34 @@ export async function runAgentChat(
       }
       return next as StreamChunk
     }
-    const tailEvent = (): StreamChunk | undefined => {
-      const tail = textRedactor.flush()
-      if (!tail || lastTextMessageId === undefined) return undefined
-      return {
-        delta: tail,
-        messageId: lastTextMessageId,
-        type: EventType.TEXT_MESSAGE_CONTENT,
-      } as StreamChunk
+    // The retained text tail resolves once, into a pending event, before
+    // anything persists the run. `resultText` is built from exactly what the
+    // client sees — the safe parts `push` emitted plus this resolved tail —
+    // so the SSE answer and the stored transcript cannot diverge. A clean
+    // end releases a trailing run shorter than a sensitive key prefix as the
+    // ordinary text it is; every other release (a provider error, an abort,
+    // a timeout) keeps the conservative flush that masks every key-prefix
+    // run, and resolves before the run is persisted so the stored text
+    // carries the same masked tail the client received.
+    let resolvedTextTail: StreamChunk | undefined
+    const resolveTextTail = (mode: "clean-end" | "conservative"): void => {
+      if (resolvedTextTail !== undefined || !textRedactor.hasPending()) return
+      const tail =
+        mode === "clean-end"
+          ? textRedactor.flushAtCleanEnd()
+          : textRedactor.flush()
+      if (!tail) return
+      resultText += tail
+      if (lastTextMessageId !== undefined) {
+        resolvedTextTail = {
+          delta: tail,
+          messageId: lastTextMessageId,
+          type: EventType.TEXT_MESSAGE_CONTENT,
+        } as StreamChunk
+      }
     }
     const yieldResolved = async function* (): AsyncGenerator<StreamChunk> {
-      const tail = tailEvent()
-      if (tail) yield tail
+      if (resolvedTextTail) yield resolvedTextTail
       for (const argsTail of flushAllArgsTails()) yield argsTail
       for (const reasoningTail of flushAllReasoningTails()) yield reasoningTail
       yield* emitBuffered()
@@ -687,6 +710,10 @@ export async function runAgentChat(
     try {
       for await (const chunk of stream) {
         if (chunk.type === EventType.RUN_ERROR) {
+          // The run persists its text below: resolve the retained tail first,
+          // conservatively, so the stored text is the masked text the client
+          // is about to receive.
+          resolveTextTail("conservative")
           if (timedOut) {
             await failRun()
           } else if (responseController.signal.aborted) {
@@ -731,7 +758,6 @@ export async function runAgentChat(
         }
         const delta = textDelta(chunk)
         if (delta) {
-          resultText += delta
           lastTextMessageId =
             (chunk as { messageId?: string }).messageId ?? lastTextMessageId
         }
@@ -739,8 +765,12 @@ export async function runAgentChat(
         if (delta) {
           const sanitized = sanitizeChunk(chunk)
           // The text delta is redacted by the stream redactor: the tail is
-          // held back and only released once the key is resolved.
-          ;(sanitized as { delta?: string }).delta = textRedactor.push(delta)
+          // held back and only released once the key is resolved. The stored
+          // transcript follows the emission, never the raw provider delta,
+          // so what the client sees is what the run keeps.
+          const emitted = textRedactor.push(delta)
+          resultText += emitted
+          ;(sanitized as { delta?: string }).delta = emitted
           yield sanitized
           // Events held while the text was pending go out now, after the
           // retained text is resolved, so the visible answer keeps its order.
@@ -804,13 +834,19 @@ export async function runAgentChat(
         for (const tail of tails) yield tail
         yield sanitized
       }
-      // The end of the stream resolves the retained text: whatever is left
-      // is either fully redacted (a key) or ordinary text (no key), and the
-      // held events go out after it.
-      yield* yieldResolved()
+      // The end of the stream resolves the retained text: a clean end
+      // releases an ordinary short key-prefix run as text, any other end
+      // masks every run; the held events go out after it. The run persists
+      // first so the stored transcript already contains the resolved tail.
+      resolveTextTail(
+        timedOut || responseController.signal.aborted
+          ? "conservative"
+          : "clean-end",
+      )
       if (timedOut) {
         await failRun()
         finalized = true
+        yield* yieldResolved()
         yield runErrorEvent(PROVIDER_FAILED_KEY, {
           model: model(gatewayFailure?.model ?? activeModel),
           runId: run.id,
@@ -819,6 +855,7 @@ export async function runAgentChat(
       } else if (responseController.signal.aborted) {
         await cancelRun()
         finalized = true
+        yield* yieldResolved()
       } else {
         if (resultText) {
           await appendAgentRunEvent(input.db, run.id, {
@@ -835,9 +872,13 @@ export async function runAgentChat(
           status: "completed",
           usage,
         })
+        yield* yieldResolved()
       }
       finalized = true
     } catch (error) {
+      // Resolve the retained tail conservatively before anything persists:
+      // the stored text and the text the client receives are the same text.
+      resolveTextTail("conservative")
       if (timedOut) {
         await failRun()
         finalized = true
@@ -874,6 +915,7 @@ export async function runAgentChat(
       if (timeoutId !== undefined) clearTimeout(timeoutId)
       removeAbortListeners()
       if (!finalized && responseController.signal.aborted) {
+        resolveTextTail("conservative")
         if (timedOut) await failRun()
         else await cancelRun()
       }

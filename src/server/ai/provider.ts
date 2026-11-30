@@ -162,8 +162,17 @@ export const NOOP_AI_LOGGER = {
   warn: NOOP_LOG,
 } as const
 
-function redactedJson(value: unknown, env: AiEnvironment): string {
-  const text = JSON.stringify(value, (_key, item) => {
+function redactedJson(
+  value: unknown,
+  env: AiEnvironment,
+  withholdSample: boolean,
+): string {
+  const text = JSON.stringify(value, (key, item) => {
+    // A tool-argument parse failure carries the provider's raw sample under
+    // `rawArguments` on any depth: it is provider content, so the bridge
+    // replaces every string under that name with a fixed marker.
+    if (withholdSample && key === "rawArguments" && typeof item === "string")
+      return "[withheld]"
     if (typeof item === "string") return redactConfiguredSecrets(item, env)
     if (typeof item === "function" || typeof item === "bigint") return undefined
     return item
@@ -173,25 +182,54 @@ function redactedJson(value: unknown, env: AiEnvironment): string {
 }
 
 /**
+ * Marker of the adapter's tool-argument parse-failure log line
+ * (`<adapter>.processStreamChunks tool-args JSON parse failed`). The line is
+ * a real diagnostic and stays, but its `rawArguments` sample is provider
+ * content: the bridge withholds the sample and tags the line so the failure
+ * is recorded with its source without echoing the provider text.
+ */
+const TOOL_ARGS_PARSE_FAILURE_MARKER = "tool-args JSON parse failed"
+
+/**
+ * An error thrown by the SDK for malformed tool arguments embeds the raw
+ * provider sample after the failure name. The log path keeps the failure
+ * identity and drops the sample; without a marker the message passes through
+ * unchanged.
+ */
+export function withholdToolArgsSample(message: string): string {
+  return /failed to parse tool arguments as json|error parsing tool call arguments/i.test(
+    message,
+  )
+    ? "cinzel-ai.chatStream tool-args JSON parse failed source=adapter sample=withheld"
+    : message
+}
+
+/**
  * TanStack AI logger for `chat({ debug: { logger } })`: routes to the
  * console exactly like the default `ConsoleLogger` would, but every message
  * and the serialized meta is stripped of the configured key values first, so
  * the adapter's fatal log (`cinzel-ai.chatStream fatal`) cannot echo the
  * provider's 401/503 body with the Authorization header. Meta crosses as
  * redacted JSON text: structured fidelity is worth less than a secret that
- * cannot ride a nested error object.
+ * cannot ride a nested error object. A tool-argument parse failure keeps its
+ * identity (message, source, call ids) and crosses without the provider
+ * sample: `sample=withheld` marks the withheld content.
  */
 export function createSafeAiLogger(env: AiEnvironment) {
   const through =
     (target: (message: string, ...rest: unknown[]) => void) =>
     (message: string, meta?: Record<string, unknown>): void => {
       const safeMessage = redactConfiguredSecrets(message, env)
+      const parseFailure = safeMessage.includes(TOOL_ARGS_PARSE_FAILURE_MARKER)
       // The meta is serialized and sanitized on every path, secrets
       // configured or not: an unbounded body or raw CR/LF in a provider
       // error must not drown or split the log line either way.
-      const metaText = meta === undefined ? undefined : redactedJson(meta, env)
+      const metaText =
+        meta === undefined ? undefined : redactedJson(meta, env, parseFailure)
       target(
-        sanitizeDiagnosticText(safeMessage),
+        sanitizeDiagnosticText(
+          parseFailure ? `${safeMessage} sample=withheld` : safeMessage,
+        ),
         ...(metaText === undefined ? [] : [sanitizeDiagnosticText(metaText)]),
       )
     }
