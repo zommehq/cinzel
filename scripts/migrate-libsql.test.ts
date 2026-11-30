@@ -102,13 +102,13 @@ function column(row: { [key: string]: unknown }, key: string): string {
 }
 
 describe("migrateLibsql", () => {
-  test("applies the journal through 0042, then applies nothing", async () => {
+  test("applies the journal through 0043, then applies nothing", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
     const tags = migrationTags(migrationsDir)
-    expect(tags.at(-1)).toBe("0042_attachment_blob_chunk")
-    expect(tags).toHaveLength(42)
+    expect(tags.at(-1)).toBe("0043_preserve_inflight_attachment_uploads")
+    expect(tags).toHaveLength(43)
     expect(tags).toContain("0014_project_initiative_priority_dates")
     expect(tags).not.toContain("0015_missing")
     expect(tags.indexOf("0014_project_initiative_priority_dates")).toBeLessThan(
@@ -534,7 +534,7 @@ describe("migrateLibsql", () => {
     }
   })
 
-  test("applies 0025 through 0042 after an imported 0024 schema and preserves audit data", async () => {
+  test("applies 0025 through 0043 after an imported 0024 schema and preserves audit data", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const fullMigrationsDir = defaultMigrationsDir()
@@ -640,9 +640,9 @@ describe("migrateLibsql", () => {
       { DATABASE_URL: url },
       fullMigrationsDir,
     )
-    expect(upgraded).toEqual({ applied: 18, skipped: 24 })
+    expect(upgraded).toEqual({ applied: 19, skipped: 24 })
     const replay = await migrateLibsql({ DATABASE_URL: url }, fullMigrationsDir)
-    expect(replay).toEqual({ applied: 0, skipped: 42 })
+    expect(replay).toEqual({ applied: 0, skipped: 43 })
 
     const client = createClient({ url })
     try {
@@ -945,7 +945,7 @@ describe("migrateLibsql", () => {
     )
   })
 
-  test("upgrades schema 0035 through 0042 and replays idempotently", async () => {
+  test("upgrades schema 0035 through 0043 and replays idempotently", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -961,12 +961,12 @@ describe("migrateLibsql", () => {
       skipped: 0,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 7,
+      applied: 8,
       skipped: 35,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
-      skipped: 42,
+      skipped: 43,
     })
     const client = createClient({ url })
     try {
@@ -983,7 +983,7 @@ describe("migrateLibsql", () => {
     }
   })
 
-  test("applies 0035 cleanup before 0036 through 0042 and replays idempotently", async () => {
+  test("applies 0035 cleanup before 0036 through 0043 and replays idempotently", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1018,7 +1018,7 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 8,
+      applied: 9,
       skipped: 34,
     })
     const after = createClient({ url })
@@ -1034,11 +1034,11 @@ describe("migrateLibsql", () => {
     }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
-      skipped: 42,
+      skipped: 43,
     })
   })
 
-  test("upgrades 0040 through 0042 once and refuses the old baseline sentinel", async () => {
+  test("upgrades 0040 through 0043 once and refuses the old baseline sentinel", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1059,12 +1059,127 @@ describe("migrateLibsql", () => {
       client.close()
     }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 2,
+      applied: 3,
       skipped: 40,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
-      skipped: 42,
+      skipped: 43,
+    })
+  })
+
+  test("0043 gives in-flight uploads a fresh grace and never moves a marker back", async () => {
+    const dir = tempDir()
+    const url = fileUrl(dir)
+    const migrationsDir = defaultMigrationsDir()
+    const tags = migrationTags(migrationsDir)
+    const oldTags = tags.filter((tag) => tag < "0043")
+    expect(oldTags.at(-1)).toBe("0042_attachment_blob_chunk")
+    writeFixture(dir, {}, oldTags)
+    for (const tag of oldTags)
+      copyFileSync(join(migrationsDir, `${tag}.sql`), join(dir, `${tag}.sql`))
+    expect(await migrateLibsql({ DATABASE_URL: url }, dir)).toEqual({
+      applied: oldTags.length,
+      skipped: 0,
+    })
+
+    const old = 1_600_000_000_000
+    const refAt = 1_700_000_000_000
+    const future = 4_102_444_800_000
+    const before = createClient({ url })
+    try {
+      await before.execute(
+        "INSERT INTO user (id, name, email, emailVerified, createdAt, updatedAt) VALUES ('u', 'U', 'u@x', 1, 1, 1)",
+      )
+      await before.execute(
+        "INSERT INTO workspace (id, name, slug, createdAt, updatedAt) VALUES ('w', 'W', 'w', 1, 1)",
+      )
+      const attach = (id: string, status: string, updatedAt: number) =>
+        before.execute({
+          sql: `INSERT INTO attachment (
+            byteSize, createdAt, createdByUserId, filename, id, idempotencyKey,
+            mediaType, sha256, status, targetId, targetType, updatedAt, workspaceId
+          ) VALUES (13, ?, 'u', ?, ?, NULL, 'application/octet-stream', ?, ?, 'i', 'issue', ?, 'w')`,
+          args: [updatedAt, `${id}.bin`, id, "0".repeat(64), status, updatedAt],
+        })
+      await attach("a-legacy", "uploading", old)
+      await attach("a-future", "uploading", future)
+      await attach("a-nochunk", "uploading", old)
+      await attach("a-ready", "ready", old)
+      await attach("a-ref", "uploading", old)
+      await attach("a-ref-old", "uploading", 1_800_000_000_000)
+      for (const id of ["a-legacy", "a-future", "a-ready"])
+        await before.execute({
+          sql: "INSERT INTO attachment_chunk (attachmentId, byteSize, data, `index`) VALUES (?, 1, x'00', 0)",
+          args: [id],
+        })
+      for (const id of ["a-ref", "a-ref-old"])
+        await before.execute({
+          sql: "INSERT INTO attachment_blob_chunk (attachmentId, chunkIndex, byteSize, createdAt) VALUES (?, 0, 1, ?)",
+          args: [id, refAt],
+        })
+    } finally {
+      before.close()
+    }
+
+    const t0 = Date.now()
+    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+      applied: 1,
+      skipped: oldTags.length,
+    })
+    const t1 = Date.now()
+
+    const client = createClient({ url })
+    try {
+      const marker = async (id: string) => {
+        const rows = await client.execute(
+          "SELECT updatedAt, status FROM attachment WHERE id = ?",
+          [id],
+        )
+        const row = rows.rows[0]
+        if (!row) throw new Error(`missing ${id}`)
+        return {
+          updatedAt: Number(row.updatedAt),
+          status: String(row.status),
+        }
+      }
+      // Undatable legacy progress gets the fresh full grace, never a step back.
+      const legacy = await marker("a-legacy")
+      expect(legacy.status).toBe("uploading")
+      expect(legacy.updatedAt).toBeGreaterThanOrEqual(t0 - 1000)
+      expect(legacy.updatedAt).toBeLessThanOrEqual(t1)
+      // A marker ahead of the migration clock is already in the grace: untouched.
+      expect(await marker("a-future")).toEqual({
+        updatedAt: future,
+        status: "uploading",
+      })
+      // No chunks means the creation marker is truthful: untouched.
+      expect(await marker("a-nochunk")).toEqual({
+        updatedAt: old,
+        status: "uploading",
+      })
+      // Ready rows never move.
+      expect(await marker("a-ready")).toEqual({
+        updatedAt: old,
+        status: "ready",
+      })
+      // Datable blob progress moves exactly to the newest reference, and a
+      // row already past it stays put.
+      expect(await marker("a-ref")).toEqual({
+        updatedAt: refAt,
+        status: "uploading",
+      })
+      expect(await marker("a-ref-old")).toEqual({
+        updatedAt: 1_800_000_000_000,
+        status: "uploading",
+      })
+    } finally {
+      client.close()
+    }
+    // One time per database: the replay is a no-op.
+    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+      applied: 0,
+      skipped: tags.length,
     })
   })
 
@@ -1073,9 +1188,9 @@ describe("migrateLibsql", () => {
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
     const tags = migrationTags(migrationsDir)
-    expect(tags.at(-1)).toBe("0042_attachment_blob_chunk")
-    expect(tags).toHaveLength(42)
-    // The baseline runner intentionally remains pinned at 0041; apply adds 0042.
+    expect(tags.at(-1)).toBe("0043_preserve_inflight_attachment_uploads")
+    expect(tags).toHaveLength(43)
+    // The baseline runner intentionally remains pinned at 0041; apply adds 0042 and 0043.
     const baselineTags = tags.filter((tag) => tag <= "0041_project_lifecycle")
     expect(baselineTags).toHaveLength(41)
 
@@ -1344,7 +1459,7 @@ describe("migrateLibsql", () => {
     }
   })
 
-  test("applies 0031 through 0042 on a database at 0030 and keeps its rows", async () => {
+  test("applies 0031 through 0043 on a database at 0030 and keeps its rows", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1365,8 +1480,8 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 12,
-      skipped: tags.length - 12,
+      applied: 13,
+      skipped: tags.length - 13,
     })
     const after = createClient({ url })
     try {
@@ -1564,7 +1679,7 @@ describe("migrateLibsql", () => {
       after.close()
     }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 10,
+      applied: 11,
       skipped: 32,
     })
     const cleaned = createClient({ url })
@@ -1606,8 +1721,8 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 10,
-      skipped: tags.length - 10,
+      applied: 11,
+      skipped: tags.length - 11,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
@@ -1691,8 +1806,8 @@ describe("migrateLibsql", () => {
         "INSERT INTO workspace (id, name, slug, createdAt, updatedAt) VALUES ('w', 'Workspace', 'w', 1, 1)",
       )
       for (const expected of [
-        "applied=9 skipped=33\n",
-        "applied=0 skipped=42\n",
+        "applied=10 skipped=33\n",
+        "applied=0 skipped=43\n",
       ]) {
         const run = spawnSync("bun", ["run", "db:migrate:libsql"], {
           cwd: process.cwd(),

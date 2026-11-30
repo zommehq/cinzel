@@ -8,7 +8,10 @@ import {
   attachmentChunkCount,
   attachmentChunkSize,
 } from "@/lib/attachment-fields"
-import { collectAttachmentBlobs } from "@/server/blob/gc"
+import {
+  collectAttachmentBlobs,
+  expireAbandonedUploads,
+} from "@/server/blob/gc"
 import { MemoryBlob } from "@/server/blob/memory"
 import {
   attachment,
@@ -16,7 +19,11 @@ import {
   attachmentChunk,
   workspace,
 } from "@/server/db/schema"
-import { createMemoryDb, seedOwner } from "@/server/test/memory-db"
+import {
+  beforeFirstBatch,
+  createMemoryDb,
+  seedOwner,
+} from "@/server/test/memory-db"
 import {
   beginAttachment,
   cancelAttachmentUpload,
@@ -464,36 +471,16 @@ test("destino db também recusa referência blob surgida entre leitura e insert"
     target,
   })
   let fired = false
-  const raced = new Proxy(db, {
-    get(target, property, receiver) {
-      if (property !== "insert") {
-        const value = Reflect.get(target, property, receiver)
-        return typeof value === "function" ? value.bind(target) : value
-      }
-      return (...args: Parameters<typeof db.insert>) => {
-        const builder = db.insert(...args)
-        return new Proxy(builder, {
-          get(target, property, receiver) {
-            if (property !== "select") {
-              const value = Reflect.get(target, property, receiver)
-              return typeof value === "function" ? value.bind(target) : value
-            }
-            return async (query: Parameters<typeof builder.select>[0]) => {
-              if (!fired) {
-                fired = true
-                state.blob = new MemoryBlob()
-                await putAttachmentChunk(db, owner.actor, {
-                  attachmentId: row.id,
-                  index: 0,
-                  data: new Uint8Array([2]),
-                })
-              }
-              return builder.select(query)
-            }
-          },
-        })
-      }
-    },
+  // The blob write lands after the command's reads and before its first
+  // guarded batch: the claim inside the insert re-reads the exclusion there.
+  const raced = beforeFirstBatch(db, async () => {
+    fired = true
+    state.blob = new MemoryBlob()
+    await putAttachmentChunk(db, owner.actor, {
+      attachmentId: row.id,
+      index: 0,
+      data: new Uint8Array([2]),
+    })
   })
   await expect(
     putAttachmentChunk(raced, owner.actor, {
@@ -804,4 +791,162 @@ test("objeto que some depois do 412 é conflito, e o reenvio o recria", async ()
   expect(await db.select().from(attachmentBlobChunk)).toHaveLength(0)
   await putAttachmentChunk(db, owner.actor, input)
   expect((await blob.get(key))?.bytes).toEqual(input.data)
+})
+
+const DAY_MS = 24 * 60 * 60 * 1000
+
+describe("expiração de uploads abandonados (modo blob)", () => {
+  async function rowTimes(db: ReturnType<typeof createMemoryDb>, id: string) {
+    const [row] = await db
+      .select({
+        createdAt: attachment.createdAt,
+        updatedAt: attachment.updatedAt,
+      })
+      .from(attachment)
+      .where(eq(attachment.id, id))
+    return {
+      createdAt: row.createdAt.getTime(),
+      updatedAt: row.updatedAt.getTime(),
+    }
+  }
+
+  test("o put em blob renova o marcador da linha e o upload ativo sobrevive à expiração", async () => {
+    const start = new Date("2026-11-01T00:00:00.000Z")
+    const clock = { now: start }
+    state.blob = new MemoryBlob({ now: () => clock.now })
+    vi.useFakeTimers({ now: start, toFake: ["Date"] })
+    try {
+      const { db, owner, target } = await setup()
+      const data = new Uint8Array([1, 2, 3])
+      const row = await beginAttachment(db, owner.actor, {
+        byteSize: 3,
+        filename: "marcador-blob.bin",
+        mediaType: "application/octet-stream",
+        sha256: digest(data),
+        target,
+      })
+      const writeAt = new Date(start.getTime() + 5 * 60 * 60 * 1000)
+      vi.setSystemTime(writeAt)
+      await putAttachmentChunk(db, owner.actor, {
+        attachmentId: row.id,
+        index: 0,
+        data,
+      })
+      // Row marker and reference agree on the write instant.
+      expect(await rowTimes(db, row.id)).toEqual({
+        createdAt: start.getTime(),
+        updatedAt: writeAt.getTime(),
+      })
+      const [ref] = await db
+        .select({ createdAt: attachmentBlobChunk.createdAt })
+        .from(attachmentBlobChunk)
+      expect(ref.createdAt.getTime()).toBe(writeAt.getTime())
+      // Creation is old, the write is recent: the upload is active and stays.
+      expect(
+        await expireAbandonedUploads(db, {
+          now: new Date(start.getTime() + DAY_MS + 1),
+        }),
+      ).toEqual({ expired: 0 })
+      expect((await state.blob.get(`attachments/${row.id}/0`))?.bytes).toEqual(
+        data,
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("referências antigas do código pré-marcador protegem o upload pelo createdAt delas", async () => {
+    const start = new Date("2026-11-01T00:00:00.000Z")
+    const clock = { now: start }
+    state.blob = new MemoryBlob({ now: () => clock.now })
+    vi.useFakeTimers({ now: start, toFake: ["Date"] })
+    try {
+      const { db, owner, target } = await setup()
+      const data = new Uint8Array([1, 2, 3])
+      const row = await beginAttachment(db, owner.actor, {
+        byteSize: 3,
+        filename: "legado-blob.bin",
+        mediaType: "application/octet-stream",
+        sha256: digest(data),
+        target,
+      })
+      const writeAt = new Date(start.getTime() + 23 * 60 * 60 * 1000)
+      vi.setSystemTime(writeAt)
+      clock.now = writeAt
+      await putAttachmentChunk(db, owner.actor, {
+        attachmentId: row.id,
+        index: 0,
+        data,
+      })
+      // The pre-marker build wrote the reference without touching the row:
+      // only the reference's own createdAt can date that progress.
+      await db
+        .update(attachment)
+        .set({ updatedAt: start })
+        .where(eq(attachment.id, row.id))
+      expect(
+        await expireAbandonedUploads(db, {
+          now: new Date(start.getTime() + DAY_MS + 1),
+        }),
+      ).toEqual({ expired: 0 })
+      // Once the reference itself passes the grace, the row expires and the
+      // object collector follows it.
+      expect(
+        await expireAbandonedUploads(db, {
+          now: new Date(start.getTime() + 2 * DAY_MS),
+        }),
+      ).toEqual({ expired: 1 })
+      expect(await db.select().from(attachmentBlobChunk)).toHaveLength(0)
+      expect(
+        (
+          await collectAttachmentBlobs(db, state.blob, {
+            now: new Date(start.getTime() + 2 * DAY_MS),
+          })
+        ).deleted,
+      ).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("um complete entre a seleção e a exclusão deixa a linha pronta intacta", async () => {
+    const start = new Date("2026-11-01T00:00:00.000Z")
+    state.blob = new MemoryBlob({ now: () => start })
+    vi.useFakeTimers({ now: start, toFake: ["Date"] })
+    try {
+      const { db, owner, target } = await setup()
+      const data = new Uint8Array([1, 2, 3])
+      const row = await beginAttachment(db, owner.actor, {
+        byteSize: 3,
+        filename: "completou.bin",
+        mediaType: "application/octet-stream",
+        sha256: digest(data),
+        target,
+      })
+      await putAttachmentChunk(db, owner.actor, {
+        attachmentId: row.id,
+        index: 0,
+        data,
+      })
+      const cronNow = new Date(start.getTime() + DAY_MS + 1)
+      // The complete lands after the candidate was selected and before the
+      // first guarded delete: the status re-check inside the delete stays out.
+      const raced = beforeFirstBatch(db, async () => {
+        vi.setSystemTime(cronNow)
+        await completeAttachment(db, owner.actor, { attachmentId: row.id })
+      })
+      expect(await expireAbandonedUploads(raced, { now: cronNow })).toEqual({
+        expired: 0,
+      })
+      expect((await rowTimes(db, row.id)).updatedAt).toBe(cronNow.getTime())
+      expect(
+        await readAttachmentChunk(db, owner.actor, {
+          attachmentId: row.id,
+          index: 0,
+        }),
+      ).toEqual(data)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

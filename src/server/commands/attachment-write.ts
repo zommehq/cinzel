@@ -267,46 +267,73 @@ export async function putAttachmentChunk(
     targetAccessibleSql(target, actor.workspaceId),
     noOtherChunkSql(row.id, input.index, blob ? "blob" : "db"),
   ) as SQL
+  // The persistent progress marker a chunk write leaves behind: the newest
+  // blob reference of this exact position, or the database chunk of it. The
+  // update below runs only when such a row exists, so a refused, conflicting
+  // or invalid write never protects a stale row, and a late clock can never
+  // move the marker back.
+  const landedChunk = blob
+    ? sql`exists (select 1 from ${attachmentBlobChunk} where ${attachmentBlobChunk.attachmentId} = ${row.id} and ${attachmentBlobChunk.chunkIndex} = ${input.index})`
+    : sql`exists (select 1 from ${attachmentChunk} where ${attachmentChunk.attachmentId} = ${row.id} and ${attachmentChunk.index} = ${input.index})`
+  const written = new Date()
   try {
-    // Positional per the schema column order (see insertWhen).
-    if (blob) {
-      await insertWhen(
-        db,
-        attachmentBlobChunk,
-        {
-          attachmentId: row.id,
-          chunkIndex: input.index,
-          byteSize: data.length,
-          createdAt: new Date(),
-        },
-        attachment,
-        claim,
-      )
-    } else {
-      await insertWhen(
-        db,
-        attachmentChunk,
-        {
-          attachmentId: row.id,
-          byteSize: data.length,
-          data,
-          index: input.index,
-        },
-        attachment,
-        claim,
-      )
-    }
+    // Positional per the schema column order (see insertWhen). The marker
+    // update joins the chunk insert in the same atomic batch: the write and
+    // the activity it marks are decided together.
+    await runAtomic(db, [
+      blob
+        ? insertWhen(
+            db,
+            attachmentBlobChunk,
+            {
+              attachmentId: row.id,
+              chunkIndex: input.index,
+              byteSize: data.length,
+              createdAt: written,
+            },
+            attachment,
+            claim,
+          )
+        : insertWhen(
+            db,
+            attachmentChunk,
+            {
+              attachmentId: row.id,
+              byteSize: data.length,
+              data,
+              index: input.index,
+            },
+            attachment,
+            claim,
+          ),
+      db
+        .update(attachment)
+        .set({
+          updatedAt: sql`max(${attachment.updatedAt}, ${written.getTime()})`,
+        })
+        .where(and(eq(attachment.id, row.id), landedChunk)),
+    ])
   } catch (error) {
     if (!isUniqueViolation(error)) throw error
     // A concurrent put of the same block won the primary key.
     const after = await readChunkData(db, row.id, input.index)
-    if (after !== null && bytesEqual(after, data)) return detailOf(db, row)
+    if (after !== null && bytesEqual(after, data))
+      return detailOf(
+        db,
+        await loadAttachmentInWorkspace(db, actor.workspaceId, row.id),
+      )
     throw conflictError()
   }
 
   const landed = await readChunkData(db, row.id, input.index)
   if (landed !== null) {
-    if (bytesEqual(landed, data)) return detailOf(db, row)
+    if (bytesEqual(landed, data))
+      // The accepted write moved the row's `updatedAt`: report the fresh row,
+      // not the pre-write snapshot.
+      return detailOf(
+        db,
+        await loadAttachmentInWorkspace(db, actor.workspaceId, row.id),
+      )
     throw conflictError()
   }
   // The write-time claim failed after the prechecks: name the real reason.
