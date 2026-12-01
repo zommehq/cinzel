@@ -33,6 +33,7 @@ import { buildChildEnv } from "./lib/child-env"
 import {
   assertManifestSecrets,
   assertNoSecretEnvCollision,
+  BridgeSecretName,
   manifestSecretNames,
 } from "./lib/edger-manifest"
 import { type RedactEnv, redactSecrets } from "./lib/redact"
@@ -58,6 +59,7 @@ const ENV_KEYS = [
   "AUTH_IP_HEADERS",
   "AUTH_SIGNUP",
   "COLLAB_ENABLED",
+  "COLLAB_LIVE_RPC_URL",
   "OPENCODE_CINZEL_API_KEY",
   "AI_API_KEY",
   "AI_GATEWAY_API_KEY",
@@ -91,6 +93,7 @@ const OPTIONAL_ENV = [
   "AUTH_IP_HEADERS",
   "AUTH_SIGNUP",
   "COLLAB_ENABLED",
+  "COLLAB_LIVE_RPC_URL",
   "AI_BASE_URL",
   "AI_CHAT_BASE_URL",
   "AI_CHAT_MODELS",
@@ -211,6 +214,113 @@ export function assertSemver(version: string): string {
   return version
 }
 
+const IPV6_HOST = /^\[[0-9a-f:.]+\]$/
+const IPV4_HOST = /^\d{1,3}(\.\d{1,3}){3}$/
+const DNS_LABEL = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+const DNS_HOST = new RegExp(`^${DNS_LABEL}(\\.${DNS_LABEL})*\\.?$`)
+
+/**
+ * One host literal after WHATWG parsing: a bracketed IPv6, a dotted IPv4 or a
+ * DNS name. WHATWG keeps `,` and `*` in the host (Bun decodes even `%2C`), so
+ * the allowlist is what refuses wildcards and punctuation: the EdgeR
+ * serialization of the manifest into a Deno list must never split one grant or
+ * read an additional one out of it.
+ */
+function exactHost(hostname: string): boolean {
+  if (hostname.length === 0 || hostname.length > 253) return false
+  if (IPV6_HOST.test(hostname)) return true
+  if (IPV4_HOST.test(hostname))
+    return hostname.split(".").every((octet) => Number(octet) <= 255)
+  return DNS_HOST.test(hostname)
+}
+
+/**
+ * CIN-89: the operator-configured hub origin. The validation mirrors the
+ * client's `fixedEndpoint` contract (`src/server/collab/live-room-client.ts`):
+ * an http(s) origin with no credentials, no path outside the root, no query
+ * and no fragment, and one exact host literal (`exactHost`). Returns the
+ * canonical origin for `env:` and the exact host:port destination (default
+ * port included) for `allowNet:`. The error names the option, never the value.
+ */
+function hubBridge(value: string): { destination: string; origin: string } {
+  const message =
+    "COLLAB_LIVE_RPC_URL must be an http(s) origin without credentials, path, query or fragment"
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    throw new Error(message)
+  }
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    (url.pathname !== "" && url.pathname !== "/") ||
+    !exactHost(url.hostname)
+  ) {
+    throw new Error(message)
+  }
+  const port = url.port || (url.protocol === "https:" ? "443" : "80")
+  return {
+    destination: `${url.hostname}:${port}`,
+    origin: url.origin,
+  }
+}
+
+/** The one `allowNet:` item spelling that grants `destination`, or null. */
+function manifestGrantDestination(
+  template: string,
+  destination: string,
+): string {
+  const lines = template.replaceAll("\r\n", "\n").split("\n")
+  const headers = lines.flatMap((line, index) =>
+    /^allowNet:/.test(line) ? [index] : [],
+  )
+  const header = headers[0]
+  if (
+    headers.length !== 1 ||
+    header === undefined ||
+    !/^allowNet:\s*(?:#.*)?$/.test(lines[header] ?? "")
+  ) {
+    throw new Error("manifest template is missing allowNet")
+  }
+  for (let index = header + 1; index < lines.length; index++) {
+    const line = lines[index] ?? ""
+    if (/^\S/.test(line) && !line.startsWith("#")) break
+    const item = /^\s+-\s+(.+?)\s*$/.exec(line)?.[1]
+    if (!item) continue
+    const scalar = item
+      .replace(/\s+#.*$/, "")
+      .trim()
+      .toLowerCase()
+    if ([destination, `"${destination}"`, `'${destination}'`].includes(scalar))
+      return template
+  }
+  lines.splice(header + 1, 0, `  - ${yamlQuote(destination)}`)
+  return lines.join("\n")
+}
+
+/** Appends `name` to the `secrets:` block unless the block already lists it. */
+function manifestGrantSecret(template: string, name: string): string {
+  const lines = template.split("\n")
+  // Same header shape the parser accepts: block list, trailing blanks allowed.
+  const header = lines.findIndex((line) => /^secrets:[ \t]*$/.test(line))
+  if (header === -1) throw new Error("manifest template is missing secrets")
+  let last = header
+  for (let index = header + 1; index < lines.length; index++) {
+    const line = lines[index] ?? ""
+    if (/^[^ \t]/.test(line) && !line.startsWith("#")) break
+    const declared = /^[ \t]+-[ \t]+([A-Z_][A-Z0-9_]*)[ \t]*$/.exec(line)?.[1]
+    if (!declared) continue
+    if (declared === name) return template
+    last = index
+  }
+  lines.splice(last + 1, 0, `  - ${name}`)
+  return lines.join("\n")
+}
+
 export function collectInstallEnv(env: RedactEnv): Map<EnvKey, string> {
   // Only the public location: the two credentials are vault names and never
   // reach the installer (`secrets:` in the template).
@@ -230,6 +340,15 @@ export function collectInstallEnv(env: RedactEnv): Map<EnvKey, string> {
   const signup = values.get("AUTH_SIGNUP")
   if (signup !== undefined && signup !== "open" && signup !== "invite") {
     throw new Error('AUTH_SIGNUP must be "open" or "invite"')
+  }
+  // CIN-89: the hub origin only makes sense with the flag on, and reaches
+  // the package as the canonical origin; the vault keeps the secret value.
+  const liveRpcUrl = values.get("COLLAB_LIVE_RPC_URL")
+  if (liveRpcUrl !== undefined) {
+    if (values.get("COLLAB_ENABLED") !== "true") {
+      throw new Error("COLLAB_LIVE_RPC_URL requires COLLAB_ENABLED=true")
+    }
+    values.set("COLLAB_LIVE_RPC_URL", hubBridge(liveRpcUrl).origin)
   }
   if (values.get("ENV") === "production") {
     const databaseUrl = values.get("DATABASE_URL") ?? ""
@@ -385,8 +504,19 @@ export function fillManifest(
   for (const key of REQUIRED_ENV) {
     if (!envValues.has(key)) throw new Error(`${key} is required`)
   }
+  // CIN-89: a hub origin was validated in `collectInstallEnv`, but the map
+  // may come from a direct caller, so the fill re-checks it and refuses an
+  // origin offered without the flag on.
+  const liveRpcUrl = envValues.get("COLLAB_LIVE_RPC_URL")
+  let bridge: { destination: string; origin: string } | undefined
+  if (liveRpcUrl !== undefined && liveRpcUrl !== "") {
+    if (envValues.get("COLLAB_ENABLED") !== "true") {
+      throw new Error("COLLAB_LIVE_RPC_URL requires COLLAB_ENABLED=true")
+    }
+    bridge = hubBridge(liveRpcUrl)
+  }
   assertNoSecretEnvCollision(template)
-  assertManifestSecrets(template)
+  assertManifestSecrets(template, bridge ? "allowed" : "forbidden")
   const secretNames = new Set(manifestSecretNames(template))
   const lines = template.replaceAll("\r\n", "\n").split("\n")
   const out: string[] = []
@@ -420,7 +550,9 @@ export function fillManifest(
       out.push("env:")
       for (const key of ENV_KEYS) {
         if (secretNames.has(key)) continue
-        const value = envValues.get(key)
+        // The hub origin is emitted canonical, whatever spelling the map holds.
+        const value =
+          key === "COLLAB_LIVE_RPC_URL" ? bridge?.origin : envValues.get(key)
         if (!value) continue
         out.push(`  ${key}: ${yamlQuote(value)}`)
       }
@@ -434,9 +566,15 @@ export function fillManifest(
   if (!versionWritten) throw new Error("manifest template is missing version")
   if (!hostsMarkerSeen) throw new Error("manifest template is missing hosts")
   if (!envWritten) throw new Error("manifest template is missing env")
-  const filled = `${out.join("\n").replace(/\n+$/, "")}\n`
+  let filled = `${out.join("\n").replace(/\n+$/, "")}\n`
+  if (bridge) {
+    // One exact host:port grant and the vault name, neither duplicated. The
+    // value itself never enters the manifest: the EdgeR vault supplies it.
+    filled = manifestGrantDestination(filled, bridge.destination)
+    filled = manifestGrantSecret(filled, BridgeSecretName)
+  }
   assertNoSecretEnvCollision(filled)
-  assertManifestSecrets(filled)
+  assertManifestSecrets(filled, bridge ? "required" : "forbidden")
   return filled
 }
 
