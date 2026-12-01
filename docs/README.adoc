@@ -91,6 +91,7 @@ agentes com chave escopada.
 
 * *App público:* `https://cinzel.app` — instância hospedada pública do Cinzel.
 * *Docs:* este manual (`docs/`) e os ADRs em link:adr/README.md[docs/adr/README.md].
+* *Notas de versão:* link:releases/1.6.0.adoc[Cinzel 1.6.0].
 * *Regras de trabalho:* `AGENTS.md`. Tokens e padrões visuais: `DESIGN.md`.
 * *Hospedagem própria:* link:developers/06-operacao-e-deploy.adoc[docs/developers/06-operacao-e-deploy.adoc] — build, alvos, variáveis, migrations, backup, anexos e hub de colaboração.
 

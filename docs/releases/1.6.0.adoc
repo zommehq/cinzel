@@ -1,0 +1,28 @@
+= Cinzel 1.6.0
+
+== Acompanhamento de projetos
+
+* Abra um projeto e, em *Visão geral*, vá à seção *Updates*. Use *Gerar rascunho semanal* para reunir avanços, bloqueios e marcos do projeto. O rascunho identifica lacunas nos dados e passa por revisão humana antes da publicação.
+* A aba *Decisões* do Inbox reúne rascunhos para revisão, intakes que pedem resposta e projetos com atualização vencida. Os lembretes respeitam as preferências dos destinatários e levam ao registro de origem.
+
+== Integrações e uso diário
+
+* Em *Configurações*, abra o guia MCP a partir de *Agentes*. O guia gera exemplos para Claude Code, Codex e pi com o endereço da instância e os toolsets escolhidos. Os exemplos usam uma variável de ambiente para a chave.
+* Ao alternar entre lista e quadro, o item de origem continua destacado na barra lateral, tanto em *Todas as issues* como em *Issues* de um time. Os filtros são preservados, com exceção de *Somente descartadas*, disponível na lista. O *Quadro* do workspace continua acessível pela própria entrada do menu.
+* No EdgeR, a rotina de limpeza roda a cada hora e libera a reserva de uploads de anexos com mais de 24 horas sem progresso. A migração de atualização preserva a janela de retomada dos uploads que já estavam em andamento.
+* O assistente preserva o texto ao final das respostas concluídas com sucesso e continua ocultando as credenciais configuradas.
+
+== Atualização em hospedagem própria
+
+A migração `0043_preserve_inflight_attachment_uploads` atualiza os registros de uploads em andamento. Em uploads legados com partes já gravadas, ela concede uma nova janela de retomada. Em uploads armazenados em objetos, usa a data da última parte registrada quando ela for mais recente.
+
+. Antes da janela de atualização, faça um backup e confira a restauração em um banco isolado. Use um checkout com o journal correspondente ao backup para validar a cópia.
+. Aplique as migrações da 1.6.0 à cópia restaurada para ensaiar a atualização. Confirme a integridade do banco e a preservação dos anexos. Uma segunda execução deve pular as migrações já aplicadas.
+. Siga o procedimento do seu runtime para atualizar. Confira a criação, a retomada e o download de anexos no ambiente de validação antes de liberar a versão.
+. Se precisar voltar à versão anterior, confira a compatibilidade dela com o banco atualizado antes de redirecionar o tráfego. Trate a restauração do backup como uma recuperação de dados e considere as gravações feitas após a cópia.
+
+O link:../developers/06-operacao-e-deploy.adoc[manual de operação e deploy] detalha os comandos de instalação, migração e prova do backup.
+
+== Validação da release
+
+O CI roda a suíte completa de ponta a ponta e o smoke EdgeR quando o PR da release para a `main` fica pronto para revisão. Os PRs de código continuam rodando lint, checagem de tipos e testes unitários.
