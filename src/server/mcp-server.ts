@@ -3,6 +3,7 @@ import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/valida
 import type { ApiKeyIssuer } from "@/server/commands/api-key"
 import type { AppDatabase } from "@/server/commands/types"
 import { MCP_TOOLSET_NAMES } from "./mcp/toolsets"
+import type { McpToolContext } from "./mcp/types"
 import { type McpActor, runTool, toolsForActor } from "./mcp-tools"
 
 export { toolNamesForActor } from "./mcp-tools"
@@ -46,10 +47,12 @@ export function createCinzelMcpServer(
   request: {
     afterWrite?: () => void
     appUrl?: string
+    readLiveRoom?: McpToolContext["readLiveRoom"]
     requestId?: string
     signal?: AbortSignal
     toolsets?: readonly string[]
     workspaceSlug?: string
+    writeLiveRoom?: McpToolContext["writeLiveRoom"]
   } = {},
 ): McpServer {
   const server = new McpServer(
@@ -77,9 +80,11 @@ export function createCinzelMcpServer(
             appUrl: request.appUrl,
             auth,
             db,
+            readLiveRoom: request.readLiveRoom,
             requestId: request.requestId,
             signal: request.signal,
             workspaceSlug: request.workspaceSlug,
+            writeLiveRoom: request.writeLiveRoom,
           },
           input,
         ),

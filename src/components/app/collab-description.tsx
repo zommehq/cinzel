@@ -6,9 +6,52 @@ import type { Doc } from "yjs"
 import { IconButton } from "@/components/app/icon-button"
 import { MentionEditor } from "@/components/app/mention-editor"
 import { useI18n } from "@/lib/i18n/context"
+import type { MessageKey } from "@/lib/i18n/dictionary"
 import XIcon from "~icons/tabler/x"
 
 type Failure = "fallback" | "denied"
+
+/** Entity whose description this editor owns; the room is `<kind>:<id>`. */
+type CollabEntityKind = "initiative" | "issue" | "project"
+
+/**
+ * Per-entity chrome (CIN-89 S3): the labels and ids the entity's normal
+ * editor already uses and the store key for its 20,000-character limit.
+ * The collab mode reuses them, so an entity looks and reads the same in
+ * both modes and no new translation keys are invented.
+ */
+const ENTITY_CHROME: Record<
+  CollabEntityKind,
+  {
+    editorId: string | undefined
+    labelKey: MessageKey
+    placeholderKey: MessageKey
+    testId: string
+    tooLongKey: MessageKey
+  }
+> = {
+  initiative: {
+    editorId: undefined,
+    labelKey: "initiatives.description",
+    placeholderKey: "initiatives.descriptionPlaceholder",
+    testId: "initiative-description",
+    tooLongKey: "errors.initiative.descriptionTooLong",
+  },
+  issue: {
+    editorId: "issue-detail-description",
+    labelKey: "issue.description",
+    placeholderKey: "issue.descriptionPlaceholder",
+    testId: "issue-description",
+    tooLongKey: "errors.issue.descriptionTooLong",
+  },
+  project: {
+    editorId: undefined,
+    labelKey: "project.description",
+    placeholderKey: "project.descriptionPlaceholder",
+    testId: "project-description",
+    tooLongKey: "errors.project.descriptionTooLong",
+  },
+}
 
 interface Session {
   attempt: number
@@ -16,23 +59,47 @@ interface Session {
   provider: HocuspocusProvider
 }
 
+/** Keyed by the full room, so two entities sharing an id never share one. */
 interface AcceptedGeneration {
-  issueId: string
+  room: string
   value: string
 }
 
-interface CollabDescriptionProps {
+interface CollabDescriptionSharedProps {
   fallback: ReactNode
-  issueId: string
   readonly: boolean
   user: { id: string; name: string }
   value: string
   onChange: (markdown: string) => void
 }
 
+/**
+ * The issue route keeps the S2 shape (`issueId`, room `issue:<issueId>`,
+ * the issue's labels and editor id); S3 entities pass `entity` plus
+ * `entityId`, which selects the room `<entity>:<entityId>` and the same
+ * entity's labels, test id and limit key. Exactly one shape is set.
+ */
+export type CollabDescriptionProps =
+  | (CollabDescriptionSharedProps & {
+      entity?: undefined
+      entityId?: undefined
+      issueId: string
+    })
+  | (CollabDescriptionSharedProps & {
+      entity: "initiative" | "project"
+      entityId: string
+      issueId?: undefined
+    })
+
 /** A provider and its Y.Doc share one lifetime; loader refreshes never reseed them. */
 export function CollabDescription(props: CollabDescriptionProps) {
   const { t } = useI18n()
+  const kind: CollabEntityKind = props.entity ?? "issue"
+  // The union keeps exactly one id shape set; the empty default is
+  // unreachable for typed call sites and fails closed to normal mode.
+  const entityId = props.entityId ?? props.issueId ?? ""
+  const chrome = ENTITY_CHROME[kind]
+  const room = `${kind}:${entityId}`
   const [attempt, setAttempt] = useState(0)
   const [failure, setFailure] = useState<Failure | null>(null)
   const [session, setSession] = useState<Session | null>(null)
@@ -137,9 +204,11 @@ export function CollabDescription(props: CollabDescriptionProps) {
       const next: unknown = live.document.getMap("cinzel").get("generation")
       if (typeof next !== "string") return
       const previous = acceptedGeneration.current
-      acceptedGeneration.current = { issueId: props.issueId, value: next }
-      if (previous?.issueId === props.issueId && previous.value !== next)
-        restart()
+      // The accepted generation belongs to one room: the same id under a
+      // different entity kind is a different document and never inherits
+      // the previous acceptance (a new room simply re-accepts).
+      acceptedGeneration.current = { room, value: next }
+      if (previous?.room === room && previous.value !== next) restart()
     }
     void Promise.all([
       import("@/lib/collab-provider"),
@@ -158,7 +227,7 @@ export function CollabDescription(props: CollabDescriptionProps) {
         const provider = createCollabProvider({
           awareness,
           document,
-          name: `issue:${props.issueId}`,
+          name: room,
           url: url.href,
           onAuthenticated: ({ scope }) => {
             if (!active || ending) return
@@ -217,8 +286,7 @@ export function CollabDescription(props: CollabDescriptionProps) {
               typeof message.key !== "string"
             )
               return
-            if (message.key === "errors.issue.descriptionTooLong")
-              setTooLong(true)
+            if (message.key === chrome.tooLongKey) setTooLong(true)
             // Any other AppError key maps to the same generic notice: the
             // key itself is never shown nor translated directly.
             else setSaveFailed(true)
@@ -258,7 +326,7 @@ export function CollabDescription(props: CollabDescriptionProps) {
       else awareness?.destroy()
       doc?.destroy()
     }
-  }, [attempt, disarmFallbackTimer, failure, props.issueId, user.id])
+  }, [attempt, chrome, disarmFallbackTimer, failure, room, user.id])
 
   if (failure === "fallback")
     return (
@@ -278,14 +346,14 @@ export function CollabDescription(props: CollabDescriptionProps) {
   return (
     <div className="mt-3" data-testid="collab-description">
       <MentionEditor
-        aria-label={t("issue.description")}
+        aria-label={t(chrome.labelKey)}
         collaboration={
           session === null || failure !== null
             ? undefined
             : { ...session, readonly, user }
         }
         disabled={!synced || readonly || props.readonly || failure !== null}
-        id="issue-detail-description"
+        id={chrome.editorId}
         key={
           session === null || failure !== null ? "static" : `live-${attempt}`
         }
@@ -297,8 +365,8 @@ export function CollabDescription(props: CollabDescriptionProps) {
         // timer; the static placeholder is a different editor instance.
         onEditorReady={session === null ? undefined : markEditorReady}
         onMountError={handleMountError}
-        placeholder={t("issue.descriptionPlaceholder")}
-        testId="issue-description"
+        placeholder={t(chrome.placeholderKey)}
+        testId={chrome.testId}
         value={props.value}
         variant="document"
       />
@@ -338,7 +406,7 @@ export function CollabDescription(props: CollabDescriptionProps) {
       ) : null}
       {tooLong ? (
         <p className="mt-2 text-destructive text-xs/relaxed" role="alert">
-          {t("errors.issue.descriptionTooLong")}
+          {t(chrome.tooLongKey)}
         </p>
       ) : null}
     </div>

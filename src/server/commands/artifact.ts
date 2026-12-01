@@ -15,6 +15,7 @@ import {
 import type { ArtifactLinkContractTargetType } from "@/lib/artifact-fields"
 import { ExternalUrlError, normalizeExternalUrl } from "@/lib/url-redaction"
 import { redactForAudit } from "@/server/ai/redact"
+import { contentHash } from "@/server/content-hash"
 import { generateId } from "@/server/db/id"
 import {
   ARTIFACT_KINDS,
@@ -93,6 +94,8 @@ export type ArtifactLinkView = {
 
 export type ArtifactDetail = {
   bodyMarkdown: string
+  /** SHA-256 of `bodyMarkdown`, the base a body-changing update presents. */
+  bodyMarkdownHash: string
   createdAt: Date
   createdByUserId: string | null
   currentVersion: number
@@ -148,7 +151,7 @@ export type ArtifactVersionDetail = ArtifactVersionSummary & {
 }
 
 const artifactTargetType = "artifact" as const
-const artifactBodyMax = 200_000
+export const artifactBodyMax = 200_000
 const artifactFieldsMaxBytes = 16_384
 
 function isArtifactKind(value: string): value is ArtifactKind {
@@ -159,7 +162,8 @@ function isArtifactStatus(value: string): value is ArtifactStatus {
   return ARTIFACT_STATUSES.some((status) => status === value)
 }
 
-function normalizeTitle(value: string) {
+/** Trims and bounds a document title; the keys are the tool's answers too. */
+export function normalizeTitle(value: string) {
   const title = value.trim()
   if (!title) throw new ValidationError("errors.artifact.titleRequired")
   if (title.length > 200) {
@@ -168,14 +172,24 @@ function normalizeTitle(value: string) {
   return title
 }
 
-function normalizeBody(value: string) {
+/**
+ * The body limit of the domain, with no trim: the Markdown a document holds
+ * is stored exactly as written (the collaborative adapter of S4 keeps the same
+ * rule, so a checkpoint never rewrites bytes it did not receive).
+ */
+export function normalizeArtifactBody(value: string) {
   if (value.length > artifactBodyMax) {
     throw new ValidationError("errors.artifact.bodyTooLong")
   }
   return value
 }
 
-function stableFieldsJson(value: unknown): string {
+/**
+ * Validates the fields object (JSON shape, cycles, finite numbers, the
+ * 16 KiB cap) and returns the canonical JSON; a caller that must forward the
+ * values parses this string back — the parse of a produced JSON is JSON.
+ */
+export function stableFieldsJson(value: unknown): string {
   if (
     value === null ||
     typeof value !== "object" ||
@@ -258,7 +272,8 @@ function payloadValue(value: unknown): SQL {
   return sql`${JSON.stringify(value)}`
 }
 
-function eventWhere(
+/** The guard of one artifact row at the state a caller observed. */
+export function eventWhere(
   artifactId: string,
   workspaceId: string,
   currentVersion: number,
@@ -272,7 +287,8 @@ function eventWhere(
   ) as SQL
 }
 
-function nextUpdatedAt(now: Date, current: Date) {
+/** Keeps `updatedAt` strictly increasing, even for a clock that went back. */
+export function nextUpdatedAt(now: Date, current: Date) {
   return new Date(Math.max(now.getTime(), current.getTime() + 1))
 }
 
@@ -493,6 +509,7 @@ export async function getArtifact(
   ])
   return {
     bodyMarkdown: row.artifact.bodyMarkdown,
+    bodyMarkdownHash: await contentHash(row.artifact.bodyMarkdown),
     createdAt: row.artifact.createdAt,
     createdByUserId: row.artifact.createdByUserId,
     currentVersion: row.artifact.currentVersion,
@@ -751,7 +768,7 @@ export async function prepareArtifactCreate(
   assertWorkspaceWrite(actor)
   const kind = normalizeKind(input.kind)
   const title = normalizeTitle(input.title)
-  const bodyMarkdown = normalizeBody(input.bodyMarkdown ?? "")
+  const bodyMarkdown = normalizeArtifactBody(input.bodyMarkdown ?? "")
   const fieldsJson = stableFieldsJson(input.fields ?? {})
   const status = normalizeStatus(input.status ?? "draft")
   const ownerUserId = input.ownerUserId ?? actor.userId
@@ -871,9 +888,17 @@ export async function prepareArtifactCreate(
   }
 }
 
-type UpdateArtifactInput = {
+export type UpdateArtifactInput = {
   artifactId: string
   bodyMarkdown?: string
+  /**
+   * The SHA-256 of the body the caller read (the detail's
+   * `bodyMarkdownHash`). A body-changing update carrying it lands only
+   * while it still names the stored body; a body-changing update without
+   * it (a caller from before the base existed) lands only while the stored
+   * body still is the one the current version publishes.
+   */
+  expectedBodyMarkdownHash?: string
   expectedVersion?: number
   fields?: Record<string, unknown>
   kind?: string
@@ -912,12 +937,47 @@ export async function prepareArtifactUpdate(
     throw versionConflict()
   }
 
+  // The body base (CIN-89, ADR 0006 decision 4): a body-changing write
+  // must prove which body it was written against, because a collab
+  // checkpoint can move the body under the same currentVersion. A caller
+  // that read the base re-presents it; a caller from before the base
+  // existed keeps working only while the stored body still is the one the
+  // version it references published (any divergence, from the room or from
+  // history, conflicts instead of silently overwriting).
+  const bodyRequested = input.bodyMarkdown !== undefined
+  if (bodyRequested) {
+    if (input.expectedBodyMarkdownHash !== undefined) {
+      if (
+        (await contentHash(current.bodyMarkdown)) !==
+        input.expectedBodyMarkdownHash
+      ) {
+        throw versionConflict()
+      }
+    } else {
+      const [recorded] = await db
+        .select({ bodyMarkdown: artifactVersion.bodyMarkdown })
+        .from(artifactVersion)
+        .where(
+          and(
+            eq(artifactVersion.artifactId, current.id),
+            eq(artifactVersion.version, current.currentVersion),
+          ),
+        )
+        .limit(1)
+      if (
+        recorded === undefined ||
+        recorded.bodyMarkdown !== current.bodyMarkdown
+      )
+        throw versionConflict()
+    }
+  }
+
   const title =
     input.title === undefined ? current.title : normalizeTitle(input.title)
   const bodyMarkdown =
     input.bodyMarkdown === undefined
       ? current.bodyMarkdown
-      : normalizeBody(input.bodyMarkdown)
+      : normalizeArtifactBody(input.bodyMarkdown)
   const fieldsJson =
     input.fields === undefined
       ? current.fieldsJson
@@ -982,12 +1042,22 @@ export async function prepareArtifactUpdate(
 
   const now = input.now ?? new Date()
   const updatedAt = nextUpdatedAt(now, current.updatedAt)
-  const currentWhere = eventWhere(
+  // Body-changing writes carry the body read into the batch guard itself:
+  // a move between the read and this batch (a room checkpoint included)
+  // fails here, not merely before it. Metadata-only writes keep the
+  // version/time CAS and are never blocked by text changes.
+  let currentWhere = eventWhere(
     current.id,
     actor.workspaceId,
     current.currentVersion,
     current.updatedAt,
   )
+  if (bodyRequested) {
+    currentWhere = and(
+      currentWhere,
+      eq(artifact.bodyMarkdown, current.bodyMarkdown),
+    ) as SQL
+  }
   const newVersion = current.currentVersion + (changed.length > 0 ? 1 : 0)
   const claims = [] as ReturnType<typeof claimEvent>[]
   if (changed.length > 0) {

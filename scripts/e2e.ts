@@ -32,11 +32,23 @@
  *   bun run test:e2e -- tests/e2e/auth-lifecycle.e2e.test.ts
  *   E2E_PORT=3110 bun run test:e2e -- tests/e2e/auth-lifecycle.e2e.test.ts
  *
+ * E2E_COLLAB_LIVE_RPC=1 (live-RPC proof mode, collaboration specs only): the
+ *   signed app→hub bridge (CIN-89) runs against this run's own hub on
+ *   loopback. The bridge pair is minted for the invocation — a random
+ *   synthetic `COLLAB_LIVE_RPC_SECRET` and a `COLLAB_LIVE_RPC_URL` computed
+ *   from this run's collaboration port — so no operator credential is ever
+ *   inherited by the bridge, and neither value is logged. The hub also gets
+ *   `CINZEL_E2E_COLLAB_STORE_HOLD_MS`, the fixture-only checkpoint hold that
+ *   `src/server/collab/main.ts` reads only under `ENV=local`; ordinary runs
+ *   and production keep the hub defaults. A non-local `ENV` exits 2.
+ *
  * The `soho` process registry is optional: `SOHO_BIN` (a path or bare name)
  * selects it, otherwise the first `soho` on `PATH` is used, and the script
  * runs without it (the registry steps are skipped).
  */
+
 import { spawn, spawnSync } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import {
   closeSync,
   copyFileSync,
@@ -117,16 +129,19 @@ const specArgs = playwrightArgs.filter(
     !arg.startsWith("-") &&
     (arg.includes("tests/e2e/") || arg.endsWith(".e2e.test.ts")),
 )
-const collabSpecRequested = specArgs.some((arg) =>
-  arg.includes("collab-description.e2e.test.ts"),
-)
-const ordinarySpecRequested = specArgs.some(
-  (arg) => !arg.includes("collab-description.e2e.test.ts"),
-)
+const collabSpecs = [
+  "collab-artifact.e2e.test.ts",
+  "collab-description.e2e.test.ts",
+  "collab-project-initiative.e2e.test.ts",
+]
+const isCollabSpec = (arg: string) =>
+  collabSpecs.some((name) => arg.includes(name))
+const collabSpecRequested = specArgs.some(isCollabSpec)
+const ordinarySpecRequested = specArgs.some((arg) => !isCollabSpec(arg))
 if (collabSpecRequested && ordinarySpecRequested) {
   console.error(
     "e2e: collaboration and ordinary specs must run in separate invocations; " +
-      "run collab-description.e2e.test.ts alone, then the ordinary specs",
+      `run ${collabSpecs.join(", ")} separately from ordinary specs`,
   )
   process.exit(2)
 }
@@ -135,6 +150,37 @@ if (collabSpecRequested && ordinarySpecRequested) {
 const collabSpecSelected =
   collabSpecRequested && process.env.COLLAB_ENABLED !== "false"
 process.env.COLLAB_ENABLED = collabSpecSelected ? "true" : "false"
+
+// Live-RPC proof mode (see the header): the bridge pair is minted here so the
+// operator's own COLLAB_LIVE_RPC_* never reach the bridge. The mode is local:
+// an inherited non-local ENV fails the run instead of proving a fake bridge.
+const liveRpcMode = process.env.E2E_COLLAB_LIVE_RPC === "1"
+if (liveRpcMode && !collabSpecRequested) {
+  console.error(
+    "e2e: E2E_COLLAB_LIVE_RPC=1 needs collaboration specs in the invocation",
+  )
+  process.exit(2)
+}
+if (liveRpcMode && !collabSpecSelected) {
+  console.error(
+    "e2e: E2E_COLLAB_LIVE_RPC=1 runs with the hub on; drop COLLAB_ENABLED=false",
+  )
+  process.exit(2)
+}
+if (liveRpcMode && process.env.ENV && process.env.ENV !== "local") {
+  console.error(
+    `e2e: E2E_COLLAB_LIVE_RPC=1 is a local-only mode, not ENV=${process.env.ENV}`,
+  )
+  process.exit(2)
+}
+// Synthetic per-invocation bridge credentials: 32 random bytes of hex for the
+// MAC secret, and the loopback origin of the hub this very run starts.
+const LIVE_RPC_SECRET = randomBytes(32).toString("hex")
+const LIVE_RPC_URL = `http://127.0.0.1:${COLLAB_PORT}`
+// Checkpoint hold the hub applies only when it reads this under ENV=local
+// (src/server/collab/main.ts). The proof window stays far inside it; the
+// other collaboration scenarios keep the hub defaults.
+const LIVE_RPC_STORE_HOLD_MS = "60000"
 
 type ManagedProcess = {
   pid: number
@@ -259,6 +305,12 @@ function nodeEnv(): NodeJS.ProcessEnv {
   env.COLLAB_ENABLED = collabSpecSelected ? "true" : "false"
   if (collabSpecSelected) env.COLLAB_PORT = String(COLLAB_PORT)
   else delete env.COLLAB_PORT
+  if (liveRpcMode) {
+    // Assigned, never filled: the bridge runs with this pair and nothing the
+    // operator may have configured for a real deployment.
+    env.COLLAB_LIVE_RPC_URL = LIVE_RPC_URL
+    env.COLLAB_LIVE_RPC_SECRET = LIVE_RPC_SECRET
+  }
   fill(
     env,
     "APP_URL",
@@ -277,6 +329,11 @@ function startDevServer(env: NodeJS.ProcessEnv) {
     // the process leader recorded below; no shell or package runner is in
     // the signal path.
     const args = ["dev", "--host", "--config", "vite.config.node.ts"]
+    if (liveRpcMode) {
+      // The proof's listeners stay on loopback: this run's app binds 127.0.0.1
+      // only, beside the hub it already pins to 127.0.0.1.
+      args.splice(2, 0, "127.0.0.1")
+    }
     if (plan.custom) args.push("--port", String(PORT), "--strictPort")
     const child = spawn("node", [VITE_BIN, ...args], {
       detached: true,
@@ -298,6 +355,7 @@ function collabEnv(): NodeJS.ProcessEnv {
   env.COLLAB_HOST = "127.0.0.1"
   env.COLLAB_PORT = String(COLLAB_PORT)
   env.COLLAB_MAX_STATE_BYTES = "16384"
+  if (liveRpcMode) env.CINZEL_E2E_COLLAB_STORE_HOLD_MS = LIVE_RPC_STORE_HOLD_MS
   return env
 }
 
@@ -472,6 +530,11 @@ try {
     const hub = startCollabHub()
     await waitForCollabHub(hub)
     console.error(`e2e: collab hub ready on :${COLLAB_PORT}`)
+    if (liveRpcMode)
+      // Names the origin only: the minted secret is never logged.
+      console.error(
+        `e2e: live-RPC bridge mode on ${LIVE_RPC_URL} (synthetic secret)`,
+      )
   }
   const result = spawnSync("bunx", ["playwright", "test", ...playwrightArgs], {
     stdio: "inherit",

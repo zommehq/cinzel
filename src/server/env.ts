@@ -33,8 +33,21 @@ export interface AppEnv extends BlobEnv {
   AUTH_IP_HEADERS?: string
   /** `open` lets anyone sign up; `invite` requires a pending workspace invite. */
   AUTH_SIGNUP?: string
-  /** Only the literal true enables collaborative issue descriptions. */
+  /** Only the literal true enables collaborative descriptions and documents. */
   COLLAB_ENABLED?: string
+  /**
+   * Shared hub↔app secret of the signed live-room bridge. Absent
+   * keeps the hub endpoint off (the exact RPC path stays a 404). Present
+   * and below the crypto minimum, the provider fails by name and never
+   * echoes the value. Set on the app and on the hub process, never read
+   * from a request and never logged.
+   */
+  COLLAB_LIVE_RPC_SECRET?: string
+  /**
+   * Trusted base URL for the app's signed requests to the hub. The hub
+   * process ignores it. The app reads it only from process configuration.
+   */
+  COLLAB_LIVE_RPC_URL?: string
   DATABASE_URL?: string
   DATABASE_AUTH_TOKEN?: string
   CINZEL_MCP_API_KEY?: string

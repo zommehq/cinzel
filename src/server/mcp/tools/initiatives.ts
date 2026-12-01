@@ -6,17 +6,24 @@ import {
   projectUpdateBodyMax,
   projectUpdateHealths,
 } from "@/lib/project-fields"
+import type { LiveRoomInitiativeMetadata } from "@/server/collab/live-room-rpc"
 import {
   createInitiative,
   getInitiative,
   linkInitiativeProject,
   listInitiatives,
   listInitiativeUpdates,
+  normalizeInitiativeDescription,
   postInitiativeUpdate,
   unlinkInitiativeProject,
   updateInitiative,
 } from "@/server/commands/initiative"
-import type { McpTool } from "../types"
+import {
+  liveRoomReadOverride,
+  liveRoomWriteBaseHash,
+  liveRoomWriteOverride,
+  type McpTool,
+} from "../types"
 import { emptyInput, isoDateInput, tool } from "./shared"
 import { urlField } from "./urls"
 
@@ -38,7 +45,7 @@ export const INITIATIVE_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Returns { initiative } for one initiative: the list_initiatives fields (status, priority, owner, target date, health) plus its linked projects and latestUpdate (body, health, author, createdAt). The initiative includes `descriptionHash`, a lowercase SHA-256 hex hash of the stored description; pass it as expectedDescriptionHash to update_initiative to reject a stale save. Read-only. Initiative ids come from list_initiatives. NOT_FOUND errors.initiative.notFound: the id is not in this workspace.",
+      "Returns { initiative } for one initiative: the list_initiatives fields (status, priority, owner, target date, health) plus its linked projects and latestUpdate (body, health, author, createdAt). The initiative includes `descriptionHash`, a lowercase SHA-256 hex hash of the description this response reports; pass it as expectedDescriptionHash to update_initiative to reject a stale save. While the initiative description is open in a collaborative room and the server has the live read enabled, `description` and `descriptionHash` carry the live room content and its hash, not the stored checkpoint (which lags live edits); every other field still comes from the database, and a live read that is refused or times out fails the call with FORBIDDEN errors.workspace.forbidden or TIMEOUT instead of silently answering with the stale checkpoint. Read-only. Initiative ids come from list_initiatives. NOT_FOUND errors.initiative.notFound: the id is not in this workspace.",
     id: "get_initiative",
     input: z
       .object({
@@ -53,6 +60,9 @@ export const INITIATIVE_TOOLS: ReadonlyArray<McpTool<unknown>> = [
         actor: ctx.actor,
         initiativeId: input.initiativeId,
       })
+      // Authorized by the command first; the live room replaces only the
+      // description text and its hash, keeping projects and updates intact.
+      const live = await liveRoomReadOverride(ctx, "initiative", initiative.id)
       return {
         initiative: {
           ...initiative,
@@ -62,6 +72,12 @@ export const INITIATIVE_TOOLS: ReadonlyArray<McpTool<unknown>> = [
             initiative.id,
             ctx.workspaceSlug,
           ),
+          ...(live
+            ? {
+                description: live.content,
+                descriptionHash: live.contentHash,
+              }
+            : {}),
         },
       }
     },
@@ -162,7 +178,7 @@ export const INITIATIVE_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Updates the name, description, status, priority, targetDate and/or ownerUserId of one initiative and returns the initiative detail object directly (the get_initiative initiative fields, without the { initiative } wrapper or url); omit a field to keep it unchanged. When changing description, expectedDescriptionHash is the lowercase SHA-256 hex `descriptionHash` from get_initiative; if omitted the check is skipped and a newer save can be overwritten. A stale hash returns CONFLICT errors.common.staleContent and records no change. Health cannot be set here: use post_initiative_update. Project links use link_initiative_project and unlink_initiative_project. Initiative ids come from list_initiatives. Errors: NOT_FOUND errors.initiative.notFound; VALIDATION errors.initiative.ownerNotMember, errors.initiative.targetDateInvalid, CONFLICT errors.common.conflict (a concurrent edit won: retry) or errors.common.staleContent.",
+      "Updates the name, description, status, priority, targetDate and/or ownerUserId of one initiative and returns the initiative detail object directly (the get_initiative initiative fields, without the { initiative } wrapper or url); omit a field to keep it unchanged. When changing description, expectedDescriptionHash is the lowercase SHA-256 hex `descriptionHash` from get_initiative; if omitted the check is skipped and a newer save can be overwritten. A stale hash returns CONFLICT errors.common.staleContent and records no change. While the description is open in a collaborative room and the server has the live write enabled, the new description, its base and every other accepted field go to the room in one write and the room's applied response comes back: the base is then required (send the descriptionHash get_initiative reports, which carries the live text), an omitted or stale base is refused with CONFLICT errors.common.staleContent, a refused room write fails the call with FORBIDDEN errors.workspace.forbidden and records no database change, and a TIMEOUT fails the call without any further write here but may still have applied in the room (the answer can be lost after the commit): re-read the record with get_initiative before retrying. The hub confirming no live room keeps the database behavior described here. Health cannot be set here: use post_initiative_update. Project links use link_initiative_project and unlink_initiative_project. Initiative ids come from list_initiatives. Errors: NOT_FOUND errors.initiative.notFound; VALIDATION errors.initiative.ownerNotMember, errors.initiative.targetDateInvalid, CONFLICT errors.common.conflict (a concurrent edit won: retry) or errors.common.staleContent.",
     id: "update_initiative",
     input: z
       .object({
@@ -178,7 +194,7 @@ export const INITIATIVE_TOOLS: ReadonlyArray<McpTool<unknown>> = [
           .length(64)
           .optional()
           .describe(
-            "Lowercase SHA-256 hex descriptionHash returned by get_initiative for the version being edited; used only when description is supplied, otherwise ignored. When omitted, skips stale-content checking and a newer save can be overwritten; a stale value returns CONFLICT errors.common.staleContent",
+            "Lowercase SHA-256 hex descriptionHash returned by get_initiative for the version being edited; used only when description is supplied, otherwise ignored. When omitted, skips stale-content checking and a newer save can be overwritten; a stale value returns CONFLICT errors.common.staleContent. While a collaborative room holds the description this base is required: the write goes to the room, and an omitted or malformed hash reaches it as no base and conflicts",
           ),
         initiativeId: z
           .string()
@@ -221,18 +237,46 @@ export const INITIATIVE_TOOLS: ReadonlyArray<McpTool<unknown>> = [
           ),
       })
       .strict(),
-    run: ({ actor, db }, input) =>
-      updateInitiative(db, {
-        actor,
-        description: input.description,
-        expectedDescriptionHash: input.expectedDescriptionHash,
-        initiativeId: input.initiativeId,
-        name: input.name,
-        ownerUserId: input.ownerUserId,
-        priority: input.priority,
-        status: input.status,
-        targetDate: input.targetDate,
-      }),
+    run: async (ctx, input) => {
+      const canonical = () =>
+        updateInitiative(ctx.db, {
+          actor: ctx.actor,
+          description: input.description,
+          expectedDescriptionHash: input.expectedDescriptionHash,
+          initiativeId: input.initiativeId,
+          name: input.name,
+          ownerUserId: input.ownerUserId,
+          priority: input.priority,
+          status: input.status,
+          targetDate: input.targetDate,
+        })
+      // Only a text change takes the room path: a metadata-only update
+      // follows the existing command, and without a configured writer (or
+      // with the hub confirming no room) the command runs as always.
+      if (input.description === undefined) return canonical()
+      const metadata: LiveRoomInitiativeMetadata = {
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.ownerUserId !== undefined
+          ? { ownerUserId: input.ownerUserId }
+          : {}),
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.targetDate !== undefined
+          ? { targetDate: input.targetDate }
+          : {}),
+      }
+      return liveRoomWriteOverride(
+        ctx,
+        "initiative",
+        input.initiativeId,
+        {
+          baseHash: liveRoomWriteBaseHash(input.expectedDescriptionHash),
+          content: normalizeInitiativeDescription(input.description),
+          metadata,
+        },
+        canonical,
+      )
+    },
     scope: "initiatives:write",
     title: "Update initiative",
   }),

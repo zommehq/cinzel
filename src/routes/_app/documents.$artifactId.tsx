@@ -1,5 +1,6 @@
 import {
   createFileRoute,
+  getRouteApi,
   notFound,
   redirect,
   useRouter,
@@ -39,6 +40,7 @@ import {
   artifactKindKey,
   artifactStatusKey,
 } from "@/lib/artifact-fields"
+import { loadCollabEnabled } from "@/lib/collab-config"
 import { useI18n } from "@/lib/i18n/context"
 import { translateError } from "@/lib/i18n/errors"
 import { markWritten } from "@/lib/router-data-cache"
@@ -57,6 +59,7 @@ import Trash2Icon from "~icons/tabler/trash"
 
 const artifactTabs = ["document", "history", "links"] as const
 type ArtifactTab = (typeof artifactTabs)[number]
+const appRoute = getRouteApi("/_app")
 type ArtifactUpdate = {
   ownerUserId?: string | null
   status?: ArtifactStatus
@@ -102,18 +105,21 @@ export const Route = createFileRoute("/_app/documents/$artifactId")({
       }
       throw error
     }
-    const [members, projects, initiatives, versions] = await Promise.all([
-      listMembersFn(),
-      listProjectsFn(),
-      listInitiativesFn(),
-      listArtifactVersionsFn({ data: { artifactId: params.artifactId } }),
-    ])
+    const [members, projects, initiatives, versions, collabEnabled] =
+      await Promise.all([
+        listMembersFn(),
+        listProjectsFn(),
+        listInitiativesFn(),
+        listArtifactVersionsFn({ data: { artifactId: params.artifactId } }),
+        loadCollabEnabled(),
+      ])
     const teams =
       context.shell.authenticated && !context.shell.needsWorkspace
         ? context.shell.teams.map(({ id, name }) => ({ id, name }))
         : []
     return {
       artifact,
+      collabEnabled,
       initiatives,
       members,
       projects,
@@ -126,6 +132,7 @@ export const Route = createFileRoute("/_app/documents/$artifactId")({
 function ArtifactDetailPage() {
   const data = Route.useLoaderData()
   const router = useRouter()
+  const { shell } = appRoute.useRouteContext()
   const { t } = useI18n()
   const artifact = data.artifact
   const [title, setTitle] = useState(artifact.title)
@@ -463,6 +470,20 @@ function ArtifactDetailPage() {
                 <ArtifactEditor
                   artifactId={artifact.id}
                   bodyMarkdown={artifact.bodyMarkdown}
+                  bodyMarkdownHash={artifact.bodyMarkdownHash}
+                  collab={
+                    data.collabEnabled &&
+                    shell.authenticated &&
+                    !shell.needsWorkspace
+                      ? // The hub owns the read-only decision (ADR 0006,
+                        // Autenticação); archived bodies open read-only here so
+                        // the surface matches before the socket is even open.
+                        {
+                          readonly: artifact.status === "archived",
+                          user: shell.user,
+                        }
+                      : null
+                  }
                   currentVersion={currentVersion}
                   onVersionChange={setCurrentVersion}
                 />

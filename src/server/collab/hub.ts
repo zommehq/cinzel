@@ -1,5 +1,7 @@
 import { Buffer } from "node:buffer"
 import { randomUUID } from "node:crypto"
+import type { IncomingMessage, ServerResponse } from "node:http"
+import { Readable } from "node:stream"
 import {
   type Connection,
   type Document,
@@ -9,20 +11,43 @@ import {
 import * as decoding from "lib0/decoding"
 import * as encoding from "lib0/encoding"
 import * as Y from "yjs"
+import type { ErrorKey } from "@/lib/i18n/error-keys"
 import type { AuthEnv } from "@/server/auth"
 import type { WorkspaceActor } from "@/server/commands/actor"
+import { normalizeArtifactBody } from "@/server/commands/artifact"
+import {
+  checkpointArtifactCollab,
+  finalizeArtifactCollab,
+  listArtifactCollabBodies,
+  listPendingArtifactCollab,
+} from "@/server/commands/collab-artifact"
+import {
+  checkpointDescriptionCollab,
+  type DescriptionTarget,
+  finalizeDescriptionCollab,
+  listDescriptionCollabDescriptions,
+  listPendingDescriptionCollab,
+} from "@/server/commands/collab-description-target"
 import {
   checkpointIssueCollab,
   finalizeIssueCollab,
   listIssueCollabDescriptions,
   listPendingIssueCollab,
-  type OpenIssueCollabResult,
 } from "@/server/commands/collab-document"
+import { normalizeInitiativeDescription } from "@/server/commands/initiative"
 import { normalizeIssueDescription } from "@/server/commands/issue"
+import { normalizeProjectDescription } from "@/server/commands/project"
 import type { AppDatabase } from "@/server/commands/types"
 import { contentHash } from "@/server/content-hash"
-import { AppError } from "@/server/errors"
-import { type CollabContext, createCollabAccess } from "./access"
+import { AppError, ConflictError, ValidationError } from "@/server/errors"
+import {
+  type CollabContext,
+  type CollabTarget,
+  type CollabTargetType,
+  createCollabAccess,
+  type OpenCollabResult,
+  parseCollabDocument,
+} from "./access"
 import {
   COLLAB_MAX_STATE_BYTES,
   collabShadow,
@@ -34,8 +59,28 @@ import {
   collabStateToMarkdown,
   markdownToCollabState,
   mergeCollabMarkdown,
+  reconcileCollabMarkdown,
   sameRendererAst,
 } from "./content"
+import {
+  createLiveRoomReplayGuard,
+  executeLiveRoomRpc,
+  LIVE_ROOM_RPC_PATH,
+  type LiveRoomRpcOutcome,
+  type LiveRoomRpcRequest,
+  type LiveRoomRpcResult,
+  type LiveRoomRpcSecret,
+} from "./live-room-rpc"
+import {
+  inspectRawTextShadowUpdate,
+  markdownToRawTextState,
+  mergeRawTextMarkdown,
+  prepareRawTextRoom,
+  rawTextShadow,
+  rawTextStateToMarkdown,
+  reconcileRawTextMarkdown,
+  validRawTextCache,
+} from "./markdown-text"
 import {
   createRevalidationQueue,
   REVALIDATION_ABANDONED_CAP,
@@ -43,12 +88,27 @@ import {
 } from "./revalidation"
 import { COLLAB_MAX_PAYLOAD_BYTES, installCollabTransport } from "./transport"
 
+/**
+ * Where a room-scoped entry came from. `issueId` is the S2 field, kept for the
+ * consumers that already grep it: it is present exactly when the room is an
+ * issue's, and `target` names the room whatever its description is.
+ */
 export type CollabLog =
   | { type: "refused"; document: string; reason: string; userId?: string }
-  | { type: "checkpoint"; issueId: string; changed: boolean }
-  | { type: "finalize"; issueId: string; events: number }
-  | { type: "failure"; key: string; issueId?: string }
-  | { type: "discard"; issueId: string; bytes: number }
+  | {
+      type: "checkpoint"
+      changed: boolean
+      issueId?: string
+      target: CollabTarget
+    }
+  | { type: "finalize"; events: number; issueId?: string; target: CollabTarget }
+  | {
+      type: "failure"
+      issueId?: string
+      key: string
+      target?: CollabTarget
+    }
+  | { type: "discard"; bytes: number; issueId?: string; target: CollabTarget }
   | {
       type: "awarenessRejected"
       document: string
@@ -56,8 +116,61 @@ export type CollabLog =
       violations: number
       closes: boolean
     }
-  | { type: "external"; issueId: string; reason: "collab.unsupported" }
-  | { type: "storeFailed"; issueId: string; key: string }
+  | {
+      type: "external"
+      issueId?: string
+      reason: "collab.unsupported"
+      target: CollabTarget
+    }
+  | {
+      type: "storeFailed"
+      issueId?: string
+      key: string
+      target: CollabTarget
+    }
+
+/**
+ * The domain hook the live-room read calls after the envelope's MAC verified:
+ * it answers with the actor the database authorizes for the signed user and
+ * workspace — for the MCP readers, the accountable `ai_agent` identity built
+ * from the API key that signed (the hub re-checks its shape against the
+ * envelope) — or null when it does not. The hub itself never queries the
+ * database here and never trusts the envelope alone: the signature proves
+ * the caller, this callback proves the actor (the definitive authorization
+ * implementation is a later slice; the verified signature alone authorizes
+ * nothing).
+ */
+export type LiveRoomRpcAuthorizer = (
+  request: LiveRoomRpcRequest,
+) => Promise<WorkspaceActor | null> | WorkspaceActor | null
+
+/**
+ * The domain write hook a signed live-room write calls once the hub holds the
+ * room's saveMutex, the live base matched and the delta was prepared on a
+ * copy: it runs the domain command as the authorized `ai_agent` actor, and
+ * its return answers the caller verbatim on success. `canonicalHash` is the
+ * SHA-256 of the room's persisted text — the base the command applies its own
+ * CAS to — and `request` is the normalized envelope write, metadata and all,
+ * untouched. A rejection is the command's refusal: an `AppError` answers
+ * typed (the class status, `{status:"error", code, key}`) and anything else
+ * is the contract's transport failure; neither touches the CRDT. When the
+ * hook is absent, a verified write keeps the unsupported-action answer: the
+ * signature alone never unlocks a write.
+ */
+export type LiveRoomRpcWriter = (args: {
+  actor: WorkspaceActor
+  canonicalHash: string
+  request: Extract<LiveRoomRpcRequest, { action: "write" }>
+}) => Promise<unknown>
+
+interface LiveRoomRpcHubOptions {
+  /** Required, together with a secret, for the route to answer at all. */
+  authorize: LiveRoomRpcAuthorizer
+  /** The internal hub↔app secret, injected by the caller, never logged. */
+  secret: LiveRoomRpcSecret | null | undefined
+  /** The domain write command; absent, writes answer unsupported-action. */
+  write?: LiveRoomRpcWriter
+}
 
 interface HubOptions {
   db: AppDatabase
@@ -67,6 +180,14 @@ interface HubOptions {
   idleFinalizeMs?: number
   invalidRoomTtlMs?: number
   ipHeader?: string
+  /**
+   * The local signed live-room read and write (CIN-89), off unless both the
+   * secret and the authorizer are set: without them the exact RPC path stays
+   * the hub's default 404, as any other path. The route answers reads over
+   * the rooms this process already holds; a write runs only with the `write`
+   * hook, inside the room's saveMutex, and persists through that command.
+   */
+  liveRoomRpc?: LiveRoomRpcHubOptions
   maxConnections?: number
   logger?: (entry: CollabLog) => void
   port: number
@@ -109,7 +230,6 @@ interface Room {
   generation: string
   idleTimer?: ReturnType<typeof setTimeout>
   invalidTimer?: ReturnType<typeof setTimeout>
-  issueId: string
   mentions: Map<string, MentionInsertion>
   // The live mention counts (per user id, one entry per occurrence): seeded
   // from the live document and kept by the per-update mention deltas, so a
@@ -118,6 +238,8 @@ interface Room {
   mentionCounts: Map<string, number>
   persisted: string
   revision: number
+  /** The description this room holds: an issue's, a project's, an initiative's. */
+  target: CollabTarget
   refreshing?: boolean
   // The room's trial document, kept equal to the live document (rebuilt from
   // it after every refusal), plus the incremental state-ceiling estimate.
@@ -159,7 +281,7 @@ interface PendingPresenceOptions {
 interface Writer {
   actor: WorkspaceActor
   context: CollabContext
-  opened: OpenIssueCollabResult
+  opened: OpenCollabResult
 }
 interface HubLifecycle {
   shutdown: () => Promise<void>
@@ -253,7 +375,198 @@ function refusalReason(error: unknown): string {
   return "collab.forbidden"
 }
 function logDocument(name: string): string {
-  return /^issue:[A-Za-z0-9-]{1,128}$/.test(name) ? name : "invalid"
+  return parseCollabDocument(name) ? name : "invalid"
+}
+
+/**
+ * The live-room route's own outcomes, carried inside the contract's `ok`:
+ * the exact live text and its hash, a committed write carrying the domain
+ * command's return, a refusal of authorization (no actor for the signed
+ * user/workspace), a business refusal of the write with the `AppError`'s own
+ * status and identifiers, or a refused write (no write hook configured, and
+ * a verified envelope alone must not unlock it).
+ */
+type LiveRoomOutput =
+  | { content: string; contentHash: string; kind: "read" }
+  | { kind: "forbidden" }
+  | { kind: "unsupported-action" }
+  | { kind: "expired" }
+  | { kind: "write"; result: unknown }
+  | { code: string; key: string; kind: "error"; status: number }
+
+/**
+ * The stream bridge from the hub's Node listener to the contract's Web
+ * `Request`: the body crosses as the stream itself, never buffered here, so
+ * the contract's budget (declared length first, then the capped read) is what
+ * bounds the body before anything decodes it.
+ */
+function liveRoomWebRequest(request: IncomingMessage): Request {
+  const headers = new Headers()
+  for (const [name, value] of Object.entries(request.headers)) {
+    if (typeof value === "string") headers.set(name, value)
+    else if (Array.isArray(value))
+      for (const item of value) headers.append(name, item)
+  }
+  return new Request(new URL(request.url ?? "/", "http://hub.local").href, {
+    body: Readable.toWeb(request),
+    headers,
+    // Node requires the marker for a stream body; the contract consumes
+    // the stream exactly once.
+    method: request.method ?? "POST",
+    duplex: "half",
+  } as unknown as RequestInit)
+}
+
+/**
+ * One small JSON answer per contract state, never the room, the user or the
+ * secret: a read success carries the live text and its hash, a write success
+ * the domain command's return, a business refusal the `AppError`'s own status
+ * plus `{status:"error", code, key}` (an error never returns text outside
+ * that envelope), and every other refusal only the state (and the contract's
+ * reason slug). Codes the app knows: 200, 401 (rejected/expired), 403
+ * (forbidden), 404 (room-absent), 405 (unsupported-action), 409 (live-base
+ * and domain conflicts), 500 (transport-error).
+ */
+function respondLiveRoom(
+  response: ServerResponse,
+  result: LiveRoomRpcResult<LiveRoomOutput>,
+): void {
+  let status: number
+  let body: Record<string, unknown>
+  switch (result.status) {
+    case "ok": {
+      const output = result.output
+      if (output.kind === "read") {
+        status = 200
+        body = {
+          content: output.content,
+          contentHash: output.contentHash,
+          status: "ok",
+        }
+      } else if (output.kind === "write") {
+        status = 200
+        body = { result: output.result, status: "ok" }
+      } else if (output.kind === "error") {
+        status = output.status
+        body = { code: output.code, key: output.key, status: "error" }
+      } else if (output.kind === "forbidden") {
+        status = 403
+        body = { status: "forbidden" }
+      } else if (output.kind === "expired") {
+        // The envelope lapsed while it queued on the room's mutex: the same
+        // 401/expired the pre-handler check answers, never an absence.
+        status = 401
+        body = { status: "expired" }
+      } else {
+        status = 405
+        body = { status: "unsupported-action" }
+      }
+      break
+    }
+    case "room-absent":
+      status = 404
+      body = { status: "room-absent" }
+      break
+    case "expired":
+      status = 401
+      body = { status: "expired" }
+      break
+    case "rejected":
+      status = 401
+      body = { reason: result.reason, status: "rejected" }
+      break
+    default:
+      status = 500
+      body = { status: "transport-error" }
+  }
+  response.writeHead(status, { "Content-Type": "application/json" })
+  response.end(JSON.stringify(body))
+}
+
+/**
+ * The answer when the base a signed write carries is not the room's live
+ * text: the domain's own conflict for that target — the descriptions take
+ * the stale-content conflict, a document the version conflict — as a 409
+ * business error. The room keeps its bytes and the database is not called.
+ */
+function liveRoomConflictError(kind: CollabTargetType): AppError {
+  return kind === "artifact"
+    ? new AppError("errors.artifact.versionConflict", "CONFLICT", 409)
+    : new ConflictError("errors.common.staleContent")
+}
+/** The document name of one target: how the hub and its transport key a room. */
+function roomKey(target: CollabTarget): string {
+  return `${target.type}:${target.id}`
+}
+/** The room identity a log entry carries (see CollabLog). */
+function roomRef(target: CollabTarget): {
+  issueId?: string
+  target: CollabTarget
+} {
+  return target.type === "issue" ? { issueId: target.id, target } : { target }
+}
+/**
+ * The room's document format, chosen by the authorized target's identity and
+ * never by a client's claim: an artifact room carries the canonical Markdown in
+ * one `Y.Text` (the raw codec), every other room the rich-text schema. Every
+ * format-dependent path in the hub reads this, so a rich-text client update
+ * never validates against the raw rules or the other way around.
+ */
+function isRawRoom(room: Room): boolean {
+  return room.target.type === "artifact"
+}
+
+/** Whether a cached state may be this room's live state, under the rules of
+ * the room's format: the rich cache passes the S2 whole-state check, a raw
+ * cache the raw-text one (same roots, generation, ceilings). */
+function roomCacheValid(
+  raw: boolean,
+  cache: { generation: string; state: Buffer },
+): boolean {
+  return raw
+    ? validRawTextCache(cache.state, cache.generation).ok
+    : validCollabCache(cache.state, cache.generation)
+}
+
+/**
+ * Domain keys that mean this target left the writable set while the room was
+ * open: the room closes (the clients fall back to normal mode) instead of
+ * retrying a write the domain already refused. An archived project answers as a
+ * stale conflict, which the reconcile path turns into a read-only revalidation
+ * and a close, so it needs no key here. A trashed document answers not-found,
+ * which is the artifact domain's own refusal.
+ */
+const TARGET_CLOSED_KEYS: Record<CollabTargetType, readonly ErrorKey[]> = {
+  artifact: ["errors.artifact.notFound"],
+  initiative: ["errors.initiative.notFound"],
+  issue: ["errors.issue.archived", "errors.issue.deleted"],
+  project: ["errors.project.deleted", "errors.project.notFound"],
+}
+/** The domain key of "this text is too long": the room stays loaded to retry. */
+const TARGET_TOO_LONG: Record<CollabTargetType, ErrorKey> = {
+  artifact: "errors.artifact.bodyTooLong",
+  initiative: "errors.initiative.descriptionTooLong",
+  issue: "errors.issue.descriptionTooLong",
+  project: "errors.project.descriptionTooLong",
+}
+/** The domain's own normalization, so the hub's baseline is the stored text.
+ * An artifact body is stored verbatim: its normalization is the ceiling check. */
+const TARGET_NORMALIZE: Record<CollabTargetType, (value: string) => string> = {
+  artifact: normalizeArtifactBody,
+  initiative: normalizeInitiativeDescription,
+  issue: normalizeIssueDescription,
+  project: normalizeProjectDescription,
+}
+/**
+ * The key of a pending-effects row the target could not read. An issue's row
+ * held unreadable mentions; every other room's held a shape its text does not
+ * have (no mentions, so nothing of the session was lost but the contributors).
+ */
+const TARGET_PENDING_INVALID: Record<CollabTargetType, string> = {
+  artifact: "collab.pendingInvalid",
+  initiative: "collab.pendingInvalid",
+  issue: "collab.pendingInvalidMention",
+  project: "collab.pendingInvalid",
 }
 
 function awarenessPayload(update: Uint8Array): Uint8Array | undefined {
@@ -299,28 +612,77 @@ function canonicalAwarenessPayload(
   }
 }
 
+/**
+ * Finalizes the sessions whose effects are still pending, in the commands that
+ * own the two kinds of description. One bad row (a deleted target, a stale
+ * conflict) is logged with its key and skipped: it cannot stop the sweep or take
+ * the hub's startup down with it.
+ */
 export async function sweepPendingCollab(db: AppDatabase): Promise<void> {
-  for (const issueId of await listPendingIssueCollab(db)) {
+  for (const target of await listPendingTargets(db)) {
     try {
-      const result = await finalizeIssueCollab(db, { issueId })
-      defaultLogger({ type: "finalize", issueId, events: result.events })
-      if (result.discardedMentions)
+      const result = await finalizeTarget(db, target)
+      defaultLogger({
+        type: "finalize",
+        ...roomRef(target),
+        events: result.events,
+      })
+      if (result.pendingInvalidKey)
         defaultLogger({
           type: "failure",
-          key: "collab.pendingInvalidMention",
-          issueId,
+          key: result.pendingInvalidKey,
+          ...roomRef(target),
         })
     } catch (error) {
-      // One bad row (a deleted issue, a stale conflict) must not stop the
-      // sweep or the startup: the issue's id and the error's key are logged
-      // (never the text) and the sweep continues with the next row, so a
-      // bad row cannot take the hub down with startCollab.
       defaultLogger({
         type: "failure",
         key: error instanceof AppError ? error.key : "errors.common.unknown",
-        issueId,
+        ...roomRef(target),
       })
     }
+  }
+}
+
+/** Every target whose session effects still await finalization. */
+async function listPendingTargets(db: AppDatabase): Promise<CollabTarget[]> {
+  const targets: CollabTarget[] = []
+  for (const issueId of await listPendingIssueCollab(db))
+    targets.push({ id: issueId, type: "issue" })
+  for (const artifactId of await listPendingArtifactCollab(db))
+    targets.push({ id: artifactId, type: "artifact" })
+  targets.push(...(await listPendingDescriptionCollab(db)))
+  return targets
+}
+
+/** One finalize, in the command that owns the target's text. */
+async function finalizeTarget(
+  db: AppDatabase,
+  target: CollabTarget,
+): Promise<{ events: number; pendingInvalidKey?: string }> {
+  if (target.type === "issue") {
+    const result = await finalizeIssueCollab(db, { issueId: target.id })
+    return {
+      events: result.events,
+      pendingInvalidKey: result.discardedMentions
+        ? TARGET_PENDING_INVALID.issue
+        : undefined,
+    }
+  }
+  if (target.type === "artifact") {
+    const result = await finalizeArtifactCollab(db, { artifactId: target.id })
+    return {
+      events: result.events,
+      pendingInvalidKey: result.discarded
+        ? TARGET_PENDING_INVALID.artifact
+        : undefined,
+    }
+  }
+  const result = await finalizeDescriptionCollab(db, { target })
+  return {
+    events: result.events,
+    pendingInvalidKey: result.discardedPending
+      ? TARGET_PENDING_INVALID[target.type]
+      : undefined,
   }
 }
 
@@ -380,14 +742,14 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     throw new Error("COLLAB_EXTERNAL_POLL_MS must be positive")
   let stopping = false
 
-  async function finalize(issueId: string) {
-    const result = await finalizeIssueCollab(db, { issueId })
-    logger({ type: "finalize", issueId, events: result.events })
-    if (result.discardedMentions)
+  async function finalize(target: CollabTarget) {
+    const result = await finalizeTarget(db, target)
+    logger({ type: "finalize", ...roomRef(target), events: result.events })
+    if (result.pendingInvalidKey)
       logger({
         type: "failure",
-        key: "collab.pendingInvalidMention",
-        issueId,
+        key: result.pendingInvalidKey,
+        ...roomRef(target),
       })
   }
   function closeConnection(
@@ -516,6 +878,108 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     }
     return null
   }
+  /** One checkpoint, in the command that owns this target's text.
+   * Mentions are an issue's own policy (S2): a project, an initiative or an
+   * artifact carries none (the raw format admits no rich structure, and those
+   * descriptions hold no mentions today), so those commands take no inserters
+   * and the room's pending row stays mentionless. An artifact checkpoint also
+   * answers with the hash of the body it wrote: the room's clients read it off
+   * the "stored" receipt as proof of persistence (no text crosses the socket
+   * in the message). */
+  async function checkpointRoom(
+    actor: WorkspaceActor,
+    args: {
+      contributorUserIds: string[]
+      description: string
+      generation: string
+      mentionInserters: Record<string, string>
+      observedDescription: string
+      state: Buffer
+      target: CollabTarget
+    },
+  ): Promise<{
+    bodyMarkdownHash?: string
+    changed: boolean
+    pendingInvalidKey?: string
+  }> {
+    const { target } = args
+    if (target.type === "artifact") {
+      const result = await checkpointArtifactCollab(db, actor, {
+        artifactId: target.id,
+        bodyMarkdown: args.description,
+        contributorUserIds: args.contributorUserIds,
+        generation: args.generation,
+        observedBodyMarkdown: args.observedDescription,
+        state: args.state,
+      })
+      return {
+        bodyMarkdownHash: result.bodyMarkdownHash,
+        changed: result.changed,
+        pendingInvalidKey: result.discarded
+          ? TARGET_PENDING_INVALID.artifact
+          : undefined,
+      }
+    }
+    if (target.type === "issue") {
+      const result = await checkpointIssueCollab(db, actor, {
+        contributorUserIds: args.contributorUserIds,
+        description: args.description,
+        generation: args.generation,
+        issueId: target.id,
+        mentionInserters: args.mentionInserters,
+        observedDescription: args.observedDescription,
+        state: args.state,
+      })
+      return {
+        changed: result.changed,
+        pendingInvalidKey: result.discardedMentions
+          ? TARGET_PENDING_INVALID.issue
+          : undefined,
+      }
+    }
+    const result = await checkpointDescriptionCollab(db, actor, {
+      contributorUserIds: args.contributorUserIds,
+      description: args.description,
+      generation: args.generation,
+      observedDescription: args.observedDescription,
+      state: args.state,
+      target,
+    })
+    return {
+      changed: result.changed,
+      pendingInvalidKey: result.discardedPending
+        ? TARGET_PENDING_INVALID[target.type]
+        : undefined,
+    }
+  }
+  /** The live canonical texts of loaded rooms, keyed by document name, in the
+   * commands that own each kind of room: the two kinds of description and the
+   * artifact bodies. */
+  async function loadedDescriptions(
+    targets: readonly CollabTarget[],
+  ): Promise<Map<string, { description: string; descriptionHash: string }>> {
+    const artifactIds: string[] = []
+    const issueIds: string[] = []
+    const descriptions: DescriptionTarget[] = []
+    for (const target of targets)
+      if (target.type === "issue") issueIds.push(target.id)
+      else if (target.type === "artifact") artifactIds.push(target.id)
+      else descriptions.push(target)
+    const found = new Map<
+      string,
+      { description: string; descriptionHash: string }
+    >()
+    for (const row of await listIssueCollabDescriptions(db, issueIds))
+      found.set(roomKey({ id: row.issueId, type: "issue" }), row)
+    for (const row of await listArtifactCollabBodies(db, artifactIds))
+      found.set(roomKey({ id: row.artifactId, type: "artifact" }), {
+        description: row.bodyMarkdown,
+        descriptionHash: row.bodyMarkdownHash,
+      })
+    for (const row of await listDescriptionCollabDescriptions(db, descriptions))
+      found.set(roomKey({ id: row.targetId, type: row.targetType }), row)
+    return found
+  }
   function clearThrough(room: Room, revision: number) {
     for (const [id, contribution] of room.contributors)
       if (contribution.revision <= revision) room.contributors.delete(id)
@@ -529,11 +993,20 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
   // document), and the mirror applies every server-origin update (external
   // reconciliation, generation writes) so a refused update is always the
   // only divergence, undoable back to the live state.
+  // The shadow is built by the room's own format (a raw room trials raw
+  // rules): the two codecs keep their own structure rules for the root(s)
+  // they admit, and the hub's ceilings stay shared.
+  function buildShadow(document: Document): Y.Doc {
+    const room = rooms.get(document.name)
+    return room && isRawRoom(room)
+      ? rawTextShadow(document)
+      : collabShadow(document)
+  }
   function shadowFor(document: Document): Y.Doc {
     const room = rooms.get(document.name)
     const existing = room?.shadow
     if (existing) return existing
-    const shadow = collabShadow(document)
+    const shadow = buildShadow(document)
     document.on("update", (update: Uint8Array) => {
       // The room's shadow is swapped after every refusal; mirror into the
       // current one so a rebuild never leaves the mirror detached.
@@ -562,7 +1035,7 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     const room = rooms.get(document.name)
     if (!room) return
     const old = room.shadow
-    room.shadow = collabShadow(document)
+    room.shadow = buildShadow(document)
     old?.destroy()
   }
   // The encoded-state cost of one accepted sync update: its payload plus
@@ -612,10 +1085,18 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
           discardRoom(document, state.byteLength)
           return
         }
-        const md = collabStateToMarkdown(state)
-        const description = sameRendererAst(md, room.persisted)
-          ? room.persisted
-          : normalizeIssueDescription(md)
+        // A raw room projects its text identity-preserved and stores it
+        // verbatim (the domain's normalization is its ceiling check); a rich
+        // room keeps the S2 rule of not rewriting the baseline when the AST
+        // round-trip is unchanged.
+        const raw = isRawRoom(room)
+        const md = raw
+          ? rawTextStateToMarkdown(state)
+          : collabStateToMarkdown(state)
+        const description =
+          !raw && sameRendererAst(md, room.persisted)
+            ? room.persisted
+            : TARGET_NORMALIZE[room.target.type](md)
         const contributorUserIds = [...room.contributors.keys()]
         // A prototype-free object: a mention id that is an inherited
         // Object.prototype key (constructor, toString, ...) would resolve to
@@ -625,25 +1106,39 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
         for (const [id, insertion] of room.mentions)
           mentionInserters[id] = insertion.by
         try {
-          const result = await checkpointIssueCollab(db, current.actor, {
+          const result = await checkpointRoom(current.actor, {
             contributorUserIds,
             description,
             generation: room.generation,
-            issueId: room.issueId,
             mentionInserters,
             observedDescription: room.persisted,
             state,
+            target: room.target,
           })
           room.persisted = description
           room.checkpointState = state
           clearThrough(room, revision)
-          if (result.discardedMentions)
+          if (result.pendingInvalidKey)
             logger({
               type: "failure",
-              key: "collab.pendingInvalidMention",
-              issueId: room.issueId,
+              key: result.pendingInvalidKey,
+              ...roomRef(room.target),
             })
-          if (room.storeFailed) {
+          if (raw) {
+            // An artifact checkpoint always acknowledges the write with the
+            // SHA-256 of the body it stored (never the text): a client that
+            // just typed can tell its own body from a receipt that carries an
+            // older checkpoint's or another writer's content, and an exit with
+            // a write guarantee can compare its last text against the receipt.
+            // Descriptions keep the bare post-error form (DJA-515 S2, F3).
+            room.storeFailed = false
+            document.broadcastStateless(
+              JSON.stringify({
+                bodyHash: result.bodyMarkdownHash,
+                type: "stored",
+              }),
+            )
+          } else if (room.storeFailed) {
             room.storeFailed = false
             // The clients saw a checkpoint error from this room and this
             // successful write settles it: acknowledge exactly once. Socket
@@ -654,7 +1149,7 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
           }
           logger({
             type: "checkpoint",
-            issueId: room.issueId,
+            ...roomRef(room.target),
             changed: result.changed,
           })
           return
@@ -675,15 +1170,12 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     } catch (error) {
       let storeFailedKey: string | undefined
       if (error instanceof AppError) {
-        if (
-          error.key === "errors.issue.deleted" ||
-          error.key === "errors.issue.archived"
-        ) {
+        if (TARGET_CLOSED_KEYS[room.target.type].includes(error.key)) {
           room.closed = true
           closeDocument(document, "collab.closed")
           return
         }
-        if (error.key === "errors.issue.descriptionTooLong") {
+        if (error.key === TARGET_TOO_LONG[room.target.type]) {
           room.storeFailed = true
           document.broadcastStateless(
             JSON.stringify({ type: "error", key: error.key }),
@@ -705,8 +1197,8 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
       )
       logger({
         type: "storeFailed",
-        issueId: room.issueId,
         key: storeFailedKey,
+        ...roomRef(room.target),
       })
       throw { reason: "collab.checkpointPending" }
     }
@@ -719,39 +1211,54 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     // The merge returns the reconciled baseline; the next external write must
     // merge from it, or it re-applies the previous write's delta onto the old
     // checkpoint state and duplicates the text.
-    const merged = mergeCollabMarkdown(
-      document,
-      room.checkpointState,
-      description,
-      SERVER_ORIGIN,
-    )
+    const merged = isRawRoom(room)
+      ? mergeRawTextMarkdown(
+          document,
+          room.checkpointState,
+          description,
+          SERVER_ORIGIN,
+        )
+      : mergeCollabMarkdown(
+          document,
+          room.checkpointState,
+          description,
+          SERVER_ORIGIN,
+        )
     if (!merged) {
       room.closed = true
       room.contributors.clear()
       room.mentions.clear()
       logger({
         type: "external",
-        issueId: room.issueId,
         reason: "collab.unsupported",
+        ...roomRef(room.target),
       })
       closeDocument(document, "collab.unsupported")
       return false
     }
     room.checkpointState = merged
     room.persisted = description
-    // The merge moved the live document: rescan the live mention counts
-    // (the merge is already O(document)) and drop the pending authorship of
-    // the ids it emptied.
+    rescanRoomMentions(document, room)
+    room.revision++
+    room.dirty = true
+    scheduleIdle(document, room)
+    return true
+  }
+  /**
+   * The mention bookkeeping every path that moves the live text outside a
+   * client update shares (external reconciliation, the live-room write):
+   * rescan the live counts (the surrounding merge is already O(document))
+   * and drop the pending authorship of the ids the scan emptied. A raw room
+   * holds no mentions to rescan.
+   */
+  function rescanRoomMentions(document: Document, room: Room): void {
+    if (isRawRoom(room)) return
     const counts = room.mentionCounts
     const fresh = collabMentionCounts(document)
     for (const [id, value] of fresh) counts.set(id, value)
     for (const [id] of [...counts]) if (!fresh.has(id)) counts.delete(id)
     for (const [id] of [...room.mentions])
       if ((counts.get(id) ?? 0) <= 0) room.mentions.delete(id)
-    room.revision++
-    room.dirty = true
-    scheduleIdle(document, room)
-    return true
   }
   function scheduleIdle(document: Document, room: Room) {
     if (room.idleTimer) clearTimeout(room.idleTimer)
@@ -766,7 +1273,20 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
           )
             return
           await store(document, room)
-          if (room.revision === revision) await finalize(room.issueId)
+          // The idle timer ends a description session (S2/S3 semantics). An
+          // artifact room must not finalize while its people are still
+          // connected: a finalize records the session's version, so pausing
+          // to think would emit one version and one event per pause, against
+          // the ADR cadence (history at the last exit and at the domain's
+          // ~10-minute checkpoint cadence, which the checkpoint command
+          // itself applies). A room whose last connection already left
+          // finalizes here like any other: that is the last exit.
+          if (
+            room.revision === revision &&
+            (room.target.type !== "artifact" ||
+              document.getConnectionsCount() === 0)
+          )
+            await finalize(room.target)
         })
         .catch(() =>
           logger({ type: "failure", key: "collab.idleFinalizeFailed" }),
@@ -782,7 +1302,7 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     if (room.idleTimer) clearTimeout(room.idleTimer)
     if (room.invalidTimer) clearTimeout(room.invalidTimer)
     clearDocumentPresence(document)
-    logger({ type: "discard", issueId: room.issueId, bytes })
+    logger({ type: "discard", bytes, ...roomRef(room.target) })
     closeDocument(document, "collab.tooLarge")
   }
   const releases = new WeakMap<Connection<CollabContext>, () => void>()
@@ -853,6 +1373,252 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     presenceDestroyBound.add(document)
     document.on("destroy", () => clearDocumentPresence(document))
   }
+  // The live-room read (CIN-89): the option answers only with both the
+  // secret and the authorizer — a missing or empty secret is as good as
+  // absent, and without the domain hook the hub would trust the signature
+  // alone. When disabled, the exact RPC path stays the default 404.
+  const liveRoom = options.liveRoomRpc
+  const liveRoomEnabled =
+    typeof liveRoom?.authorize === "function" &&
+    (typeof liveRoom.secret === "string"
+      ? liveRoom.secret.length > 0
+      : liveRoom.secret instanceof Uint8Array && liveRoom.secret.byteLength > 0)
+  const liveRoomReplay = createLiveRoomReplayGuard()
+  /**
+   * The actor behind a verified envelope: the injected authorizer answers
+   * from the database, and the answer must be the accountable MCP identity
+   * the envelope signed — an `ai_agent` actor whose `credentialId` is the
+   * signed credential and whose `userId`/`workspaceId` match the envelope
+   * (the WebSocket sessions of the room stay human; this identity is the
+   * reader or writer on the other side of the seam). A null, a throw or any
+   * other shape forbids, before any room lookup, so an unauthorized caller
+   * learns nothing about rooms.
+   */
+  async function authorizedLiveRoomActor(
+    request: LiveRoomRpcRequest,
+  ): Promise<WorkspaceActor | null> {
+    if (!liveRoom) return null
+    let actor: WorkspaceActor | null
+    try {
+      actor = await liveRoom.authorize(request)
+    } catch {
+      actor = null
+    }
+    if (!actor) return null
+    if (
+      actor.kind !== "ai_agent" ||
+      actor.credentialId !== request.credentialId ||
+      actor.userId !== request.userId ||
+      actor.workspaceId !== request.workspaceId
+    )
+      return null
+    return actor
+  }
+  /**
+   * The room a verified, authorized request addresses: this process must
+   * hold it open under a session, its target must be the signed one, and
+   * its workspace (the one its first session opened under) must be the
+   * actor's. Any miss is the one absent state: no content, no identity.
+   */
+  function liveRoomRoom(
+    request: LiveRoomRpcRequest,
+    actor: WorkspaceActor,
+  ): { document: Document; room: Room } | null {
+    const name = roomKey({ id: request.target.id, type: request.target.kind })
+    const room = rooms.get(name)
+    const document = server.hocuspocus.documents.get(name)
+    if (
+      !room ||
+      room.closed ||
+      !document ||
+      document.getConnections().length === 0 ||
+      room.target.type !== request.target.kind ||
+      room.target.id !== request.target.id ||
+      room.contexts.values().next().value?.workspaceId !== actor.workspaceId
+    )
+      // Closed, detached or another workspace: for this actor that room is
+      // simply not loaded here — one absent state, no content, no identity.
+      return null
+    return { document, room }
+  }
+  /**
+   * The write behind a verified envelope, once a write hook exists: the
+   * same actor and target resolution as the read, then the whole
+   * base-compare → commit → publish step under the same `saveMutex` that
+   * `beforeHandleMessage` and the checkpoint paths use, so a live-room write
+   * never interleaves with a client update, a checkpoint or a lifecycle
+   * effect. Inside the mutex the envelope's validity is re-decided (one that
+   * lapsed while it queued answers expired, not an absence), the room's
+   * identity is reconfirmed and the live canonical text is compared to the
+   * envelope's base: a stale base or a payload the room's codec cannot
+   * represent (or that pushes the state past the ceiling) refuses with the
+   * room and the database untouched. The delta is prepared on a copy seeded
+   * with the room's live state — the base the proposal was written against,
+   * so text it already carries is never added a second time — reconciled in
+   * place by the room's own codec routine; the domain hook — which receives
+   * the SHA-256 of the room's persisted text for its own CAS and the
+   * normalized request with its metadata untouched — must confirm before
+   * anything reaches the document, and the prepared state becomes the room's
+   * checkpoint. After a commit the delta publishes with
+   * `SERVER_ORIGIN` (the room keeps its generation and presence), the
+   * checkpoint baseline advances to the merged state and the persisted text
+   * to the agent's body, and human contributions stay for the normal
+   * checkpoint/finalization: a later store or exit snapshot carries the
+   * agent's body as its base. Once the callback committed, no room-lifecycle
+   * effect can turn the answer into an absence — every close or unload path
+   * waits on this mutex and finds the write already applied and dirty.
+   */
+  async function handleLiveRoomWrite(
+    request: Extract<LiveRoomRpcRequest, { action: "write" }>,
+  ): Promise<LiveRoomRpcOutcome<LiveRoomOutput>> {
+    const write = liveRoom?.write
+    if (!write) return { output: { kind: "unsupported-action" }, status: "ok" }
+    const actor = await authorizedLiveRoomActor(request)
+    if (!actor) return { output: { kind: "forbidden" }, status: "ok" }
+    const expired = { output: { kind: "expired" }, status: "ok" } as const
+    if (request.expiresAtMs <= Date.now()) return expired
+    const found = liveRoomRoom(request, actor)
+    if (!found) return { status: "room-absent" }
+    const { document, room } = found
+    try {
+      return await document.saveMutex.runExclusive(
+        async (): Promise<LiveRoomRpcOutcome<LiveRoomOutput>> => {
+          // An expired request cannot authorize a canonical fallback, even if
+          // the room closed while this request waited for the lock.
+          if (request.expiresAtMs <= Date.now()) return expired
+          // The credential or membership may have changed while queued.
+          const currentActor = await authorizedLiveRoomActor(request)
+          if (!currentActor)
+            return { output: { kind: "forbidden" }, status: "ok" }
+          if (request.expiresAtMs <= Date.now()) return expired
+          // Reconfirm the room's identity now that the mutex is held: a
+          // close that raced the resolution is an absence, never a half-write.
+          if (
+            rooms.get(document.name) !== room ||
+            room.closed ||
+            document.getConnections().length === 0
+          )
+            return { status: "room-absent" }
+          const liveState = Y.encodeStateAsUpdate(document)
+          const liveText = TARGET_NORMALIZE[room.target.type](
+            isRawRoom(room)
+              ? rawTextStateToMarkdown(liveState)
+              : collabStateToMarkdown(liveState),
+          )
+          // The base must name the room's live text in the target's canonical
+          // format — the exact bytes the signed read returned.
+          if ((await contentHash(liveText)) !== request.baseHash)
+            throw liveRoomConflictError(room.target.type)
+          // The domain's own normalization first: its ceilings refuse with
+          // the domain's error before the codec or the database is touched.
+          const description = TARGET_NORMALIZE[room.target.type](
+            request.content,
+          )
+          // Validate and prepare the delta on a copy seeded with the room's
+          // live state — the base the signed read returned and the proposal
+          // was written against. The codec root is set on the copy first
+          // (raw rooms need their text root materialized), then the room's
+          // own in-place reconcile applies the snapshot: text the proposal
+          // already carries (a human marker the agent read live) is never
+          // added a second time, and a payload the codec cannot represent, or
+          // one that pushes the prepared state past the ceiling, ends here
+          // without a byte moved anywhere.
+          const derived = new Y.Doc()
+          try {
+            if (isRawRoom(room)) prepareRawTextRoom(derived)
+            Y.applyUpdate(derived, liveState)
+            const before = Y.encodeStateVector(derived)
+            const reconciled = isRawRoom(room)
+              ? reconcileRawTextMarkdown(derived, description, SERVER_ORIGIN)
+              : reconcileCollabMarkdown(derived, description, SERVER_ORIGIN)
+            if (!reconciled)
+              // The room cannot carry this payload: the target's conflict
+              // answer, no effect.
+              throw liveRoomConflictError(room.target.type)
+            const prepared = Y.encodeStateAsUpdate(derived)
+            if (prepared.byteLength > COLLAB_MAX_STATE_BYTES)
+              throw new ValidationError(TARGET_TOO_LONG[room.target.type])
+            // The command compares the persisted base and receives the same
+            // content we prepared in the room. Nothing has been published.
+            const canonicalHash = await contentHash(room.persisted)
+            if (request.expiresAtMs <= Date.now()) return expired
+            const normalizedRequest =
+              request.content === description
+                ? request
+                : Object.freeze({ ...request, content: description })
+            const result = await write({
+              actor: currentActor,
+              canonicalHash,
+              request: normalizedRequest,
+            })
+            // Confirmed: publish inside this same mutex hold.
+            Y.applyUpdate(
+              document,
+              Y.encodeStateAsUpdate(derived, before),
+              SERVER_ORIGIN,
+            )
+            room.checkpointState = prepared
+            room.persisted = description
+            rescanRoomMentions(document, room)
+            room.revision++
+            room.dirty = true
+            scheduleIdle(document, room)
+            return { output: { kind: "write", result }, status: "ok" }
+          } finally {
+            derived.destroy()
+          }
+        },
+      )
+    } catch (error) {
+      // A business refusal (hub's own conflict, the domain's stale CAS, a
+      // validation) answers typed with the class's status; any other error
+      // is the contract's transport failure, without a message. Neither
+      // touched the CRDT, and neither is a room absence.
+      if (error instanceof AppError)
+        return {
+          output: {
+            code: error.code,
+            key: error.key,
+            kind: "error",
+            status: error.status,
+          },
+          status: "ok",
+        }
+      throw error
+    }
+  }
+  /**
+   * The route behind a verified envelope: reads answer the live text; a
+   * write runs only with the injected write hook — without it the action
+   * keeps the unsupported-action refusal, since a verified envelope alone
+   * authorizes nothing.
+   */
+  async function handleLiveRoomRead(
+    request: LiveRoomRpcRequest,
+  ): Promise<LiveRoomRpcOutcome<LiveRoomOutput>> {
+    if (request.action === "write") {
+      if (!liveRoom?.write)
+        return { output: { kind: "unsupported-action" }, status: "ok" }
+      return handleLiveRoomWrite(request)
+    }
+    const actor = await authorizedLiveRoomActor(request)
+    if (!actor) return { output: { kind: "forbidden" }, status: "ok" }
+    const found = liveRoomRoom(request, actor)
+    if (!found) return { status: "room-absent" }
+    const state = Buffer.from(Y.encodeStateAsUpdate(found.document))
+    const markdown = isRawRoom(found.room)
+      ? rawTextStateToMarkdown(state)
+      : collabStateToMarkdown(state)
+    const content = TARGET_NORMALIZE[found.room.target.type](markdown)
+    return {
+      output: {
+        content,
+        contentHash: await contentHash(content),
+        kind: "read",
+      },
+      status: "ok",
+    }
+  }
   const server = new Server<CollabContext>({
     websocketOptions: { maxPayload: COLLAB_MAX_PAYLOAD_BYTES },
     address: options.host ?? "127.0.0.1",
@@ -862,6 +1628,25 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     debounce: options.storeDebounceMs ?? 2000,
     maxDebounce: options.storeMaxDebounceMs ?? 10_000,
     async onRequest({ request, response }) {
+      if (
+        liveRoomEnabled &&
+        liveRoom &&
+        request.method === "POST" &&
+        request.url === LIVE_ROOM_RPC_PATH
+      ) {
+        respondLiveRoom(
+          response,
+          await executeLiveRoomRpc(liveRoomWebRequest(request), {
+            handler: handleLiveRoomRead,
+            nowMs: () => Date.now(),
+            replay: liveRoomReplay,
+            secret: liveRoom.secret,
+          }),
+        )
+        // The response is written; `throw null` is how this listener tells
+        // Hocuspocus not to answer again (its handler swallows a null).
+        throw null
+      }
       const health =
         request.method === "GET" && request.url === "/collab/health"
       response.writeHead(health ? 200 : 404, { "Content-Type": "text/plain" })
@@ -909,14 +1694,20 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
         const authenticated = await access.authorize(documentName, identity)
         context = authenticated.context
         connectionConfig.readOnly = authenticated.opened.readOnly
+        // A room that does not exist yet must be seedable by its own format
+        // (ADR 0006 decision 6): a rich description that would not survive
+        // the editor round-trip, or an artifact body this format cannot hold
+        // byte-identical, opens in the normal editor instead.
+        const raw = context.target.type === "artifact"
         if (
           !instance.documents.has(documentName) &&
           (!authenticated.opened.cache ||
-            !validCollabCache(
-              authenticated.opened.cache.state,
-              authenticated.opened.cache.generation,
-            )) &&
-          !markdownToCollabState(authenticated.opened.description).ok
+            !roomCacheValid(raw, authenticated.opened.cache)) &&
+          !(
+            raw
+              ? markdownToRawTextState(authenticated.opened.description)
+              : markdownToCollabState(authenticated.opened.description)
+          ).ok
         )
           throw { reason: "collab.unsupported" }
         transport.admitDocument(requestHeaders, documentName)
@@ -937,10 +1728,10 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     async onLoadDocument({ context, document, documentName }) {
       try {
         const { opened } = await access.revalidate(context)
-        if (opened.pendingFinalize) await finalize(opened.issueId)
+        if (opened.pendingFinalize) await finalize(opened.target)
+        const raw = opened.target.type === "artifact"
         const cache =
-          opened.cache &&
-          validCollabCache(opened.cache.state, opened.cache.generation)
+          opened.cache && roomCacheValid(raw, opened.cache)
             ? opened.cache
             : null
         // A cached state that decodes and applies fine but is invalid as a
@@ -951,12 +1742,21 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
           logger({
             type: "failure",
             key: "collab.cacheInvalid",
-            issueId: opened.issueId,
+            ...roomRef(opened.target),
           })
-        const seed = cache ?? markdownToCollabState(opened.description)
+        const seed = cache
+          ? cache
+          : raw
+            ? markdownToRawTextState(opened.description)
+            : markdownToCollabState(opened.description)
         if ("ok" in seed && !seed.ok) throw { reason: "collab.unsupported" }
         const generation = "generation" in seed ? seed.generation : randomUUID()
         const update = "state" in seed ? seed.state : seed.update
+        // A raw seed applied to a document whose roots were never prepared
+        // decodes `markdown` as a bare AbstractType the projection cannot
+        // read; the codec prepares the room's two roots first (S2's shadow
+        // follows the same rule for `default`).
+        if (raw) prepareRawTextRoom(document)
         Y.applyUpdate(document, update, SERVER_ORIGIN)
         if (document.getMap("cinzel").get("generation") !== generation)
           document.getMap("cinzel").set("generation", generation)
@@ -967,11 +1767,13 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
           contributors: new Map(),
           dirty: !cache && !opened.readOnly,
           generation,
-          issueId: opened.issueId,
           mentions: new Map(),
-          mentionCounts: collabMentionCounts(document),
+          // The raw format holds no mentions; the rich room seeds its live
+          // counts from the document, as since S2.
+          mentionCounts: raw ? new Map() : collabMentionCounts(document),
           persisted: opened.description,
           revision: 0,
+          target: opened.target,
         })
       } catch (error) {
         throw { reason: refusalReason(error) }
@@ -1068,9 +1870,19 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
         rebuildShadow(document)
       }
       const shadow = shadowFor(document)
-      let verdict: ReturnType<typeof inspectShadowUpdate>
+      // The room's format decides which codec's guards read this update; the
+      // two verdict shapes share the refusal reasons, and only the rich one
+      // carries a mention delta (the raw format has no mentions).
+      const raw = room !== undefined && isRawRoom(room)
+      let verdict: {
+        allowed: boolean
+        mentions?: Map<string, number>
+        reason?: string
+      }
       try {
-        verdict = inspectShadowUpdate(shadow, payload)
+        verdict = raw
+          ? inspectRawTextShadowUpdate(shadow, payload)
+          : inspectShadowUpdate(shadow, payload)
       } catch {
         verdict = { allowed: false, reason: "invalid" }
       }
@@ -1091,7 +1903,8 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
       }
       // The shadow now carries the post-update state: record the mention
       // delta the trial read off the shadow so onChange can attribute the
-      // absent-to-present transitions without a full-document scan.
+      // absent-to-present transitions without a full-document scan. A raw
+      // trial reads no mentions; its delta is the empty map.
       pendingMentions.set(connection, verdict.mentions ?? new Map())
       if (!room) return
       // State ceiling: the estimate is the last exact measure plus the
@@ -1295,7 +2108,7 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
               /* Keep the last durable checkpoint. */
             }
             try {
-              await finalize(room.issueId)
+              await finalize(room.target)
             } catch {
               logger({ type: "failure", key: "collab.finalizeFailed" })
             } finally {
@@ -1333,6 +2146,14 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
         context,
         revision: room.revision,
       })
+      if (isRawRoom(room)) {
+        // A raw room has no mentions to attribute (its format admits no
+        // structure the count scan reads): the contribution above is the
+        // whole bookkeeping, and the domain credits the checkpoint's author.
+        pendingMentions.delete(connection)
+        scheduleIdle(document, room)
+        return
+      }
       let transitioned: ReadonlyMap<string, number>
       const delta = pendingMentions.get(connection) ?? null
       pendingMentions.delete(connection)
@@ -1416,7 +2237,7 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
         if (room.invalidTimer) clearTimeout(room.invalidTimer)
         if (rooms.get(documentName) === room) rooms.delete(documentName)
         try {
-          await finalize(room.issueId)
+          await finalize(room.target)
         } catch {
           // Pending effects remain durable for the next startup sweep.
           logger({ type: "failure", key: "collab.finalizeFailed" })
@@ -1463,14 +2284,12 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
       },
     )
     void (async () => {
-      const rows = await listIssueCollabDescriptions(
-        db,
-        loaded.map(({ room }) => room.issueId),
+      const descriptions = await loadedDescriptions(
+        loaded.map(({ room }) => room.target),
       )
       if (stopping) return
-      const descriptions = new Map(rows.map((row) => [row.issueId, row]))
       for (const { document, room, observed } of loaded) {
-        const row = descriptions.get(room.issueId)
+        const row = descriptions.get(roomKey(room.target))
         if (!row || row.descriptionHash === (await contentHash(observed)))
           continue
         await document.saveMutex.runExclusive(() => {
@@ -1545,7 +2364,7 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
     void Promise.all(
       connections.map(async ({ document, connection }) => {
         let current: Awaited<ReturnType<typeof access.revalidate>>
-        let opened: OpenIssueCollabResult
+        let opened: OpenCollabResult
         try {
           current = await checkAccess.check(
             () => access.revalidate(connection.context),
@@ -1631,12 +2450,12 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
                 room.dirty = false
                 logger({
                   type: "discard",
-                  issueId: room.issueId,
+                  ...roomRef(room.target),
                   bytes: Y.encodeStateAsUpdate(document).byteLength,
                 })
               }
               try {
-                await finalize(room.issueId)
+                await finalize(room.target)
               } catch {
                 failed = true
                 logger({ type: "failure", key: "collab.finalizeFailed" })
