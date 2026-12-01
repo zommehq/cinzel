@@ -134,6 +134,16 @@ function draftProposal(request: FakeRequest, prompt: string) {
   const trimmed = prompt.trimStart()
   const issue = trimmed.startsWith("issue:")
   const intake = trimmed.startsWith("intake:")
+  const weekly = trimmed.startsWith("weekly:")
+  if (weekly) {
+    return {
+      name: "propose_weekly_update",
+      argumentsValue: {
+        body: "Resumo semanal para revisão.",
+        health: "on_track",
+      },
+    }
+  }
   const source = issue
     ? trimmed.slice(6).trimStart()
     : intake

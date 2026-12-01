@@ -45,6 +45,7 @@ import {
   useLivePage,
 } from "@/components/app/use-live-page"
 import { VirtualList } from "@/components/app/virtual-list"
+import { WeeklyProjectUpdatePanel } from "@/components/app/weekly-project-update"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Chip, ChipLabel } from "@/components/ui/chip"
@@ -87,7 +88,7 @@ import {
   projectStatuses,
   statusKey as projectStatusKey,
 } from "@/lib/project-fields"
-import { canAdministerWorkspace } from "@/lib/roles"
+import { canAdministerWorkspace, canWriteWorkspace } from "@/lib/roles"
 import { cn } from "@/lib/utils"
 import { isRecordNotFoundError } from "@/lib/workspace-redirect"
 import {
@@ -104,6 +105,7 @@ import {
   listProjectIssuesFn,
   listProjectUpdatesFn,
   locateRecordInOtherWorkspacesFn,
+  pendingWeeklyProjectUpdateFn,
   projectProgressSeriesFn,
   restoreProjectFn,
   setIssueProjectFn,
@@ -204,6 +206,7 @@ export const Route = createFileRoute("/_app/projects/$projectId")({
       progressSeries,
       activity,
       artifacts,
+      pendingWeekly,
     ] = await Promise.all([
       listProjectIssuesFn({ data: { projectId: params.projectId } }),
       listIssuesFn({ data: {} }),
@@ -238,6 +241,7 @@ export const Route = createFileRoute("/_app/projects/$projectId")({
           }),
       listProjectActivityFn({ data: { projectId: params.projectId } }),
       listArtifactsFn({ data: { limit: 50, projectId: params.projectId } }),
+      pendingWeeklyProjectUpdateFn({ data: { projectId: params.projectId } }),
     ])
     // The initiative list does not carry project ids. A project belongs to
     // at most one initiative, so the detail that includes this project is it.
@@ -259,6 +263,7 @@ export const Route = createFileRoute("/_app/projects/$projectId")({
       linkedIssues,
       members,
       milestones,
+      pendingWeekly,
       progressSeries,
       project,
       updates,
@@ -621,6 +626,12 @@ function ProjectDetailPage() {
   // Closed projects take no updates (`postProjectUpdate` refuses them too),
   // and neither does a trashed one.
   const updatesClosed = isClosedProjectStatus(project.status) || trashed
+  // Generation is a workspace write: a viewer reads the pending banner but
+  // gets no generate button (the command refuses the write anyway).
+  const canGenerateWeekly =
+    context.shell.authenticated && !context.shell.needsWorkspace
+      ? canWriteWorkspace(context.shell.role)
+      : false
 
   /**
    * Queued write; resolves to whether this save succeeded (the pickers keep
@@ -1478,6 +1489,13 @@ function ProjectDetailPage() {
                   <h2 className="text-sm font-medium">
                     {t("project.updates")} ({data.updates.length})
                   </h2>
+                </div>
+                <div className="mb-3">
+                  <WeeklyProjectUpdatePanel
+                    canGenerate={canGenerateWeekly && !updatesClosed}
+                    pending={data.pendingWeekly}
+                    projectId={project.id}
+                  />
                 </div>
                 <ProjectUpdateFeed updates={data.updates} />
               </section>

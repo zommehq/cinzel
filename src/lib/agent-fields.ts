@@ -28,6 +28,7 @@ export const AGENT_DRAFT_KINDS = [
   "artifact.update",
   "intake.create",
   "issue.create",
+  "project.update",
 ] as const
 
 export const AGENT_DRAFT_STATUSES = [

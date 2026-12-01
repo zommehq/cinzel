@@ -95,7 +95,7 @@ Out of scope unless re-scoped: billing, SSO/SAML/SCIM, an advanced custom permis
 ## MCP server
 
 - Every tool of the Cinzel MCP (`src/server/mcp/tools/*.ts`) documents what it returns, when to use it, where its input ids come from and the errors it returns; every input property, at any depth, carries a `.describe()` with its format, source, default and limits. Every claim must match the command in `src/server/commands/*`. `src/server/mcp-catalog.test.ts` enforces it on the published `tools/list`, and `SERVER_INSTRUCTIONS` in `src/server/mcp-server.ts` holds what applies to every tool.
-- A new tool is mapped to exactly one toolset in `src/server/mcp/toolsets.ts` and in `docs/developers/09-mcp-toolsets.adoc`, and added to the fixed lists in `tests/e2e/mcp-smoke.e2e.test.ts`, `tests/e2e/edger-smoke.e2e.test.ts` and the `mcp-http`, `mcp-server` and `mcp-tools` unit tests.
+- A new tool is mapped to exactly one toolset in `src/lib/mcp-toolsets.ts` and in `docs/developers/09-mcp-toolsets.adoc`, and added to the fixed lists in `tests/e2e/mcp-smoke.e2e.test.ts`, `tests/e2e/edger-smoke.e2e.test.ts` and the `mcp-http`, `mcp-server` and `mcp-tools` unit tests.
 - The versioned `.mcp.json` lists only public development servers (`playwright`, `cloudflare-docs`, `bun`). Never put a token in an MCP config file; interpolate an environment variable.
 
 ## Engineering method

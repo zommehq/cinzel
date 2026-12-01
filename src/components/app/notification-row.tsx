@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router"
 import { IconButton } from "@/components/app/icon-button"
 import { AgentBadge, MemberAvatar } from "@/components/app/member-identity"
+import { activityActorLabel } from "@/lib/activity-actor-label"
 import type { Translate } from "@/lib/i18n/dictionary"
 import { activityKey } from "@/lib/issue-fields"
 import { cn } from "@/lib/utils"
@@ -91,9 +92,25 @@ export function notificationSummary(
       return t("notification.projectUpdate", {
         project: item.project?.name ?? "",
       })
+    case "project.update_overdue":
+      return t("notification.projectUpdateOverdue", {
+        project: item.project?.name ?? "",
+      })
     default:
       return t(activityKey(item.event.type))
   }
+}
+
+/**
+ * Whose name the row starts with: "Cinzel" for system notices, else the
+ * actor. The rule is the shared `activityActorLabel`, so the row, the detail
+ * pane and the activity feeds never read the same event differently.
+ */
+export function notificationActorLabel(
+  item: NotificationItem,
+  t: Translate,
+): string {
+  return activityActorLabel(item.event.type, item.actor?.name, t)
 }
 
 function assigneeOf(payload: string): string {
@@ -226,11 +243,11 @@ export function NotificationRow({
                 <MemberAvatar
                   member={{
                     ...item.actor,
-                    name: item.actor?.name || t("inbox.someone"),
+                    name: notificationActorLabel(item, t),
                   }}
                   size="xs"
                 />
-                {item.actor?.name || t("inbox.someone")}
+                {notificationActorLabel(item, t)}
                 <AgentBadge member={item.actor} />
               </span>{" "}
               {notificationSummary(item, t, currentUserId)}

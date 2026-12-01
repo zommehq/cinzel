@@ -175,6 +175,16 @@ test("attachment blob options stay out of secret env and GC runs hourly", () => 
   )
 })
 
+// CIN-133: the pending-decision scan must be scheduled, or the overdue
+// project-update reminders never reach the queue. It is the hourly POST to
+// the internal scan route, alongside the attachment GC.
+test("the pending-decision scan runs hourly on the internal route", () => {
+  const worker = read("edger/manifest.yaml")
+  expect(worker).toContain(
+    '  - schedule: "@every 1h"\n    path: /_internal/pending-decisions/scan\n    method: POST',
+  )
+})
+
 // Mutation captured: the versioned allowNet carries the maintainers' own database
 // and attachment hosts, and edger:install never rewrites allowNet. A self-hosting
 // guide that stops telling the hoster to replace them leaves the hoster's worker

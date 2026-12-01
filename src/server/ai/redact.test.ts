@@ -343,6 +343,94 @@ describe("diagnostic argument sanitizer", () => {
   })
 })
 
+describe("stream release at the end of the stream", () => {
+  const KEY = "opaque-gateway-key-12345"
+
+  test("a clean end releases ordinary text ending in a short key prefix", () => {
+    // The innocent-suffix regression: a legitimate tail that is also a key
+    // prefix shorter than a sensitive fragment (five characters) must go out
+    // as the text it is, not as `[redacted]`.
+    for (const suffix of ["stop", "opa", "opaq"]) {
+      const redactor = createAiSecretStreamRedactor([KEY])
+      const text = `the plan is set ${suffix}`
+      const emitted = redactor.push(text) + redactor.flushAtCleanEnd()
+      expect(emitted).toBe(text)
+      expect(emitted).not.toContain("[redacted]")
+    }
+  })
+
+  test("a clean end keeps a five-character or longer key prefix redacted", () => {
+    for (const suffix of ["opaqu", "opaque", "opaque-gate"]) {
+      const redactor = createAiSecretStreamRedactor([KEY])
+      const emitted =
+        redactor.push(`the plan is set ${suffix}`) + redactor.flushAtCleanEnd()
+      expect(emitted).toBe("the plan is set [redacted]")
+    }
+  })
+
+  test("a clean end redacts a whole key that lands on the tail", () => {
+    const redactor = createAiSecretStreamRedactor([KEY])
+    const emitted =
+      redactor.push(`the plan is ${KEY}`) + redactor.flushAtCleanEnd()
+    expect(emitted).toBe("the plan is [redacted]")
+  })
+
+  test("masks every configured key when two keys share an initial prefix", () => {
+    const keys = ["fixture-long-key-value", "final-key"]
+    for (const key of keys) {
+      const clean = createAiSecretStreamRedactor(keys)
+      const interrupted = createAiSecretStreamRedactor(keys)
+      expect(clean.push(`answer ${key}`) + clean.flushAtCleanEnd()).toBe(
+        "answer [redacted]",
+      )
+      expect(interrupted.push(`answer ${key}`) + interrupted.flush()).toBe(
+        "answer [redacted]",
+      )
+    }
+  })
+
+  test("masks the entire span of overlapping configured keys", () => {
+    const redactor = createAiSecretStreamRedactor([
+      "fixture-one-shared",
+      "shared-fixture-two",
+    ])
+    const output =
+      redactor.push("answer fixture-one-shared-fixture-two") +
+      redactor.flushAtCleanEnd()
+    expect(output).toBe("answer [redacted]")
+  })
+
+  test("the conservative flush keeps masking every key-prefix run", () => {
+    // Error and cancel paths keep the conservative release: even a two-
+    // character run that an ordinary sentence would explain stays masked,
+    // because a stream that did not end cleanly may have cut the key there.
+    const redactor = createAiSecretStreamRedactor([KEY])
+    const emitted = redactor.push("the plan is set stop") + redactor.flush()
+    expect(emitted).toBe("the plan is set st[redacted]")
+  })
+
+  test("a boundary keeps the prefix in the state and a clean end releases it", () => {
+    const redactor = createAiSecretStreamRedactor([KEY])
+    expect(redactor.push("the plan is set op")).toBe("")
+    expect(redactor.flushForBoundary()).toBe("the plan is set ")
+    expect(redactor.hasPending()).toBe(true)
+    // The stream ends cleanly with the run still under the sensitive size:
+    // the kept tail is ordinary text again.
+    expect(redactor.flushAtCleanEnd()).toBe("op")
+  })
+
+  test("a continuation of the same stream resolves a kept prefix as redacted", () => {
+    const redactor = createAiSecretStreamRedactor([KEY])
+    expect(redactor.push("the plan is set op")).toBe("")
+    const boundary = redactor.flushForBoundary()
+    const rest =
+      redactor.push("aque-gateway-key-12345!") + redactor.flushAtCleanEnd()
+    const clientText = boundary + rest
+    expect(clientText).toBe("the plan is set [redacted]!")
+    expect(clientText).not.toContain(KEY.slice(0, 5))
+  })
+})
+
 describe("split-key tail regressions", () => {
   const KEY = "opaque-gateway-key-12345"
   const OTHER = "legacy-secret-value-999"

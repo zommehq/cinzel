@@ -36,6 +36,7 @@ import { AgentsSettingsSection } from "./agents"
 import { ApiKeysSettingsSection } from "./api-keys"
 import { SettingsDismissGuardProvider } from "./dismiss-guard"
 import { LabelsSettingsSection } from "./labels"
+import { McpSettingsSection } from "./mcp-setup"
 import { MembersSettingsSection } from "./members"
 import { SettingsLink, useSettingsNavigation } from "./navigation"
 import { NotificationsSettings } from "./notifications"
@@ -68,6 +69,8 @@ function SectionContent(props: { section: SettingsSection; skill?: string }) {
       return <TeamsSettings />
     case "agents":
       return <AgentsSettingsSection />
+    case "mcp":
+      return <McpSettingsSection />
     case "members":
       return <MembersSettingsSection />
     case "webhooks":
@@ -176,7 +179,7 @@ export function SettingsDialog() {
               >
                 <SelectTrigger
                   aria-label={t("settings.nav.section")}
-                  className="w-full"
+                  className="w-full bg-muted text-foreground transition-none dark:bg-muted dark:hover:bg-accent"
                 >
                   <SelectValue />
                 </SelectTrigger>

@@ -19,7 +19,7 @@ Uma linha por camada, com onde ela roda depois do travessão.
 - migration: `bunx vitest run scripts/migrate-libsql.test.ts` — CI `checks`; ensaio em dump, só na release com migration
 - manifests: `bunx vitest run scripts/cinzel-manifests.test.ts scripts/collab-manifests.test.ts scripts/edger-ingressroute.test.ts` — CI `checks`
 - property: `bun --no-env-file run test:property --maxWorkers=1` — CI `checks`, também dentro de `bun run test`
-- audit: `bun --no-env-file run audit:deps` — CI `dependency-audit`, em PR e push para main; não bloqueia o workflow
+- audit: `bun --no-env-file run audit:deps` — CI `dependency-audit`, só em PR; não bloqueia o workflow
 - edger-smoke: manual: job `edger-smoke` do CI em PR, com `bun run test:e2e:edger`; o checkout local não tem o binário EdgeR
 - security: manual: revisão especializada no PR, em mudança de autenticação, permissão, segredo ou entrada não confiável
 - visual: n/a: o contrato do `DESIGN.md` é verificado por `lint:design` e por medições nos e2e, como `tests/e2e/icon-sizes.e2e.test.ts`; o que depende de olho fica na seção 3

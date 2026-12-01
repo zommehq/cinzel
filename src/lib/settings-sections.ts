@@ -17,6 +17,7 @@ export const SETTINGS_SECTIONS = [
   "teams",
   "members",
   "agents",
+  "mcp",
   "webhooks",
 ] as const
 

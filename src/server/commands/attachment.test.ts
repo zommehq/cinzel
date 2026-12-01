@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { and, eq, sql } from "drizzle-orm"
-import { afterAll, describe, expect, test } from "vitest"
+import { afterAll, describe, expect, test, vi } from "vitest"
 import {
   ATTACHMENT_CHUNK_BYTES,
   ATTACHMENT_MAX_BYTES,
@@ -11,6 +11,7 @@ import {
   attachmentChunkCount,
   attachmentChunkSize,
 } from "@/lib/attachment-fields"
+import { expireAbandonedUploads } from "@/server/blob/gc"
 import { activityEvent, attachment, attachmentChunk } from "@/server/db/schema"
 import {
   beforeFirstBatch,
@@ -1309,4 +1310,207 @@ describe("attachment 64 MiB incremental verification (oracle: Python hashlib)", 
     expect(page.items).toHaveLength(1)
     expect(page.items[0]?.sha256).toBe(ORACLE_64MIB_BYTE_7)
   }, 180_000)
+})
+
+const DAY_MS = 24 * 60 * 60 * 1000
+
+describe("expiração de uploads abandonados (modo banco)", () => {
+  async function rowTimes(db: Db, id: string) {
+    const [row] = await db
+      .select({
+        createdAt: attachment.createdAt,
+        updatedAt: attachment.updatedAt,
+      })
+      .from(attachment)
+      .where(eq(attachment.id, id))
+    return {
+      createdAt: row.createdAt.getTime(),
+      updatedAt: row.updatedAt.getTime(),
+    }
+  }
+
+  test("o put renova o marcador; reenvio igual, conflito e recusa não renovam e relógio atrasado não o atrasa", async () => {
+    const start = new Date("2026-10-01T00:00:00.000Z")
+    vi.useFakeTimers({ now: start, toFake: ["Date"] })
+    try {
+      const { db, owner } = await setupWorkspace()
+      const target = await makeIssue(db, owner.actor, owner.teamId)
+      const byteSize = ATTACHMENT_CHUNK_BYTES + 1
+      const full = new Uint8Array(ATTACHMENT_CHUNK_BYTES).fill(1)
+      const tail = new Uint8Array(attachmentChunkSize(byteSize, 1)).fill(2)
+      const detail = await beginAttachment(db, owner.actor, {
+        byteSize,
+        filename: "marcador.bin",
+        mediaType: "application/octet-stream",
+        sha256: hashOf(full, tail),
+        target,
+      })
+      expect(await rowTimes(db, detail.id)).toEqual({
+        createdAt: start.getTime(),
+        updatedAt: start.getTime(),
+      })
+
+      // An accepted write moves the marker to its own instant, not to creation.
+      vi.setSystemTime(new Date(start.getTime() + 5 * 60 * 60 * 1000))
+      await putAttachmentChunk(db, owner.actor, {
+        attachmentId: detail.id,
+        index: 0,
+        data: full,
+      })
+      expect(await rowTimes(db, detail.id)).toEqual({
+        createdAt: start.getTime(),
+        updatedAt: start.getTime() + 5 * 60 * 60 * 1000,
+      })
+
+      // An identical resend stays a no-op for the marker.
+      vi.setSystemTime(new Date(start.getTime() + 6 * 60 * 60 * 1000))
+      await putAttachmentChunk(db, owner.actor, {
+        attachmentId: detail.id,
+        index: 0,
+        data: full,
+      })
+      expect((await rowTimes(db, detail.id)).updatedAt).toBe(
+        start.getTime() + 5 * 60 * 60 * 1000,
+      )
+
+      // Conflicting bytes are refused without protecting the row.
+      vi.setSystemTime(new Date(start.getTime() + 7 * 60 * 60 * 1000))
+      await expect(
+        putAttachmentChunk(db, owner.actor, {
+          attachmentId: detail.id,
+          index: 0,
+          data: new Uint8Array(ATTACHMENT_CHUNK_BYTES).fill(9),
+        }),
+      ).rejects.toMatchObject({ code: "CONFLICT" })
+      expect((await rowTimes(db, detail.id)).updatedAt).toBe(
+        start.getTime() + 5 * 60 * 60 * 1000,
+      )
+
+      // An out-of-range index is refused without protecting the row either.
+      vi.setSystemTime(new Date(start.getTime() + 8 * 60 * 60 * 1000))
+      await expect(
+        putAttachmentChunk(db, owner.actor, {
+          attachmentId: detail.id,
+          index: 2,
+          data: new Uint8Array(1),
+        }),
+      ).rejects.toMatchObject({ code: "VALIDATION" })
+      expect((await rowTimes(db, detail.id)).updatedAt).toBe(
+        start.getTime() + 5 * 60 * 60 * 1000,
+      )
+
+      // A late clock stores its chunk but never moves the marker back, and
+      // the detail reports the marker, not the write instant.
+      vi.setSystemTime(new Date(start.getTime() + 2 * 60 * 60 * 1000))
+      const skewed = await putAttachmentChunk(db, owner.actor, {
+        attachmentId: detail.id,
+        index: 1,
+        data: tail,
+      })
+      expect(skewed.updatedAt.getTime()).toBe(
+        start.getTime() + 5 * 60 * 60 * 1000,
+      )
+      expect(await rowTimes(db, detail.id)).toEqual({
+        createdAt: start.getTime(),
+        updatedAt: start.getTime() + 5 * 60 * 60 * 1000,
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("a expiração remove a linha abandonada com seus chunks e a cota, e preserva o recente, o pronto e o retry do begin", async () => {
+    const start = new Date("2026-10-01T00:00:00.000Z")
+    vi.useFakeTimers({ now: start, toFake: ["Date"] })
+    try {
+      const { db, owner } = await setupWorkspace()
+      const target = await makeIssue(db, owner.actor, owner.teamId)
+      const data = new Uint8Array([1])
+      const input = {
+        byteSize: 1,
+        mediaType: "application/octet-stream",
+        sha256: hashOf(data),
+        target,
+      }
+      const abandoned = await beginAttachment(db, owner.actor, {
+        ...input,
+        filename: "parado.bin",
+      })
+      await putAttachmentChunk(db, owner.actor, {
+        attachmentId: abandoned.id,
+        index: 0,
+        data,
+      })
+      // An idempotent begin retry lands on the stale row and changes nothing:
+      // a re-send of the same request cannot protect a stalled upload.
+      const retried = await beginAttachment(db, owner.actor, {
+        ...input,
+        filename: "parado.bin",
+        idempotencyKey: "k-parado",
+      })
+      const active = await beginAttachment(db, owner.actor, {
+        ...input,
+        filename: "recente.bin",
+      })
+      vi.setSystemTime(new Date(start.getTime() + 23 * 60 * 60 * 1000))
+      await putAttachmentChunk(db, owner.actor, {
+        attachmentId: active.id,
+        index: 0,
+        data,
+      })
+      const ready = await beginAttachment(db, owner.actor, {
+        ...input,
+        filename: "pronto.bin",
+        idempotencyKey: "k-ready",
+      })
+      await putAttachmentChunk(db, owner.actor, {
+        attachmentId: ready.id,
+        index: 0,
+        data,
+      })
+      await completeAttachment(db, owner.actor, { attachmentId: ready.id })
+      const again = await beginAttachment(db, owner.actor, {
+        ...input,
+        filename: "parado.bin",
+        idempotencyKey: "k-parado",
+      })
+      expect(again.id).toBe(retried.id)
+      expect((await rowTimes(db, retried.id)).updatedAt).toBe(start.getTime())
+
+      const before = await counts(db, owner.workspaceId)
+      expect(
+        await expireAbandonedUploads(db, {
+          now: new Date(start.getTime() + DAY_MS + 1),
+        }),
+      ).toEqual({ expired: 2 }) // abandoned and retried, both stale at the cutoff
+      const after = await counts(db, owner.workspaceId)
+      expect(after.attachments).toBe(before.attachments - 2)
+      expect(after.chunks).toBe(before.chunks - 1) // the abandoned row's chunk went with it
+      expect(after.events).toBe(before.events) // no audit event was fabricated
+      const ids = (await attachmentRows(db)).map((row) => row.id)
+      expect(ids).toEqual(expect.arrayContaining([active.id, ready.id]))
+      expect(ids).not.toContain(abandoned.id)
+      expect(ids).not.toContain(retried.id)
+      expect(
+        await db
+          .select()
+          .from(attachmentChunk)
+          .where(eq(attachmentChunk.attachmentId, active.id)),
+      ).toHaveLength(1)
+      // The quota is free again: the same reservation fits.
+      await beginAttachment(db, owner.actor, {
+        ...input,
+        filename: "coube-outra-vez.bin",
+      })
+      // A second round at the same instant converges: the survivors of the
+      // first round are protected, nothing new was freed.
+      expect(
+        await expireAbandonedUploads(db, {
+          now: new Date(start.getTime() + DAY_MS + 1),
+        }),
+      ).toEqual({ expired: 0 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

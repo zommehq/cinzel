@@ -27,6 +27,10 @@ import { useSettingsData } from "./use-settings-data"
 const events: NotificationEvent[] = [...notificationEvents]
 
 const eventCopy = {
+  agent_draft_review: {
+    hint: "settings.notifications.agentDraftReviewHint",
+    label: "settings.notifications.agentDraftReview",
+  },
   assigned: {
     hint: "settings.notifications.assignedHint",
     label: "settings.notifications.assigned",
@@ -39,6 +43,10 @@ const eventCopy = {
     hint: "settings.notifications.initiativeUpdateHint",
     label: "settings.notifications.initiativeUpdate",
   },
+  intake_clarification: {
+    hint: "settings.notifications.intakeClarificationHint",
+    label: "settings.notifications.intakeClarification",
+  },
   issue_updates: {
     hint: "settings.notifications.issueUpdatesHint",
     label: "settings.notifications.issueUpdates",
@@ -50,6 +58,10 @@ const eventCopy = {
   project_update: {
     hint: "settings.notifications.projectUpdateHint",
     label: "settings.notifications.projectUpdate",
+  },
+  project_update_overdue: {
+    hint: "settings.notifications.projectUpdateOverdueHint",
+    label: "settings.notifications.projectUpdateOverdue",
   },
   status_changed: {
     hint: "settings.notifications.statusChangedHint",

@@ -27,6 +27,14 @@ describe("settings modal search", () => {
     ).toStrictEqual({ settings: "skills" })
   })
 
+  test("the MCP guide is an openable modal section", () => {
+    expect(validateSettingsSearch({ settings: "mcp" })).toStrictEqual({
+      settings: "mcp",
+    })
+    expect(settingsFromLegacyPath("/settings/mcp")).toEqual({ section: "mcp" })
+    expect(settingsHref("/issues", "mcp")).toBe("/issues?settings=mcp")
+  })
+
   test("the page's loader deps never carry the modal's keys", () => {
     expect(
       withoutSettingsSearch({

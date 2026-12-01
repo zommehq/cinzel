@@ -554,3 +554,73 @@ test("notificação aberta sobrevive ao filtro de não lidas e 'carregar mais' a
   expect(diagnostics).toEqual([])
   await biaContext.close()
 })
+
+test("responde pelo Inbox a um intake já aberto na sessão", async ({
+  browser,
+  page: ana,
+}) => {
+  test.setTimeout(120_000)
+  const { bia, biaContext } = await setupPair(browser, ana)
+  try {
+    await bia.getByTestId("sidebar-team-intakes").first().click()
+    await bia.getByRole("link", { name: "Novo intake" }).first().click()
+    const title = "Dúvida sobre o intake da Bia"
+    await bia.getByRole("textbox", { name: "Título" }).fill(title)
+    await bia
+      .getByRole("textbox", { name: "Contexto" })
+      .fill("Fluxo de revisão.")
+    await bia
+      .getByRole("textbox", { name: "Resultado esperado" })
+      .fill("Resposta preservada no histórico.")
+    await bia.getByTestId("intake-submit").click()
+    await expect(bia).toHaveURL(/\/intakes\/[0-9a-f-]+\?team=/)
+    const intakeUrl = bia.url()
+    await expect(bia.getByTestId("intake-status")).toHaveText("Aberto")
+
+    await gotoHydrated(ana, intakeUrl)
+    await ana
+      .getByRole("textbox", { name: "Pergunta" })
+      .fill("Qual resultado a equipe espera?")
+    await ana.getByRole("button", { name: "Pedir esclarecimento" }).click()
+    await expect(ana.getByTestId("intake-status")).toHaveText(
+      "Precisa de informação",
+    )
+
+    await bia.getByRole("link", { name: "Inbox", exact: true }).first().click()
+    const questionNotice = rows(bia).filter({ hasText: "pediu informação" })
+    await expect(questionNotice).toHaveCount(1)
+    await questionNotice.hover()
+    await questionNotice.getByTestId("notification-toggle-read").click()
+    await expect(questionNotice).toHaveAttribute("data-unread", "false")
+    await questionNotice.getByRole("link").click()
+    const noticeLink = bia.getByTestId("inbox-decision-link")
+    await expect(noticeLink).toHaveAccessibleName("Abrir o intake")
+    await expect(noticeLink).toHaveAttribute(
+      "href",
+      new URL(intakeUrl).pathname,
+    )
+
+    const decisionsTab = bia.getByTestId("inbox-tab-decisions")
+    const decision = bia.getByTestId("pending-decision-row").filter({
+      hasText: title,
+    })
+    await decisionsTab.click()
+    await expect(decision).toHaveCount(1)
+    await decision.getByRole("link").click()
+    await expect(bia.getByTestId("intake-status")).toHaveText(
+      "Precisa de informação",
+    )
+    const response = "A equipe espera uma resposta registrada."
+    await bia.getByRole("textbox", { name: "Resposta" }).fill(response)
+    await bia.getByRole("button", { name: "Registrar resposta" }).click()
+    await expect(bia.getByTestId("intake-clarification")).toContainText(
+      response,
+    )
+
+    await bia.getByRole("link", { name: "Inbox", exact: true }).first().click()
+    await decisionsTab.click()
+    await expect(decision).toHaveCount(0)
+  } finally {
+    await biaContext.close()
+  }
+})

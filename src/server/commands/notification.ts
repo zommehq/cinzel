@@ -17,8 +17,10 @@ import {
 } from "@/lib/notification-fields"
 import {
   activityEvent,
+  agentRun,
   comment,
   initiative,
+  intake,
   issue,
   issueSubscription,
   notification,
@@ -372,6 +374,52 @@ export function notificationFanOutForEvent(
   })
 }
 
+/**
+ * Inbox fan-out for events whose recipients are named per event instead of
+ * by the issue audience (`notificationFanOut`): CIN-133's pending-decision
+ * notices go to one correlated person — the member who requested a draft's
+ * run, the creator of an intake awaiting an answer, the lead of a project
+ * overdue for an update. `recipients` is a `select userId` correlated with
+ * the event alias (`fanOutEvent`), read inside the batch, so the person
+ * who is a member when the write lands is the one notified; a lost claim
+ * (no event row) notifies nobody. Like the audience fan-out: the recipient
+ * must be a current member, a stored `off` preference (`notificationActivityTypes`)
+ * silences them, and the actor's own write does not notify the actor —
+ * except for `ai_agent` events, where `actorUserId` only names the human
+ * the agent ran for, and that human is exactly the audience. No webhook
+ * outbox: these types are inbox notices, not integration events. The
+ * `notificationsPerUserMax` prune for the touched recipients is the second
+ * statement; spread `statements`.
+ */
+export function directedNotificationFanOut(
+  db: AppDatabase,
+  input: {
+    events: SQL
+    now: Date
+    recipients: SQL
+    workspaceId: string
+  },
+) {
+  // Column order follows the table definition (`insert().select()` maps positionally).
+  const insert = db.insert(notification).select(
+    sql`select ${fanOutEvent.id}, ${input.now.getTime()}, ${sqlRandomUuid}, ${fanOutEvent.issueId}, null, ${workspaceMembership.userId}, ${fanOutEvent.workspaceId}
+      from ${activityEvent} as ${fanOutEvent}
+      join ${workspaceMembership} on ${workspaceMembership.workspaceId} = ${fanOutEvent.workspaceId}
+      where ${fanOutEvent.workspaceId} = ${input.workspaceId}
+        and (${input.events})
+        and ${workspaceMembership.userId} in (${input.recipients})
+        and not (${fanOutEvent.actorKind} = 'human' and ${workspaceMembership.userId} = ${fanOutEvent.actorUserId})
+        and ${preferenceNotOff()}`,
+  )
+  const prune = pruneRecipients(db, input.workspaceId, input.events)
+  return {
+    insert,
+    prune,
+    /** Inbox insert and inbox prune, in batch order. */
+    statements: [insert, prune] as const,
+  }
+}
+
 export type NotificationView = {
   actor: {
     id: string
@@ -380,6 +428,17 @@ export type NotificationView = {
     name: string
   } | null
   createdAt: Date
+  /**
+   * The pending decision (CIN-133) this notice points at, or null. Derived
+   * server-side from the event and its confirmed source row, never from
+   * payload text: for `agent_draft.proposed` only when the event's run
+   * exists in the notification's workspace and is audited to this recipient
+   * (`actorUserId`); for `intake.clarification_requested` only when the
+   * event's intake exists in the workspace and this recipient created it. A
+   * foreign or dangling id yields null — the notice keeps its wording, it
+   * just carries no link. Kind and id only: never body or context.
+   */
+  decisionTarget: { id: string; kind: "intake" | "run" } | null
   event: { createdAt: Date; id: string; payload: string; type: string }
   id: string
   issue: { id: string; key: string; title: string } | null
@@ -480,6 +539,25 @@ function notificationRows(db: AppDatabase) {
       actorKind: user.kind,
       actorName: user.name,
       createdAt: notification.createdAt,
+      // The confirmed decision targets (CIN-133): the id survives only with
+      // the source row present, in this workspace, and owned by this
+      // recipient (the draft's run audited to them; the intake they created).
+      decisionIntakeId: sql<
+        string | null
+      >`case when ${activityEvent.type} = 'intake.clarification_requested' and exists (
+        select 1 from ${intake}
+        where ${intake.id} = ${activityEvent.targetId}
+          and ${intake.workspaceId} = ${notification.workspaceId}
+          and ${intake.createdByUserId} = ${notification.userId}
+      ) then ${activityEvent.targetId} end`,
+      decisionRunId: sql<
+        string | null
+      >`case when ${activityEvent.type} = 'agent_draft.proposed' and exists (
+        select 1 from ${agentRun}
+        where ${agentRun.id} = ${activityEvent.targetId}
+          and ${agentRun.workspaceId} = ${notification.workspaceId}
+          and ${agentRun.actorUserId} = ${notification.userId}
+      ) then ${activityEvent.targetId} end`,
       eventCreatedAt: activityEvent.createdAt,
       eventId: activityEvent.id,
       id: notification.id,
@@ -527,6 +605,8 @@ function toView(row: {
   actorKind: "human" | "agent" | null
   actorName: string | null
   createdAt: Date
+  decisionIntakeId: string | null
+  decisionRunId: string | null
   eventCreatedAt: Date
   eventId: string
   id: string
@@ -550,6 +630,14 @@ function toView(row: {
         }
       : null,
     createdAt: row.createdAt,
+    // The server-confirmed target only (never payload text): one event type
+    // names one target kind, so at most one projection column is non-null.
+    decisionTarget:
+      row.decisionRunId !== null
+        ? { id: row.decisionRunId, kind: "run" as const }
+        : row.decisionIntakeId !== null
+          ? { id: row.decisionIntakeId, kind: "intake" as const }
+          : null,
     event: {
       createdAt: row.eventCreatedAt,
       id: row.eventId,

@@ -89,7 +89,7 @@ export const AGENT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Returns one AI run with contexts (ordered { type, id } list, up to five; legacy runs fall back to their primary context, or [] for none), its events (tool_call, tool_result, text, model_fallback, error, in order; model_fallback reports attempt_failed for a failed model or turn_budget if the deadline prevents another attempt, without asserting that a next request started. Both include model, category and HTTP status when available. The terminal error includes a key and, for a model failure, model, category and HTTP status when available), drafts (id, kind artifact.create/artifact.update/intake.create/issue.create, status pending/applying/applied/rejected, payload, decision fields) and the skill versions it used. Pending drafts are decided with apply_agent_draft or reject_agent_draft. runId comes from list_agent_runs or list_pending_agent_runs; an unknown run or one of another workspace is NOT_FOUND errors.agentRun.notFound.",
+      "Returns one AI run with contexts (ordered { type, id } list, up to five; legacy runs fall back to their primary context, or [] for none), its events (tool_call, tool_result, text, model_fallback, error, in order; model_fallback reports attempt_failed for a failed model or turn_budget if the deadline prevents another attempt, without asserting that a next request started. Both include model, category and HTTP status when available. The terminal error includes a key and, for a model failure, model, category and HTTP status when available), drafts (id, kind artifact.create/artifact.update/intake.create/issue.create/project.update, status pending/applying/applied/rejected, payload, decision fields) and the skill versions it used. Pending drafts are decided with apply_agent_draft or reject_agent_draft. runId comes from list_agent_runs or list_pending_agent_runs; an unknown run or one of another workspace is NOT_FOUND errors.agentRun.notFound.",
     id: "get_agent_run",
     input: z
       .object({
@@ -108,7 +108,7 @@ export const AGENT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Applies a pending AI draft as the decision of the key's user and returns the decided draft (status applied, decidedByUserId, appliedRecordId). By kind it creates a draft document (artifact.create), updates the document's title/body (artifact.update), creates an issue (issue.create, put in the run's project when the run had one) or creates an intake (intake.create). Optional edits follow the draft's own payload; a second decision on the same draft is a conflict (the decision is CAS-guarded): CONFLICT errors.draft.alreadyDecided; an unknown draftId or one of another workspace is NOT_FOUND errors.draft.notFound. CONFLICT errors.draft.stale: the document changed since the draft was made, so reject it. VALIDATION errors.draft.invalidPayload: edits with keys the kind does not allow. On any failure the draft stays pending. draftId comes from get_agent_run's drafts.",
+      "Applies a pending AI draft as the decision of the key's user and returns the decided draft (status applied, decidedByUserId, appliedRecordId). By kind it creates a draft document (artifact.create), updates the document's title/body (artifact.update), creates an issue (issue.create, put in the run's project when the run had one), creates an intake (intake.create), or publishes a weekly update to the run's project (project.update). Optional edits follow the draft's own payload; a second decision on the same draft is a conflict (the decision is CAS-guarded): CONFLICT errors.draft.alreadyDecided; an unknown draftId or one of another workspace is NOT_FOUND errors.draft.notFound. CONFLICT errors.draft.stale: the document changed since the draft was made, so reject it. VALIDATION errors.draft.invalidPayload: edits with keys the kind does not allow. VALIDATION errors.projectUpdate.projectClosed: the weekly draft targets a closed project. When the apply write fails, the decision is not recorded. draftId comes from get_agent_run's drafts.",
     id: "apply_agent_draft",
     input: z
       .object({
@@ -121,7 +121,7 @@ export const AGENT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
           .record(z.string(), z.unknown())
           .optional()
           .describe(
-            "Changes merged over the draft payload before applying, only these keys: title and bodyMarkdown (artifact.create, artifact.update); title and description (issue.create); title, context, expectedOutcome and teamId (intake.create). The merged payload is validated again. Omitted or {} applies the draft as proposed",
+            "Changes merged over the draft payload before applying, only these keys: title and bodyMarkdown (artifact.create, artifact.update); title and description (issue.create); title, context, expectedOutcome and teamId (intake.create); body and health (project.update, health is on_track, at_risk or off_track). The merged payload is validated again. Omitted or {} applies the draft as proposed",
           ),
       })
       .strict(),

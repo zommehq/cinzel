@@ -16,6 +16,7 @@ import {
   resolveAiApiKey,
   resolveAiConfig,
   resolveEmbeddingsConfig,
+  withholdToolArgsSample,
 } from "./provider"
 
 const prompt =
@@ -577,5 +578,57 @@ describe("safe logger diagnostics", () => {
     } finally {
       spy.mockRestore()
     }
+  })
+
+  test("a tool-argument parse failure keeps its identity and crosses without the provider sample", () => {
+    const logs: unknown[] = []
+    const spy = vi.spyOn(console, "error").mockImplementation((...args) => {
+      logs.push(...args)
+    })
+    try {
+      const logger = createSafeAiLogger({
+        AI_API_KEY: "opaque-gateway-key-12345",
+        ENV: "test",
+        OPENCODE_CINZEL_API_KEY: undefined,
+      })
+      // The shape the adapter logs for malformed streamed tool arguments:
+      // the message names the failure and source, the sample rides meta.
+      logger.error(
+        "cinzel-ai.processStreamChunks tool-args JSON parse failed",
+        {
+          error: {
+            message: "Unterminated string in JSON at position 73",
+          },
+          rawArguments:
+            '{"title":"Prepare the migration plan","bodyMarkdown":"secret opaque-gatew',
+          source: "cinzel-ai.processStreamChunks",
+          toolCallId: "call_A",
+          toolName: "propose_artifact",
+        },
+      )
+      const flat = logs.flat().map(String).join(" ")
+      // The failure and its source stay identifiable, the call ids stay.
+      expect(flat).toContain("tool-args JSON parse failed")
+      expect(flat).toContain("sample=withheld")
+      expect(flat).toContain("cinzel-ai.processStreamChunks")
+      expect(flat).toContain("call_A")
+      expect(flat).toContain("propose_artifact")
+      // The provider sample is nowhere in the line.
+      expect(flat).not.toContain("Prepare the migration plan")
+      expect(flat).not.toContain("bodyMarkdown")
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  test("a thrown tool-argument parse failure logs the identified diagnostic, not the sample", () => {
+    expect(
+      withholdToolArgsSample(
+        'Failed to parse tool arguments as JSON: {"title":"Prepare the migration plan"}',
+      ),
+    ).toBe(
+      "cinzel-ai.chatStream tool-args JSON parse failed source=adapter sample=withheld",
+    )
+    expect(withholdToolArgsSample("401 bad key")).toBe("401 bad key")
   })
 })

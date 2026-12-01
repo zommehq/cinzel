@@ -24,6 +24,7 @@ import {
   webhookUrlMax,
 } from "@/lib/webhook-fields"
 import { resolveAiConfig } from "@/server/ai/provider"
+import { generateWeeklyProjectUpdate } from "@/server/ai/weekly-generation"
 import { API_SCOPES } from "@/server/api-scopes"
 import { createAuth } from "@/server/auth"
 import { sendInviteEmail } from "@/server/auth/invite-email"
@@ -192,6 +193,7 @@ import {
   getNotificationPreferences,
   setNotificationPreference,
 } from "@/server/commands/notification-preference"
+import { listPendingDecisions } from "@/server/commands/pending-decisions"
 import { getPreferences, setPreference } from "@/server/commands/preference"
 import {
   cycleBurnup,
@@ -252,6 +254,7 @@ import {
   setWebhookDisabled,
 } from "@/server/commands/webhook"
 import { kickWebhookDelivery } from "@/server/commands/webhook-delivery"
+import { getPendingWeeklyProjectUpdate } from "@/server/commands/weekly-project-update"
 import {
   createTeam,
   createWorkspaceWithOwner,
@@ -1614,6 +1617,43 @@ export const listProjectUpdatesFn = createServerFn({ method: "GET" })
     return listProjectUpdates(getDb(getEnv()), { actor, ...data })
   })
 
+/**
+ * Generates this project's weekly update draft through the AI path (audited
+ * agent run + pending draft; nothing is published here). A pending weekly
+ * draft answers the call directly, so retrying after a failure or double
+ * clicking never stacks drafts or updates.
+ */
+export const generateWeeklyProjectUpdateFn = createServerFn({ method: "POST" })
+  .validator(z.object({ projectId: z.string() }))
+  .handler(async ({ data }) => {
+    const { actor } = await requireWorkspaceMember()
+    try {
+      const env = getEnv()
+      const result = await generateWeeklyProjectUpdate(getDb(env), actor, env, {
+        locale: resolveLocale().locale,
+        projectId: data.projectId,
+      })
+      return {
+        deduped: result.deduped,
+        draftId: result.draft.id,
+        runId: result.runId,
+      }
+    } catch (error) {
+      asAppError(error)
+    }
+  })
+
+/** The project's pending weekly draft (id + run to deep-link), or null. */
+export const pendingWeeklyProjectUpdateFn = createServerFn({ method: "GET" })
+  .validator(z.object({ projectId: z.string() }))
+  .handler(async ({ data }) => {
+    const { actor } = await requireWorkspaceMember()
+    const draft = await getPendingWeeklyProjectUpdate(getDb(getEnv()), actor, {
+      projectId: data.projectId,
+    })
+    return draft ? { draftId: draft.id, runId: draft.runId } : null
+  })
+
 export const setIssueProjectFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
@@ -2784,6 +2824,20 @@ export const listPendingAgentDraftRunsFn = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     const { actor } = await requireWorkspaceMember()
     return listPendingAgentDraftRuns(getDb(getEnv()), actor, data)
+  })
+
+/**
+ * The actor's pending decisions (CIN-133): AI drafts awaiting their
+ * approval, intakes awaiting their answer, and projects they lead overdue
+ * for an update. A read: it never resolves an item, and every item is
+ * derived from live state, so an item a decision (or a lost access) moved
+ * is simply gone from the next read.
+ */
+export const listPendingDecisionsFn = createServerFn({ method: "GET" })
+  .validator(z.object({}).strict())
+  .handler(async () => {
+    const { actor } = await requireWorkspaceMember()
+    return listPendingDecisions(getDb(getEnv()), actor)
   })
 
 export const getAgentRunFn = createServerFn({ method: "GET" })

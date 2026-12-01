@@ -15,10 +15,12 @@ import {
   project,
   team,
   workspace,
+  workspaceMembership,
 } from "@/server/db/schema"
 import {
   beforeFirstBatch,
   createMemoryDb,
+  seedMember,
   seedOwner,
 } from "@/server/test/memory-db"
 import type { WorkspaceActor } from "./actor"
@@ -37,6 +39,7 @@ import {
   resumeIntake,
   snoozeIntake,
 } from "./intake"
+import { setNotificationPreference } from "./notification-preference"
 import { createProject } from "./project"
 
 function createIntakeReadGate() {
@@ -1028,7 +1031,22 @@ describe("intake commands", () => {
     expect(answerEvent?.payload).not.toContain("retry endpoint")
     expect(await db.select().from(intakeClarification)).toHaveLength(2)
     expect(await db.select().from(intakeClarificationResponse)).toHaveLength(1)
-    expect(await db.select().from(notification)).toEqual([])
+    // CIN-133: the question now reaches the creator's inbox. The agent that
+    // asked ran for this same member, so the audience of an `ai_agent` event
+    // is not self-excluded, and the answer (a human write by the same
+    // member) adds no second row.
+    const notices = await db
+      .select({ id: notification.id })
+      .from(notification)
+      .innerJoin(
+        activityEvent,
+        eq(notification.activityEventId, activityEvent.id),
+      )
+      .where(
+        sql`${notification.userId} = ${owner.userId} and ${activityEvent.type} = 'intake.clarification_requested'`,
+      )
+    expect(notices).toHaveLength(1)
+    expect(await db.select().from(notification)).toHaveLength(1)
   })
 
   test("conflicts if the answered question is no longer unanswered and latest at batch time", async () => {
@@ -1928,5 +1946,159 @@ describe("applyIntakeDraft accountable actor", () => {
           ]),
         ),
     ).toEqual([])
+  })
+})
+
+describe("clarification requests reach the creator (CIN-133)", () => {
+  async function clarificationNotices(
+    db: ReturnType<typeof createMemoryDb>,
+    userId: string,
+  ) {
+    return db
+      .select({ id: notification.id })
+      .from(notification)
+      .innerJoin(
+        activityEvent,
+        eq(notification.activityEventId, activityEvent.id),
+      )
+      .where(
+        sql`${notification.userId} = ${userId} and ${activityEvent.type} = 'intake.clarification_requested'`,
+      )
+  }
+
+  test("the creator hears about a question someone else asked", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const creator = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    const created = await createIntake(db, {
+      actor: creator.actor,
+      teamId: owner.teamId,
+      title: "Question for the creator",
+    })
+    await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: created.id,
+      question: "Which deadline?",
+    })
+
+    expect(await clarificationNotices(db, creator.userId)).toHaveLength(1)
+    // The asker does not notify themselves.
+    expect(await clarificationNotices(db, owner.userId)).toHaveLength(0)
+  })
+
+  test("asking on your own intake writes the audit but sends no notice", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const created = await createIntake(db, {
+      actor: owner.actor,
+      teamId: owner.teamId,
+      title: "Self question",
+    })
+    await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: created.id,
+      question: "What did I mean?",
+    })
+
+    const events = await db
+      .select({ id: activityEvent.id })
+      .from(activityEvent)
+      .where(eq(activityEvent.type, "intake.clarification_requested"))
+    expect(events).toHaveLength(1)
+    expect(await clarificationNotices(db, owner.userId)).toHaveLength(0)
+  })
+
+  test("a silenced preference drops notices; a new question after an answer re-notifies", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const creator = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    const created = await createIntake(db, {
+      actor: creator.actor,
+      teamId: owner.teamId,
+      title: "Round trips",
+    })
+    const first = await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: created.id,
+      question: "First: scope?",
+    })
+    expect(await clarificationNotices(db, creator.userId)).toHaveLength(1)
+
+    // A new question after the answer is a new wait: it notifies again.
+    await respondToIntakeClarification(db, {
+      actor: creator.actor,
+      clarificationId: first.clarifications[0]?.id ?? "",
+      intakeId: created.id,
+      response: "Scope agreed.",
+    })
+    await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: created.id,
+      question: "Second: deadline?",
+    })
+    expect(await clarificationNotices(db, creator.userId)).toHaveLength(2)
+
+    // The creator silenced `intake_clarification`: later questions stay quiet.
+    await setNotificationPreference(db, creator.actor, {
+      enabled: false,
+      event: "intake_clarification",
+    })
+    const second = await getIntake(db, {
+      actor: creator.actor,
+      intakeId: created.id,
+    })
+    await respondToIntakeClarification(db, {
+      actor: creator.actor,
+      clarificationId: second.clarifications[1]?.id ?? "",
+      intakeId: created.id,
+      response: "Deadline agreed.",
+    })
+    await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: created.id,
+      question: "Third: budget?",
+    })
+    expect(await clarificationNotices(db, creator.userId)).toHaveLength(2)
+    // The queue and the audit still move — only the notice is silenced.
+    const events = await db
+      .select({ id: activityEvent.id })
+      .from(activityEvent)
+      .where(eq(activityEvent.type, "intake.clarification_requested"))
+    expect(events).toHaveLength(3)
+  })
+
+  test("a creator who left the workspace is not notified", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const creator = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    const created = await createIntake(db, {
+      actor: creator.actor,
+      teamId: owner.teamId,
+      title: "Gone creator",
+    })
+    await db
+      .delete(workspaceMembership)
+      .where(eq(workspaceMembership.userId, creator.userId))
+    await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: created.id,
+      question: "Still open?",
+    })
+    expect(await clarificationNotices(db, creator.userId)).toHaveLength(0)
+    // The question itself still stands (the intake waits on live state).
+    const after = await getIntake(db, {
+      actor: owner.actor,
+      intakeId: created.id,
+    })
+    expect(after.status).toBe("needs_info")
   })
 })

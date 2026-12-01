@@ -12,7 +12,7 @@ import {
   attachmentBlobChunk,
   attachmentChunk,
 } from "@/server/db/schema"
-import { runAtomic } from "@/server/db/transaction"
+import { type AtomicStatement, runAtomic } from "@/server/db/transaction"
 import { ForbiddenError, NotFoundError } from "@/server/errors"
 import { projectActivityPayloadForStorage } from "./activity-payload"
 import {
@@ -197,6 +197,30 @@ export async function readAttachmentChunk(
 }
 
 /**
+ * Removes one upload's rows as the tail of an atomic batch: the metadata row
+ * under `guard`, then the chunk rows of both storages only once the row is
+ * genuinely gone. The cancel passes its audit claim, the cron's expiry its
+ * status-and-age revalidation; either way a guard that stops holding leaves
+ * the chunks untouched, and no chunk table is ever emptied on its own.
+ */
+export function uploadDeleteStatements(
+  db: AppDatabase,
+  attachmentId: string,
+  guard: SQL,
+): AtomicStatement[] {
+  const gone = sql`not exists (select 1 from ${attachment} where ${attachment.id} = ${attachmentId})`
+  return [
+    db.delete(attachment).where(and(eq(attachment.id, attachmentId), guard)),
+    db
+      .delete(attachmentBlobChunk)
+      .where(and(eq(attachmentBlobChunk.attachmentId, attachmentId), gone)),
+    db
+      .delete(attachmentChunk)
+      .where(and(eq(attachmentChunk.attachmentId, attachmentId), gone)),
+  ]
+}
+
+/**
  * Removes an uploading upload (metadata row + its chunks) in one unit and
  * frees its reserved quota; ready rows are never deleted by this slice.
  * Only the creator may cancel, and one `attachment.cancelled` audit event on
@@ -248,22 +272,13 @@ export async function cancelAttachmentUpload(
       .select(
         sql`select ${actor.credentialId ?? null}, ${actor.kind}, ${actor.userId}, ${now.getTime()}, ${eventId}, ${target.type === "issue" ? target.id : null}, ${payload}, ${target.id}, ${target.type}, 'attachment.cancelled', ${actor.workspaceId} from ${attachment} where ${guard}`,
       ),
-    // …then the chunks and the row follow only the landed event.
-    db
-      .delete(attachmentBlobChunk)
-      .where(and(eq(attachmentBlobChunk.attachmentId, row.id), claimed)),
-    db
-      .delete(attachmentChunk)
-      .where(and(eq(attachmentChunk.attachmentId, row.id), claimed)),
-    db
-      .delete(attachment)
-      .where(
-        and(
-          eq(attachment.id, row.id),
-          eq(attachment.workspaceId, actor.workspaceId),
-          claimed,
-        ),
-      ),
+    // …then the row and its chunks follow only the landed event: the row
+    // delete keeps the claim, and the chunk deletes keep the landed row.
+    ...uploadDeleteStatements(
+      db,
+      row.id,
+      and(eq(attachment.workspaceId, actor.workspaceId), claimed) as SQL,
+    ),
   ])
   // The delete is tied to the landed event; after the atomic batch the row's
   // new state is the answer: gone (winner) or the refusal the guard named.

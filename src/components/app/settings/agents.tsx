@@ -28,6 +28,7 @@ import {
   updateAgentFn,
 } from "@/server/fns"
 import { useHoldSettingsOpen } from "./dismiss-guard"
+import { SettingsLink } from "./navigation"
 import { SettingsDataGate } from "./section-state"
 import { useSettingsData } from "./use-settings-data"
 
@@ -532,6 +533,16 @@ export function AgentsSettingsSection() {
           )
         }
       </SettingsDataGate>
+      <p className="mt-4 text-xs">
+        {/* Discoverable entry to the MCP guide from the key-issuance flow;
+            the guide itself issues nothing. */}
+        <SettingsLink
+          className="font-medium text-primary transition-colors hover:underline"
+          section="mcp"
+        >
+          {t("settings.mcp.guideEntry")}
+        </SettingsLink>
+      </p>
     </SettingsCard>
   )
 }

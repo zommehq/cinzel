@@ -25,6 +25,17 @@ const isomorphicWeb = (pkg: string) =>
 
 export default defineConfig({
   ...base,
+  define: {
+    ...base.define,
+    // The EdgeR bundle is the only target that carries the internal-scheduler
+    // capability. `src/server/pending-decisions-cron.ts` reads this marker:
+    // wherever it is absent (the node build, `vite dev`, vitest) the
+    // `/_internal/pending-decisions/scan` route refuses, because there
+    // nothing strips or authenticates the `x-edger-internal` header — on
+    // EdgeR the platform itself sets it on cron calls and strips it from
+    // every other request. Fail-closed by shape: no marker, no scheduler.
+    __CINZEL_EDGER_BUILD__: JSON.stringify(true),
+  },
   resolve: {
     ...base.resolve,
     alias: [

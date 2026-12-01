@@ -134,13 +134,14 @@ test("em workflow de PR, passo com segredo ou que escreve no PR só roda no pró
   expect(guarded).toBeGreaterThanOrEqual(5)
 })
 
-// Mutation captured: release flow (rule of 2026-11-29, draft amendment). Issue
-// pull requests target a release/** branch and still run CI; the e2e jobs run on
-// the release pull request into main only when it is not a draft (ready_for_review
-// starts them), and on the push to main. Dropping release/** or ready_for_review
-// from the trigger, the draft or base_ref condition, the push branch, or the
-// per-shard concurrency group must fail.
-test("o CI roda em PR para release/** e os jobs e2e só fora do draft com base main, ou no push na main", () => {
+// Mutation captured: release flow (rule of 2026-11-29, draft amendment,
+// trigger amendment of 2026-11-30). Issue pull requests target a release/**
+// branch and still run the fast checks; the e2e jobs run on the release pull
+// request into main only when it is not a draft (ready_for_review starts
+// them). The merge into main runs no tests: the release pull request green is
+// the last gate. Dropping release/** or ready_for_review from the trigger, the
+// draft or base_ref condition, or the per-shard concurrency group must fail.
+test("o CI roda em PR para release/** e os jobs e2e só fora do draft com base main", () => {
   const { workflow } = parse("ci.yml")
   const on = (workflow.on ?? workflow.true) as Record<
     string,
@@ -153,7 +154,6 @@ test("o CI roda em PR para release/** e os jobs e2e só fora do draft com base m
     "reopened",
     "ready_for_review",
   ])
-  expect(on.push?.branches).toEqual(["main"])
   const jobs = workflow.jobs as Record<
     string,
     {
@@ -163,17 +163,62 @@ test("o CI roda em PR para release/** e os jobs e2e só fora do draft com base m
   >
   for (const name of ["e2e", "edger-smoke"]) {
     expect(jobs[name]?.if, name).toBe(
-      "github.event_name == 'push' || (github.event.pull_request.draft == false && github.base_ref == 'main')",
+      "github.event.pull_request.draft == false && github.base_ref == 'main'",
     )
     expect(jobs[name]?.concurrency?.["cancel-in-progress"], name).toBe(true)
   }
-  // Each group is per pull request (or ref on push), so a new commit cancels
-  // the stale run of the same pull request; the four e2e shards must not share
-  // one group, or they cancel each other.
+  // Each group is per pull request, so a new commit cancels the stale run of
+  // the same pull request; the four e2e shards must not share one group, or
+  // they cancel each other.
   expect(jobs.e2e?.concurrency?.group).toBe(
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: expressão literal do GitHub Actions
     "e2e-${{ github.event.pull_request.number || github.ref }}-${{ matrix.shard }}",
   )
   expect(jobs["edger-smoke"]?.concurrency?.group).toBe(
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: expressão literal do GitHub Actions
     "edger-smoke-${{ github.event.pull_request.number || github.ref }}",
+  )
+})
+
+// Depois do merge não há teste no push: o CI só é disparado por pull_request,
+// e nenhum job fica elegível por push. O gate de processo que substitui o run
+// no push — main ancestrala do head testado, de modo que o merge publica a
+// árvore exatamente testada — roda no procedimento de release antes do merge
+// (VALIDATION.md §4), não neste workflow. Reintroduzir push ou gatilho por tag
+// aqui tem que reprovar.
+test("o CI não dispara no push para main nem em tag", () => {
+  const { workflow } = parse("ci.yml")
+  const on = (workflow.on ?? workflow.true) as Record<string, unknown>
+  expect(Object.keys(on), "gatilhos do ci.yml").toEqual(["pull_request"])
+  expect(JSON.stringify(on), "gatilhos por tag").not.toContain("tags")
+  for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
+    expect(String(job?.if ?? ""), `ci.yml/${jobName}`).not.toContain(
+      "github.event_name == 'push'",
+    )
+  }
+})
+
+// Sem teste no push da CI, é o fluxo de publicação que continua publicando a
+// imagem Collab no push para main, no workflow próprio. Se alguém limpar o
+// push junto com o da CI, a publicação morre em silêncio — o fluxo fica
+// fixado aqui.
+test("a imagem Collab continua publicada no push para main", () => {
+  const { workflow } = parse("collab-image.yml")
+  const on = (workflow.on ?? workflow.true) as Record<string, unknown>
+  expect(Object.keys(on).sort()).toEqual(["push", "workflow_dispatch"])
+  expect(workflow.on?.push?.branches ?? workflow.true?.push?.branches).toEqual([
+    "main",
+  ])
+  const build = workflow.jobs?.build
+  expect(build?.if).toBe("github.ref == 'refs/heads/main'")
+  expect(build?.permissions?.packages).toBe("write")
+  const pushStep = (build?.steps ?? []).find((step: { uses?: string }) =>
+    String(step.uses ?? "").startsWith("docker/build-push-action@"),
+  )
+  expect(pushStep, "step docker/build-push-action").toBeDefined()
+  expect(pushStep?.with?.push).toBe(true)
+  expect(String(pushStep?.with?.tags)).toContain(
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: expressão literal do GitHub Actions
+    "ghcr.io/zommehq/cinzel-collab:${{ github.sha }}",
   )
 })

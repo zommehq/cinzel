@@ -1,7 +1,7 @@
 import type { AppDatabase } from "@/server/commands/types"
 import { getDb } from "@/server/db-provider"
 import { type AppEnv, getEnv } from "@/server/env"
-import { collectAttachmentBlobs } from "./gc"
+import { collectAttachmentBlobs, expireAbandonedUploads } from "./gc"
 import { getAttachmentBlob } from "./runtime"
 import type { BlobStore } from "./types"
 
@@ -34,12 +34,20 @@ export async function handleAttachmentGcRequest(
   }
   try {
     const env = deps.env ?? getEnv()
+    const db = deps.db ?? getDb(env)
+    // Expire abandoned uploads first, then sweep objects: the blobs an
+    // expired upload leaves behind are orphans this same round can collect
+    // once each object itself is past the grace. Both modes run the
+    // expiration; only the object sweep needs the bucket.
+    const expired = (await expireAbandonedUploads(db, { now: deps.now }))
+      .expired
     const blob = deps.blob === undefined ? getAttachmentBlob(env) : deps.blob
     const result = blob
-      ? await collectAttachmentBlobs(deps.db ?? getDb(env), blob, {
-          now: deps.now,
-        })
-      : { scanned: 0, deleted: 0, pages: 0 }
+      ? {
+          ...(await collectAttachmentBlobs(db, blob, { now: deps.now })),
+          expired,
+        }
+      : { scanned: 0, deleted: 0, pages: 0, expired }
     return new Response(JSON.stringify(result), { status: 200, headers })
   } catch {
     console.warn("cinzel attachment gc failed")

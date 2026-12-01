@@ -10,6 +10,7 @@ export const en: Dictionary = {
     memberRecovered: "recovered the owner role",
     memberUpdated: "updated a member",
     agentDraftApplied: "approved an AI draft",
+    agentDraftProposed: "proposed an AI draft for review",
     agentDraftRejected: "rejected an AI draft",
     archived: "archived the issue",
     deleted: "moved the issue to the trash",
@@ -43,6 +44,7 @@ export const en: Dictionary = {
     initiativeUpdatePosted: "posted an initiative update",
     initiativeUpdated: "updated the initiative",
     projectUpdatePosted: "posted a project update",
+    projectUpdateOverdue: "reminded about the project update",
     relationAdded: "added a relation",
     relationRemoved: "removed a relation",
     statusChanged: "changed the status",
@@ -615,6 +617,7 @@ export const en: Dictionary = {
       artifactUpdate: "Document update",
       intakeCreate: "New intake",
       issueCreate: "New issue",
+      projectUpdate: "Weekly project update",
     },
     noTarget: "No target",
     noTeams: "No teams in this workspace.",
@@ -638,6 +641,18 @@ export const en: Dictionary = {
     teamRequired: "Choose a team in this workspace before applying the edit.",
     teamSearch: "Search teams",
     title: "Title",
+    weekly: {
+      body: "Update text",
+      health: "Suggested health",
+      missing: "Missing data: {{ fields }}",
+      missingField: {
+        activity: "activity",
+        issues: "issues",
+        milestones: "milestones",
+        updates: "posted updates",
+      },
+      sources: "Sources used",
+    },
   },
   live: {
     presenceLabel: "Also viewing: {{ names }}",
@@ -926,6 +941,11 @@ export const en: Dictionary = {
       urlInvalid: "Invalid webhook URL",
       urlPortNotAllowed: "The webhook URL port must be 443",
     },
+    weeklyProjectUpdate: {
+      noDraft:
+        "The weekly draft generation produced no draft. Try generating again.",
+      pendingExists: "A weekly draft is already pending review",
+    },
     workspace: {
       createFirst: "Create a workspace to continue",
       forbidden: "Not allowed to change this workspace",
@@ -937,6 +957,7 @@ export const en: Dictionary = {
   inbox: {
     all: "All",
     badgeAria: "{{ count }} unread notifications",
+    decisions: "Decisions",
     delete: "Delete",
     empty: "Your inbox is empty.",
     emptyUnread: "No unread notifications.",
@@ -1462,6 +1483,7 @@ export const en: Dictionary = {
     priorityChanged: "changed the priority of {{ key }}",
     projectChanged: "changed the project of {{ key }}",
     projectUpdate: "posted an update on {{ project }}",
+    projectUpdateOverdue: "reminded you to post an update on {{ project }}",
     relationAdded: "added a relation to {{ key }}",
     relationRemoved: "removed a relation from {{ key }}",
     restored: "restored {{ key }} from the trash",
@@ -1584,6 +1606,20 @@ export const en: Dictionary = {
     none: "None",
     urgent: "Urgent",
   },
+  pendingDecision: {
+    agentDraft: "AI draft to review",
+    empty: "No decisions waiting for you.",
+    intakeClarification: "Intake waiting for your answer",
+    lead: "Lead: {{ name }}",
+    open: "Open",
+    openIntake: "Open the intake",
+    openRun: "Open the AI run",
+    projectUpdate: "Project update overdue",
+    recommendation: "Suggestion: {{ health }}",
+    system: "Cinzel",
+    title: "Pending decisions",
+    waitingSince: "waiting since {{ when }}",
+  },
   project: {
     actions: "Project actions",
     archivedBadge: "Archived",
@@ -1673,6 +1709,12 @@ export const en: Dictionary = {
     updateMissing: "No update for {{ days }}d",
     updatePlaceholder: "How is the project doing this week?",
     updates: "Updates",
+    weekly: {
+      action: "Generate weekly draft",
+      generating: "Generating draft…",
+      pending: "A weekly draft is waiting for review.",
+      review: "Review draft",
+    },
     dateRange: "{{ start }} → {{ target }}",
     noStartDate: "No date",
     priority: "Priority",
@@ -1878,6 +1920,43 @@ export const en: Dictionary = {
       title: "Labels",
       updated: "Label updated.",
     },
+    mcp: {
+      clients: {
+        claude: "Claude Code",
+        codex: "Codex",
+        pi: "pi",
+      },
+      copyFailed:
+        "Could not copy to the clipboard. Select the text and copy it by hand, or try again.",
+      guideEntry: "Open the MCP setup guide",
+      origin: {
+        retry: "Try again",
+        unavailable: "Could not read this instance's public URL.",
+        waiting: "Determining this instance's URL…",
+      },
+      stepConnect: {
+        body: "Copying and pasting confirms nothing: restart the client and check that Cinzel shows there as a connected server, with the expected tools. Until it does, the setup is not done.",
+        title: "Confirm the connection",
+      },
+      stepKey: {
+        body: "Create a workspace agent key in the Agents section: workspace scope, the scopes you choose, and a mandatory expiry. Save it when it is created — it will not be shown again. In the client, the key lives in the {{ marker }} variable: the configuration only references its name, and Cinzel never reads it.",
+        cta: "Open Agents",
+        title: "Issue the agent key",
+      },
+      stepSnippet: {
+        body: "Paste the configuration into the file the client reads, on the machine that will run it, and set the {{ marker }} variable to the key.",
+        title: "Configure the client",
+      },
+      stepToolsets: {
+        body: "The list is the set this server accepts. With no selection the full catalog stays available; with one, only the chosen toolsets plus the core group. The selection is fixed in the URL: to change it, reconfigure the client.",
+        core: "Select only core to limit the catalog to this group.",
+        empty: "No selection: full catalog.",
+        title: "Choose the toolsets",
+      },
+      subtitle:
+        "Connect Claude Code, Codex and pi to this Cinzel instance over MCP.",
+      title: "MCP",
+    },
     members: {
       changeRole: "Change role",
       changeRoleFor: "Change role of {{ name }}",
@@ -2068,6 +2147,8 @@ export const en: Dictionary = {
     workspaces: "Workspaces",
     updateWorkspace: "Save changes",
     notifications: {
+      agentDraftReview: "AI draft review",
+      agentDraftReviewHint: "When an AI-generated draft is waiting for you.",
       assigned: "Assignment",
       assignedHint: "When an issue is assigned to you.",
       commented: "Comments",
@@ -2076,6 +2157,9 @@ export const en: Dictionary = {
       enabled: "{{ event }}: on.",
       initiativeUpdate: "Initiative updates",
       initiativeUpdateHint: "When an initiative you follow receives an update.",
+      intakeClarification: "Intake question",
+      intakeClarificationHint:
+        "When the author of an intake must answer a question before it can advance.",
       issueUpdates: "Other issue changes",
       issueUpdatesHint:
         "Priority, labels, due date, estimate, cycle, project, title, description, relations, archive and trash of an issue you follow.",
@@ -2084,6 +2168,9 @@ export const en: Dictionary = {
         "When someone mentions you in a comment or an issue description.",
       projectUpdate: "Project updates",
       projectUpdateHint: "When a project you follow receives an update.",
+      projectUpdateOverdue: "Overdue project update",
+      projectUpdateOverdueHint:
+        "When a project you lead passes its update cadence without one.",
       statusChanged: "Status changes",
       statusChangedHint: "When the status of an issue you follow changes.",
       subtitle: "Which events land in your inbox.",

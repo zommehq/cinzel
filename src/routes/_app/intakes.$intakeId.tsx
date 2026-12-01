@@ -63,6 +63,8 @@ export const Route = createFileRoute("/_app/intakes/$intakeId")({
   }),
   pendingComponent: IntakeDetailLoading,
   remountDeps: ({ params }) => params.intakeId,
+  // Clarification requests can change while the creator reads another page.
+  staleTime: 0,
   validateSearch: (search: Record<string, unknown>): IntakeSearch =>
     parseIntakeSearch(search),
 })

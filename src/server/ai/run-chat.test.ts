@@ -1641,4 +1641,434 @@ describe("hostile provider output", () => {
     expect(visibleText(streamText)).toBe(text)
     expect(run.resultText).toBe(text)
   })
+
+  async function runWithSingleResponse(frames: unknown[]) {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const sse = sseOf(...frames)
+    const fetchImpl: typeof fetch = async () =>
+      new Response(sse, {
+        headers: { "content-type": "text/event-stream" },
+        status: 200,
+      })
+    const result = await runAgentChat(
+      {
+        actor: owner.actor,
+        db,
+        env: keyedEnv(),
+        input: {
+          contextType: "none",
+          fetchImpl,
+          locale: "en",
+          prompt: "Prepare a plan",
+        },
+      },
+      { heartbeatIntervalMs: 0 },
+    )
+    const streamText = await result.response.text()
+    const run = await getAgentRun(db, owner.actor, result.runId)
+    return { streamText, run }
+  }
+
+  // The CIN-130 innocent-suffix regression: a legitimate answer tail that is
+  // also a short key prefix must reach the client as the text it is, and the
+  // SSE answer and the stored transcript must stay identical.
+  test.each([["stop"], ["opa"], ["opaq"]] as const)(
+    "keeps ordinary text ending in the %s key prefix identical between the stream and the stored run",
+    async (suffix) => {
+      const text = `the plan is set ${suffix}`
+      const { streamText, run } = await runWithSingleResponse([
+        { choices: [{ delta: { content: text }, finish_reason: "stop" }] },
+      ])
+      expect(visibleText(streamText)).toBe(text)
+      expect(streamText).not.toContain("[redacted]")
+      expect(run.resultText).toBe(text)
+      const textEvents = run.events.filter((event) => event.type === "text")
+      expect(textEvents.length).toBeGreaterThan(0)
+      for (const event of textEvents) {
+        expect(event.payload).not.toContain("[redacted]")
+        expect(JSON.parse(event.payload).text).toBe(text)
+      }
+    },
+  )
+
+  test("keeps a sensitive key prefix redacted in the stream and the stored run at a clean end", async () => {
+    const { streamText, run } = await runWithSingleResponse([
+      {
+        choices: [
+          {
+            delta: { content: "the plan is set opaque" },
+            finish_reason: "stop",
+          },
+        ],
+      },
+    ])
+    expect(visibleText(streamText)).toBe("the plan is set [redacted]")
+    expect(run.resultText).toBe("the plan is set [redacted]")
+    noKeyPiece(KEY, visibleText(streamText))
+    noKeyPiece(KEY, run.resultText ?? "")
+    const textEvents = run.events.filter((event) => event.type === "text")
+    expect(textEvents.length).toBeGreaterThan(0)
+    for (const event of textEvents) {
+      expect(event.payload).not.toContain(KEY.slice(0, 5))
+      expect(JSON.parse(event.payload).text).toBe("the plan is set [redacted]")
+    }
+  })
+
+  // A provider error inside the stream ends the iterator without a throw:
+  // the run must still fail, and the retained tail the client sees must be
+  // the same conservatively masked text the run stores.
+  test.each([
+    ["stop", "the plan is set st[redacted]"],
+    ["opaque", "the plan is set [redacted]"],
+  ] as const)(
+    "keeps the retained tail of %s identical and masked when the provider signals an error inside the stream",
+    async (suffix, expected) => {
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      const serverLog = vi.spyOn(console, "error").mockImplementation(() => {})
+      const sse = sseOf(
+        { choices: [{ delta: { content: `the plan is set ${suffix}` } }] },
+        { error: { code: "server_error", message: "upstream exploded" } },
+      )
+      const fetchImpl: typeof fetch = async () =>
+        new Response(sse, {
+          headers: { "content-type": "text/event-stream" },
+          status: 200,
+        })
+      const result = await runAgentChat(
+        {
+          actor: owner.actor,
+          db,
+          env: keyedEnv(),
+          input: {
+            contextType: "none",
+            fetchImpl,
+            locale: "en",
+            prompt: "Prepare a plan",
+          },
+        },
+        { heartbeatIntervalMs: 0 },
+      )
+      const streamText = await result.response.text()
+      const run = await getAgentRun(db, owner.actor, result.runId)
+
+      expect(run).toMatchObject({
+        errorKey: "errors.ai.providerFailed",
+        status: "failed",
+      })
+      expect(streamText).toContain("errors.ai.providerFailed")
+      expect(visibleText(streamText)).toBe(expected)
+      expect(run.resultText).toBe(expected)
+      for (const event of run.events) {
+        noKeyPiece(KEY, event.payload)
+      }
+      const logged = serverLog.mock.calls.flat().join(" ")
+      expect(logged).toContain("upstream exploded")
+      expect(logged).not.toContain(KEY.slice(0, 5))
+    },
+  )
+
+  test("persists the conservatively flushed tail when the stream stalls past the timeout", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const encoder = new TextEncoder()
+    let failStream: (reason: unknown) => void = () => {}
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        failStream = (reason) => controller.error(reason)
+        controller.enqueue(
+          encoder.encode(
+            sseOf({
+              choices: [{ delta: { content: "the plan is set stop" } }],
+            }),
+          ),
+        )
+      },
+    })
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      // A real fetch errors the body when its signal aborts; the timeout
+      // must end the stalled read the same way.
+      init?.signal?.addEventListener(
+        "abort",
+        () => failStream(init.signal?.reason),
+        { once: true },
+      )
+      return new Response(stalled, {
+        headers: { "content-type": "text/event-stream" },
+        status: 200,
+      })
+    }
+    const result = await runAgentChat(
+      {
+        actor: owner.actor,
+        db,
+        env: keyedEnv(),
+        input: {
+          contextType: "none",
+          fetchImpl,
+          locale: "en",
+          prompt: "Prepare a plan",
+        },
+      },
+      { heartbeatIntervalMs: 0, timeoutMs: 50 },
+    )
+    const streamText = await result.response.text()
+    const run = await getAgentRun(db, owner.actor, result.runId)
+
+    expect(run).toMatchObject({
+      errorKey: "errors.ai.providerFailed",
+      status: "failed",
+    })
+    expect(visibleText(streamText)).toBe("the plan is set st[redacted]")
+    expect(run.resultText).toBe("the plan is set st[redacted]")
+  })
+
+  test("keeps a split key out of tool-argument deltas when the provider signals an error", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const full = JSON.stringify({
+      bodyMarkdown: `secret ${KEY} body`,
+      kind: "spec",
+      title: "probe",
+    })
+    const cut = full.indexOf(KEY) + 5
+    const sse = sseOf(
+      toolFrame(0, "call_A", "propose_artifact", full.slice(0, cut)),
+      toolFrame(0, "call_A", "propose_artifact", full.slice(cut)),
+      { error: { code: "server_error", message: "upstream exploded" } },
+    )
+    const fetchImpl: typeof fetch = async () =>
+      new Response(sse, {
+        headers: { "content-type": "text/event-stream" },
+        status: 200,
+      })
+    const result = await runAgentChat(
+      {
+        actor: owner.actor,
+        db,
+        env: keyedEnv(),
+        input: {
+          contextType: "none",
+          fetchImpl,
+          locale: "en",
+          prompt: "Prepare a plan",
+        },
+      },
+      { heartbeatIntervalMs: 0 },
+    )
+    const streamText = await result.response.text()
+    const run = await getAgentRun(db, owner.actor, result.runId)
+
+    expect(run.status).toBe("failed")
+    const byId = argsById(streamText)
+    expect(byId.call_A ?? "").toContain("[redacted]")
+    noKeyPiece(KEY, byId.call_A ?? "")
+    for (const event of run.events) {
+      noKeyPiece(KEY, event.payload)
+    }
+  })
+
+  test("keeps a split key out of reasoning deltas when the provider signals an error", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const sse = sseOf(
+      {
+        choices: [{ delta: { reasoning_content: "thought opaque-gatew" } }],
+      },
+      {
+        choices: [{ delta: { reasoning_content: "ay-key-12345 inner" } }],
+      },
+      { error: { code: "server_error", message: "upstream exploded" } },
+    )
+    const fetchImpl: typeof fetch = async () =>
+      new Response(sse, {
+        headers: { "content-type": "text/event-stream" },
+        status: 200,
+      })
+    const result = await runAgentChat(
+      {
+        actor: owner.actor,
+        db,
+        env: keyedEnv(),
+        input: {
+          contextType: "none",
+          fetchImpl,
+          locale: "en",
+          prompt: "Prepare a plan",
+        },
+      },
+      { heartbeatIntervalMs: 0 },
+    )
+    const streamText = await result.response.text()
+    const run = await getAgentRun(db, owner.actor, result.runId)
+
+    expect(run.status).toBe("failed")
+    const byId = reasoningById(streamText)
+    const concatenated = Object.values(byId).join("")
+    expect(concatenated).toContain("[redacted]")
+    for (const value of Object.values(byId)) {
+      noKeyPiece(KEY, value)
+    }
+    for (const event of run.events) {
+      noKeyPiece(KEY, event.payload)
+    }
+  })
+
+  test("holds the retained tail masked when the user cancels mid-stream", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const encoder = new TextEncoder()
+    const decoder = new TextDecoder()
+    let failStream: (reason: unknown) => void = () => {}
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        failStream = (reason) => controller.error(reason)
+        controller.enqueue(
+          encoder.encode(
+            sseOf({
+              choices: [{ delta: { content: "the plan is set stop" } }],
+            }),
+          ),
+        )
+      },
+    })
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      init?.signal?.addEventListener(
+        "abort",
+        () => failStream(init.signal?.reason),
+        { once: true },
+      )
+      return new Response(stalled, {
+        headers: { "content-type": "text/event-stream" },
+        status: 200,
+      })
+    }
+    const controller = new AbortController()
+    const result = await runAgentChat(
+      {
+        actor: owner.actor,
+        db,
+        env: keyedEnv(),
+        input: {
+          contextType: "none",
+          fetchImpl,
+          locale: "en",
+          prompt: "Prepare a plan",
+          signal: controller.signal,
+        },
+      },
+      { heartbeatIntervalMs: 0 },
+    )
+    // Let the text delta reach the redactor, then cancel: the release that
+    // follows is a cancel release, so even the innocent-looking two-character
+    // run must stay masked, never the raw text.
+    const reader = result.response.body?.getReader()
+    expect(reader).toBeDefined()
+    let body = ""
+    let aborted = false
+    while (reader) {
+      const { done, value } = await reader.read()
+      if (done) break
+      body += decoder.decode(value, { stream: true })
+      if (!aborted && body.includes("TEXT_MESSAGE_CONTENT")) {
+        controller.abort()
+        aborted = true
+      }
+    }
+    const run = await getAgentRun(db, owner.actor, result.runId)
+
+    expect(run).toMatchObject({ status: "cancelled" })
+    expect(aborted).toBe(true)
+    // The text delta reached the redactor (the safe-part event went out) and
+    // the transport closes on the abort: the retained run is never released
+    // to the client unmasked — an unmasked cancel tail must never appear.
+    expect(body).toContain("TEXT_MESSAGE_CONTENT")
+    expect(visibleText(body)).not.toContain("stop")
+  })
+
+  test("reports a tool-argument parse failure as an identified diagnostic without the raw provider sample", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    // A synthetic provider sample of protected content that is not valid
+    // JSON: the tool call cannot execute, the parse fails, and the console
+    // may not receive the sample itself.
+    const sample =
+      '{"title":"Prepare the migration plan","bodyMarkdown":"secret opaque-gatew'
+    const toolFrames = sseOf({
+      choices: [
+        {
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: "call_A",
+                type: "function",
+                function: { name: "propose_artifact", arguments: sample },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    })
+    const answer = sseOf({
+      choices: [{ delta: { content: "done" } }],
+    })
+    let calls = 0
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1
+      return new Response(calls === 1 ? toolFrames : answer, {
+        headers: { "content-type": "text/event-stream" },
+        status: 200,
+      })
+    }
+    const captured: string[] = []
+    const spies = (["error", "warn", "info", "debug"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        captured.push(args.map(String).join(" "))
+      }),
+    )
+    let status: string | undefined
+    try {
+      const result = await runAgentChat(
+        {
+          actor: owner.actor,
+          db,
+          env: keyedEnv(),
+          input: {
+            contextType: "none",
+            fetchImpl,
+            locale: "en",
+            prompt: "Prepare a plan",
+          },
+        },
+        { heartbeatIntervalMs: 0 },
+      )
+      await result.response.text()
+      status = (await getAgentRun(db, owner.actor, result.runId))?.status
+    } finally {
+      for (const spy of spies) spy.mockRestore()
+    }
+
+    // The sample is provider content: no console line may carry it or any
+    // five-character window of the configured key, on any log level.
+    for (const line of captured) {
+      expect(line).not.toContain("Prepare the migration plan")
+      expect(line).not.toContain(sample)
+      noKeyPiece(KEY, line)
+    }
+    // The failure is still diagnosed: the log names the parse failure and
+    // its source, with the sample withheld (not silence).
+    expect(
+      captured.some(
+        (line) =>
+          line.includes("tool-args JSON parse failed") &&
+          line.includes("sample=withheld"),
+      ),
+    ).toBe(true)
+    // And the run still accounts for the failed call (it either fed the
+    // tool error back or failed the run; both are acceptable outcomes).
+    expect(status === "completed" || status === "failed").toBe(true)
+  })
 })

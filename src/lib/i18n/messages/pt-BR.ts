@@ -8,6 +8,7 @@ export const ptBR = {
     memberRecovered: "recuperou o papel de proprietário",
     memberUpdated: "atualizou um membro",
     agentDraftApplied: "aprovou um rascunho da IA",
+    agentDraftProposed: "propôs um rascunho da IA para revisão",
     agentDraftRejected: "rejeitou um rascunho da IA",
     archived: "arquivou a issue",
     deleted: "moveu a issue para a lixeira",
@@ -41,6 +42,7 @@ export const ptBR = {
     initiativeUpdatePosted: "publicou um update da iniciativa",
     initiativeUpdated: "alterou os dados da iniciativa",
     projectUpdatePosted: "publicou um update do projeto",
+    projectUpdateOverdue: "lembrou o update do projeto",
     relationAdded: "adicionou uma relação",
     relationRemoved: "removeu uma relação",
     statusChanged: "alterou o status",
@@ -613,6 +615,7 @@ export const ptBR = {
       artifactUpdate: "Atualização de documento",
       intakeCreate: "Novo intake",
       issueCreate: "Nova issue",
+      projectUpdate: "Update semanal do projeto",
     },
     noTarget: "Sem alvo",
     noTeams: "Nenhum time neste workspace.",
@@ -636,6 +639,18 @@ export const ptBR = {
     teamRequired: "Escolha um time deste workspace antes de aplicar a edição.",
     teamSearch: "Buscar times",
     title: "Título",
+    weekly: {
+      body: "Texto do update",
+      health: "Saúde sugerida",
+      missing: "Faltam dados: {{ fields }}",
+      missingField: {
+        activity: "atividade",
+        issues: "issues",
+        milestones: "marcos",
+        updates: "updates publicados",
+      },
+      sources: "Fontes usadas",
+    },
   },
   live: {
     presenceLabel: "Também vendo: {{ names }}",
@@ -928,6 +943,11 @@ export const ptBR = {
       urlInvalid: "URL do webhook inválida",
       urlPortNotAllowed: "A porta da URL do webhook precisa ser 443",
     },
+    weeklyProjectUpdate: {
+      noDraft:
+        "A geração do rascunho semanal não produziu um rascunho. Tente gerar de novo.",
+      pendingExists: "Já existe um rascunho semanal pendente de revisão",
+    },
     workspace: {
       createFirst: "Crie um workspace para continuar",
       forbidden: "Sem permissão para alterar este workspace",
@@ -939,6 +959,7 @@ export const ptBR = {
   inbox: {
     all: "Todas",
     badgeAria: "{{ count }} notificações não lidas",
+    decisions: "Decisões",
     delete: "Apagar",
     empty: "Sua inbox está vazia.",
     emptyUnread: "Nenhuma notificação não lida.",
@@ -1461,6 +1482,7 @@ export const ptBR = {
     priorityChanged: "alterou a prioridade de {{ key }}",
     projectChanged: "alterou o projeto de {{ key }}",
     projectUpdate: "publicou um update em {{ project }}",
+    projectUpdateOverdue: "lembrou você de publicar um update em {{ project }}",
     relationAdded: "adicionou uma relação a {{ key }}",
     relationRemoved: "removeu uma relação de {{ key }}",
     restored: "restaurou {{ key }} da lixeira",
@@ -1583,6 +1605,20 @@ export const ptBR = {
     none: "Nenhuma",
     urgent: "Urgente",
   },
+  pendingDecision: {
+    agentDraft: "Rascunho da IA para revisar",
+    empty: "Nenhuma decisão esperando por você.",
+    intakeClarification: "Intake esperando sua resposta",
+    lead: "Líder: {{ name }}",
+    open: "Abrir",
+    openIntake: "Abrir o intake",
+    openRun: "Abrir a execução de IA",
+    projectUpdate: "Update do projeto atrasado",
+    recommendation: "Sugestão: {{ health }}",
+    system: "Cinzel",
+    title: "Decisões pendentes",
+    waitingSince: "esperando desde {{ when }}",
+  },
   project: {
     actions: "Ações do projeto",
     archivedBadge: "Arquivado",
@@ -1672,6 +1708,12 @@ export const ptBR = {
     updateMissing: "Sem update há {{ days }}d",
     updatePlaceholder: "Como está o projeto esta semana?",
     updates: "Updates",
+    weekly: {
+      action: "Gerar rascunho semanal",
+      generating: "Gerando rascunho…",
+      pending: "Há um rascunho semanal aguardando revisão.",
+      review: "Revisar rascunho",
+    },
     dateRange: "{{ start }} → {{ target }}",
     noStartDate: "Sem data",
     priority: "Prioridade",
@@ -1878,6 +1920,43 @@ export const ptBR = {
       title: "Labels",
       updated: "Label atualizada.",
     },
+    mcp: {
+      clients: {
+        claude: "Claude Code",
+        codex: "Codex",
+        pi: "pi",
+      },
+      copyFailed:
+        "Não foi possível copiar para a área de transferência. Selecione o texto e copie manualmente, ou tente de novo.",
+      guideEntry: "Abrir o guia de configuração do MCP",
+      origin: {
+        retry: "Tentar novamente",
+        unavailable: "Não foi possível ler a URL pública desta instância.",
+        waiting: "Determinando a URL desta instância…",
+      },
+      stepConnect: {
+        body: "Copiar e colar não confirma nada: reinicie o cliente e confirme que o Cinzel aparece nele como servidor conectado, com as tools esperadas. Sem isso, a configuração não está concluída.",
+        title: "Confirme a conexão",
+      },
+      stepKey: {
+        body: "Crie a chave de um agente do workspace na seção Agentes: escopo do workspace, escopos escolhidos e expiração obrigatória. Guarde-a ao criar: ela não será mostrada de novo. No cliente, a chave fica na variável {{ marker }} — a configuração referencia só o nome dela, e o Cinzel não a lê.",
+        cta: "Abrir Agentes",
+        title: "Emita a chave de agente",
+      },
+      stepSnippet: {
+        body: "Cole a configuração no arquivo que o cliente lê, na máquina que vai executá-lo, e defina a variável {{ marker }} com a chave.",
+        title: "Configure o cliente",
+      },
+      stepToolsets: {
+        body: "A lista é o conjunto que este servidor aceita. Sem seleção, o catálogo completo fica disponível; com seleção, só os toolsets escolhidos mais o grupo core. A seleção é fixa na URL: para mudar, reconfigure o cliente.",
+        core: "Selecione apenas core para limitar o catálogo a esse grupo.",
+        empty: "Sem seleção: catálogo completo.",
+        title: "Escolha os toolsets",
+      },
+      subtitle:
+        "Conecte Claude Code, Codex e pi a esta instância do Cinzel pelo MCP.",
+      title: "MCP",
+    },
     members: {
       changeRole: "Alterar papel",
       changeRoleFor: "Alterar papel de {{ name }}",
@@ -2068,6 +2147,9 @@ export const ptBR = {
     workspaces: "Workspaces",
     updateWorkspace: "Salvar alterações",
     notifications: {
+      agentDraftReview: "Revisão de rascunho da IA",
+      agentDraftReviewHint:
+        "Quando um rascunho gerado por IA espera a sua aprovação.",
       assigned: "Atribuição",
       assignedHint: "Quando uma issue é atribuída a você.",
       commented: "Comentários",
@@ -2077,6 +2159,9 @@ export const ptBR = {
       initiativeUpdate: "Updates de iniciativa",
       initiativeUpdateHint:
         "Quando uma iniciativa que você acompanha recebe um update.",
+      intakeClarification: "Pedido de informação em intake",
+      intakeClarificationHint:
+        "Quando o autor de um intake precisa responder a uma pergunta antes de ele avançar.",
       issueUpdates: "Outras mudanças na issue",
       issueUpdatesHint:
         "Prioridade, labels, prazo, estimativa, ciclo, projeto, título, descrição, relações, arquivamento e lixeira de uma issue que você acompanha.",
@@ -2086,6 +2171,9 @@ export const ptBR = {
       projectUpdate: "Updates de projeto",
       projectUpdateHint:
         "Quando um projeto que você acompanha recebe um update.",
+      projectUpdateOverdue: "Update de projeto atrasado",
+      projectUpdateOverdueHint:
+        "Quando um projeto que você lidera passa do intervalo de updates sem um.",
       statusChanged: "Mudança de status",
       statusChangedHint:
         "Quando o status de uma issue que você acompanha muda.",

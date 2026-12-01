@@ -4,19 +4,13 @@ on:
   pull_request:
     # Issue pull requests target a release/** branch; the release pull request
     # targets main. Both run the fast checks. ready_for_review starts the e2e
-    # suite when the release pull request leaves draft.
+    # suite when the release pull request leaves draft. Merging into main runs
+    # no tests here — the green release pull request is the last gate, and the
+    # release procedure re-checks before the merge that main is an ancestor of
+    # the tested head, so the merge lands exactly the tested tree. The Collab
+    # image still builds and publishes on that push, in collab-image.yml.
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main, "release/**"]
-    paths-ignore:
-      - "**/*.md"
-      - "planning/**"
-      - ".agents/**"
-      - "docs/**"
-      - ".gitignore"
-      - ".claude/**"
-      - ".pi/extensions/**"
-  push:
-    branches: [main]
     paths-ignore:
       - "**/*.md"
       - "planning/**"
@@ -64,10 +58,11 @@ jobs:
   e2e:
     name: e2e (node provider, shard ${{ matrix.shard }}/4)
     # The full e2e suite runs on the release pull request into main once it
-    # leaves draft (and on each new commit while it is ready), and on the push
-    # to main when the release merges. Issue pull requests (base release/**)
-    # and the release pull request while in draft keep the fast checks.
-    if: github.event_name == 'push' || (github.event.pull_request.draft == false && github.base_ref == 'main')
+    # leaves draft (and on each new commit while it is ready). Issue pull
+    # requests (base release/**) and the release pull request while in draft
+    # keep the fast checks, and the push that merges the release runs no
+    # tests: the green release pull request is the gate for main.
+    if: github.event.pull_request.draft == false && github.base_ref == 'main'
     concurrency:
       group: e2e-${{ github.event.pull_request.number || github.ref }}-${{ matrix.shard }}
       cancel-in-progress: true
@@ -119,7 +114,7 @@ jobs:
     env:
       EDGER_SMOKE_RUNTIME_DIR: ""
     # Same rule as the e2e job.
-    if: github.event_name == 'push' || (github.event.pull_request.draft == false && github.base_ref == 'main')
+    if: github.event.pull_request.draft == false && github.base_ref == 'main'
     concurrency:
       group: edger-smoke-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
