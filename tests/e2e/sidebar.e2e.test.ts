@@ -61,6 +61,86 @@ function preferenceWrite(page: Page, key: string) {
   )
 }
 
+/**
+ * Delays the app's own issue read (`listIssuesFn`) instead of inventing a
+ * failure: the route change is pending for real, so the URL is already
+ * committed while the page the user clicked is still on screen. `hold()`
+ * blocks and counts the next reads, `release()` lets them through, and
+ * nothing here pushes a URL the app did not navigate to. Registering the
+ * interception is awaited: a `page.route` still in flight can lose the race to
+ * the first read, and the test would then wait on a loader nobody is holding.
+ */
+async function holdIssueReads(page: Page) {
+  let gate = Promise.resolve()
+  let settle: () => void = () => {}
+  let held = 0
+  let holding = false
+  await page.route("**/_serverFn/**", async (route) => {
+    if (
+      holding &&
+      serverFnName(route.request().url()).startsWith("listIssuesFn")
+    ) {
+      held += 1
+      await gate
+    }
+    await route.continue()
+  })
+  return {
+    /** Reads that got caught since the last `hold()`. */
+    held: () => held,
+    hold() {
+      held = 0
+      gate = new Promise<void>((resolve) => {
+        settle = resolve
+      })
+      holding = true
+    },
+    release() {
+      holding = false
+      settle()
+    },
+  }
+}
+
+/** A workspace with one team, on the team's list. */
+async function openTeamList(page: Page) {
+  await signUpWithWorkspace(page)
+  const team = sidebar(page).getByTestId("sidebar-team").first()
+  const teamIssues = team.getByRole("link", { name: "Issues", exact: true })
+  await team.getByRole("link", { name: /·/ }).click()
+  await expect(page).toHaveURL(/\/issues\?team=/)
+  const teamId = new URL(page.url()).searchParams.get("team") ?? ""
+  return { teamId, teamIssues }
+}
+
+/**
+ * The same team's board, through a full load: the load clears the router's
+ * cache, so the next list/board switch always has something real to read.
+ */
+async function openTeamBoard(page: Page) {
+  const { teamId, teamIssues } = await openTeamList(page)
+  await gotoHydrated(page, `/board?team=${teamId}&layout=board`)
+  await expect(teamIssues).toHaveAttribute("data-active")
+  return { teamId, teamIssues }
+}
+
+/** The filter menu, with the Prioridade submenu open. */
+async function openPriorityFilter(page: Page) {
+  await page.getByTestId("issue-filters-trigger").click()
+  await page
+    .getByRole("menu", { name: "Adicionar filtro" })
+    .getByRole("menuitem", { name: "Prioridade" })
+    .click()
+}
+
+/** Alta in the filter menu, which navigates on every pick. */
+async function pickHighPriority(page: Page) {
+  await openPriorityFilter(page)
+  await page.getByRole("menuitemcheckbox", { name: "Alta" }).click()
+  await expect(page).toHaveURL(/priority=high/)
+  await page.keyboard.press("Escape")
+}
+
 test("recolhe, redimensiona e restaura a sidebar", async ({ page }) => {
   await signUpWithWorkspace(page)
   const panel = sidebar(page)
@@ -438,14 +518,7 @@ test("trocar para o quadro mantém o item atual do menu", async ({ page }) => {
   await expectOnlyActive(teamIssues)
 
   // The board's own controls rewrite the query and keep the view.
-  await page.getByTestId("issue-filters-trigger").click()
-  await page
-    .getByRole("menu", { name: "Adicionar filtro" })
-    .getByRole("menuitem", { name: "Prioridade" })
-    .click()
-  await page.getByRole("menuitemcheckbox", { name: "Alta" }).click()
-  await expect(page).toHaveURL(/priority=high/)
-  await page.keyboard.press("Escape")
+  await pickHighPriority(page)
   await expect(page).toHaveURL(/layout=board/)
   await expectOnlyActive(teamIssues)
 
@@ -513,4 +586,181 @@ test("trocar para o quadro mantém o item atual do menu", async ({ page }) => {
   await expectOnlyActive(workspaceBoard)
   await reload()
   await expectOnlyActive(workspaceBoard)
+})
+
+// CIN-111: the URL gets ahead of the committed view while a route change
+// reads. The header is what the user still has in hand, so it acts on the
+// query the URL carries; losing the filter they just applied is the defect.
+test("preserva o filtro aplicado quando a troca de layout carrega", async ({
+  page,
+}) => {
+  const { teamId, teamIssues } = await openTeamBoard(page)
+  const headerActions = page.locator('[data-slot="page-header-actions"]')
+  const boardIcon = headerActions.getByRole("button", { name: "Quadro" })
+  const display = headerActions.getByTestId("issue-display-trigger")
+  const listIcon = headerActions.getByRole("button", {
+    name: "Lista",
+    exact: true,
+  })
+  const pending = await holdIssueReads(page)
+  try {
+    pending.hold()
+    await pickHighPriority(page)
+    // The board's own read is in flight: the URL has the filter, the columns
+    // still show the old rows. The chips already speak for the URL.
+    await expect.poll(pending.held).toBeGreaterThan(0)
+    await expect(page).toHaveURL(/\/board\?.*priority=high/)
+    await expect(page.getByTestId("issue-filter-chips")).toBeVisible()
+    // The menu the user picks from reads the URL as well: Alta already shows
+    // as the filter in force, though the columns still deny it.
+    await openPriorityFilter(page)
+    await expect(
+      page.getByRole("menuitemcheckbox", { checked: true, name: "Alta" }),
+    ).toBeVisible()
+    await page.keyboard.press("Escape")
+    // The switch to the list acts on the filter the user applied, in the icon
+    // and in the menu's tab alike.
+    await expect(listIcon).toHaveAttribute("href", /priority=high/)
+    await display.click()
+    await expect(
+      page
+        .getByRole("menu", { name: "Exibição" })
+        .getByRole("tab", { name: "Lista" }),
+    ).toHaveAttribute("href", /priority=high/)
+    await page.keyboard.press("Escape")
+    await listIcon.click()
+    // The destination route commits with the filter and without the layout,
+    // while its list is still loading.
+    await expect(page).toHaveURL(/\/issues\?/)
+    const committed = new URL(page.url()).searchParams
+    expect(committed.get("priority")).toBe("high")
+    expect(committed.has("layout")).toBe(false)
+  } finally {
+    pending.release()
+  }
+  // After the response the destination holds the filter it was asked for, and
+  // its own controls are live again.
+  await boardIcon.waitFor()
+  const settled = new URL(page.url()).searchParams
+  expect(settled.get("priority")).toBe("high")
+  expect(settled.get("team")).toBe(teamId)
+  await expect(boardIcon).toHaveAttribute("href", /priority=high/)
+  await expect(teamIssues).toHaveAttribute("data-active")
+})
+
+// The same rule seen from the list, through the menu the card names: the tab
+// of a menu the user opened acts on the URL, not on the query the rows still
+// answer to.
+test("o menu de exibição leva o filtro que a lista acabou de aplicar", async ({
+  page,
+}) => {
+  const { teamId, teamIssues } = await openTeamList(page)
+  const headerActions = page.locator('[data-slot="page-header-actions"]')
+  const boardIcon = headerActions.getByRole("button", { name: "Quadro" })
+  const display = headerActions.getByTestId("issue-display-trigger")
+  const listIcon = headerActions.getByRole("button", {
+    name: "Lista",
+    exact: true,
+  })
+  const pending = await holdIssueReads(page)
+  try {
+    pending.hold()
+    await pickHighPriority(page)
+    // The list's own read is in flight, and the list is still the page the URL
+    // points at: its Display menu opens. The trigger, not the shortcut — the
+    // filter menu has just closed and is putting the focus back where it came
+    // from, which is the one moment the key is not the list's to take.
+    await expect.poll(pending.held).toBeGreaterThan(0)
+    await expect(page.getByTestId("issue-filter-chips")).toBeVisible()
+    await expect(boardIcon).toHaveAttribute("href", /priority=high/)
+    await expect(display).toBeEnabled()
+    await display.click()
+    const boardTab = page
+      .getByRole("menu", { name: "Exibição" })
+      .getByRole("tab", { name: "Quadro" })
+    await expect(boardTab).toHaveAttribute("href", /priority=high/)
+    await expect(boardTab).toHaveAttribute("href", /layout=board/)
+    await boardTab.click()
+    await expect(page).toHaveURL(/\/board\?/)
+    const committed = new URL(page.url()).searchParams
+    expect(committed.get("priority")).toBe("high")
+    expect(committed.get("layout")).toBe("board")
+    expect(committed.get("team")).toBe(teamId)
+  } finally {
+    pending.release()
+  }
+  // The board settles with the filter, and its own switch is back in play.
+  await expect(listIcon).toBeEnabled()
+  await expect(listIcon).toHaveAttribute("href", /priority=high/)
+  await expect(teamIssues).toHaveAttribute("data-active")
+})
+
+// A page the URL already left is not a surface the user can act on: its menu
+// is disabled, its shortcuts do nothing, and the destination gets both back.
+test("o menu de exibição só age na página que o usuário está vendo", async ({
+  page,
+}) => {
+  await openTeamBoard(page)
+  const headerActions = page.locator('[data-slot="page-header-actions"]')
+  const boardIcon = headerActions.getByRole("button", { name: "Quadro" })
+  const listIcon = headerActions.getByRole("button", {
+    name: "Lista",
+    exact: true,
+  })
+  const display = headerActions.getByTestId("issue-display-trigger")
+  const menu = page.getByRole("menu", { name: "Exibição" })
+  const filters = page.getByRole("menu", { name: "Adicionar filtro" })
+  const pending = await holdIssueReads(page)
+  try {
+    // Board → list. The board is still on screen under a URL that left it, so
+    // its menu is not actionable: not by click, not even by a click that
+    // reaches the disabled control.
+    pending.hold()
+    await listIcon.click()
+    await expect.poll(pending.held).toBeGreaterThan(0)
+    await expect(page).toHaveURL(/\/issues\?/)
+    await expect(display).toBeDisabled()
+    await display.click({ force: true })
+    await expect(menu).toHaveCount(0)
+    pending.release()
+
+    // The list's own menu is the user's, by click and by shortcut, and the tab
+    // inside it carries a real href.
+    await boardIcon.waitFor()
+    await expect(display).toBeEnabled()
+    await display.click()
+    await expect(menu.getByRole("tab", { name: "Quadro" })).toHaveAttribute(
+      "href",
+      /layout=board/,
+    )
+    await page.keyboard.press("Escape")
+    await expect(menu).toHaveCount(0)
+    await page.keyboard.press("Shift+V")
+    await expect(menu).toHaveCount(1)
+    await page.keyboard.press("Escape")
+
+    // List → board: the departing list's shortcuts open nothing, and its
+    // trigger is a disabled control on its way out.
+    pending.hold()
+    await boardIcon.click()
+    await expect.poll(pending.held).toBeGreaterThan(0)
+    await expect(page).toHaveURL(/\/board\?/)
+    await page.keyboard.press("Shift+V")
+    await page.keyboard.press("f")
+    await expect(menu).toHaveCount(0)
+    await expect(filters).toHaveCount(0)
+    await expect(display).toBeDisabled()
+  } finally {
+    pending.release()
+  }
+  // Settled, the same controls answer again: a disabled menu is a route that
+  // is loading, not a control that is gone.
+  await expect(page).toHaveURL(/\/board\?.*layout=board/)
+  await expect(display).toBeEnabled()
+  await display.click()
+  await expect(menu.getByRole("tab", { name: "Lista" })).toHaveAttribute(
+    "href",
+    /\/issues\?/,
+  )
+  await page.keyboard.press("Escape")
 })

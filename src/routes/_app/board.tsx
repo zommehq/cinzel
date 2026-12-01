@@ -73,6 +73,7 @@ import {
   unassignedColumn,
   useDragColumn,
 } from "@/lib/use-drag-column"
+import { useIssueLayoutTransition } from "@/lib/use-issue-layout-transition"
 import { cn } from "@/lib/utils"
 import {
   assignIssueFn,
@@ -159,12 +160,15 @@ function commitMove(move: ColumnMove) {
  * the current layout and only the groupings a column can stand for.
  */
 function BoardDisplayOptions({
+  disabled,
   grouping,
   onChange,
   onOpenChange,
   open,
   query,
 }: {
+  /** The board is no longer the page the URL points at (see the list's `IssueDisplayOptions`). */
+  disabled: boolean
   grouping: BoardGrouping
   open: boolean
   query: IssueQuery
@@ -188,12 +192,17 @@ function BoardDisplayOptions({
   }
 
   return (
-    <DropdownMenu modal={false} open={open} onOpenChange={onOpenChange}>
+    <DropdownMenu
+      modal={false}
+      open={disabled ? false : open}
+      onOpenChange={(next) => onOpenChange(disabled ? false : next)}
+    >
       <DropdownMenuTrigger
         render={
           <Button
             className={cn("text-muted-foreground", POPUP_OPEN_CLASS)}
             data-testid="issue-display-trigger"
+            disabled={disabled}
             variant="ghost"
           />
         }
@@ -261,6 +270,10 @@ function BoardPage() {
   const data = Route.useLoaderData()
   const search = Route.useSearch()
   const query = React.useMemo(() => parseIssueQuery(search), [search])
+  // The header's controls act on the query the URL carries and stop acting
+  // once the URL has left the board; the columns keep the rows the loader
+  // returned for the committed query.
+  const header = useIssueLayoutTransition("/board")
   const navigate = Route.useNavigate()
   const context = appRoute.useRouteContext()
   const router = useRouter()
@@ -439,7 +452,7 @@ function BoardPage() {
               counts={counts}
               open={filtersOpen}
               options={filterOptions}
-              query={query}
+              query={header.query}
               onChange={setQuery}
               onOpenChange={setFiltersOpen}
             />
@@ -448,7 +461,10 @@ function BoardPage() {
               nativeButton={false}
               render={
                 <Link
-                  search={serializeIssueQuery({ ...query, layout: undefined })}
+                  search={serializeIssueQuery({
+                    ...header.query,
+                    layout: undefined,
+                  })}
                   to="/issues"
                 />
               }
@@ -461,9 +477,10 @@ function BoardPage() {
         textActions={
           <>
             <BoardDisplayOptions
+              disabled={!header.current}
               grouping={grouping}
               open={displayOpen}
-              query={query}
+              query={header.query}
               onChange={setQuery}
               onOpenChange={setDisplayOpen}
             />
@@ -491,7 +508,7 @@ function BoardPage() {
       />
       <ActiveFilterChips
         options={filterOptions}
-        query={query}
+        query={header.query}
         onChange={setQuery}
       />
       {notice ? (
