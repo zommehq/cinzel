@@ -71,6 +71,7 @@ import { toIssueRow } from "@/lib/issue-row-model"
 import { withoutSettingsSearch } from "@/lib/settings-sections"
 import { isTypingTarget, pressedShortcut } from "@/lib/shortcuts"
 import { isTeamColor, isTeamIcon } from "@/lib/team-fields"
+import { useIssueLayoutTransition } from "@/lib/use-issue-layout-transition"
 import { useSelection } from "@/lib/use-selection"
 import { cn } from "@/lib/utils"
 import {
@@ -397,6 +398,10 @@ function IssuesPage() {
   const data = Route.useLoaderData()
   const search = Route.useSearch()
   const query = React.useMemo(() => parseIssueQuery(search), [search])
+  // The header's controls act on the query the URL carries and stop acting
+  // once the URL has left the list; the rows keep what the loader returned
+  // for the committed query.
+  const header = useIssueLayoutTransition("/issues")
   const navigate = Route.useNavigate()
   const context = appRoute.useRouteContext()
   const router = useRouter()
@@ -550,6 +555,10 @@ function IssuesPage() {
 
   const selectionRef = React.useRef(selection)
   selectionRef.current = selection
+  // The shortcut handlers below are registered once, so they read whether this
+  // page is still the current one through a ref.
+  const currentPageRef = React.useRef(header.current)
+  currentPageRef.current = header.current
   React.useEffect(() => {
     // Page-local shortcuts, Linear's: `F` filter, `Shift+V` display, `X`
     // select the row in focus, `Esc` clear.
@@ -568,14 +577,20 @@ function IssuesPage() {
       if (isTypingTarget(event.target, event)) return
       // Bare keys, ⌥ + key or nothing, by the user's shortcut mode.
       const key = pressedShortcut(event)
-      if (key === "f") {
+      if (key === "f" || key === "shift+v") {
+        // The two header popups only act on the page the URL points at: a
+        // popup opened on the page that is on its way out is destroyed when the
+        // destination mounts, so the key does nothing there (and swallows
+        // nothing, as a disabled control does not).
+        if (!currentPageRef.current) return
         event.preventDefault()
-        setDisplayOpen(false)
-        setFiltersOpen(true)
-      } else if (key === "shift+v") {
-        event.preventDefault()
-        setFiltersOpen(false)
-        setDisplayOpen(true)
+        if (key === "f") {
+          setDisplayOpen(false)
+          setFiltersOpen(true)
+        } else {
+          setFiltersOpen(false)
+          setDisplayOpen(true)
+        }
       } else if (key === "x") {
         const id = activeId.current
         if (!id) return
@@ -604,17 +619,22 @@ function IssuesPage() {
               counts={counts}
               open={filtersOpen}
               options={filterOptions}
-              query={query}
+              query={header.query}
               onChange={setQuery}
               onOpenChange={setFiltersOpen}
             />
             <IssueDisplayOptions
+              disabled={!header.current}
               open={displayOpen}
-              query={query}
+              query={header.query}
               onChange={setQuery}
               onOpenChange={setDisplayOpen}
             />
-            <SaveViewDialog mode="save" query={query} teams={shell.teams} />
+            <SaveViewDialog
+              mode="save"
+              query={header.query}
+              teams={shell.teams}
+            />
             {/*
               Trash is a list mode (the documents pattern): one toggle in
               the header actions, pressed while the trash list shows. The
@@ -628,7 +648,7 @@ function IssuesPage() {
               side="bottom"
               onClick={() =>
                 setQuery({
-                  ...query,
+                  ...header.query,
                   deleted: inTrash ? undefined : true,
                 })
               }
@@ -638,7 +658,9 @@ function IssuesPage() {
             <IconButton
               label={t("issues.board")}
               nativeButton={false}
-              render={<Link search={boardViewSearch(query)} to="/board" />}
+              render={
+                <Link search={boardViewSearch(header.query)} to="/board" />
+              }
               side="bottom"
             >
               <Columns2Icon />
@@ -652,7 +674,7 @@ function IssuesPage() {
               <Tabs
                 value={tabOf(query)}
                 onValueChange={(value) => {
-                  if (isIssueTab(value)) setQuery(withTab(query, value))
+                  if (isIssueTab(value)) setQuery(withTab(header.query, value))
                 }}
               >
                 <TabsList aria-label={t("issues.tabsAria")}>
@@ -678,7 +700,7 @@ function IssuesPage() {
       ) : null}
       <ActiveFilterChips
         options={filterOptions}
-        query={query}
+        query={header.query}
         onChange={setQuery}
       />
       <div

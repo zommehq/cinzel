@@ -68,6 +68,7 @@ export const defaultOrder: IssueOrder = "updated"
 export function IssueDisplayOptions({
   align = "end",
   className,
+  disabled = false,
   onChange,
   onOpenChange,
   open,
@@ -77,6 +78,14 @@ export function IssueDisplayOptions({
   /** Edge of the trigger the panel aligns to; defaults to `end`. */
   align?: "end" | "start"
   className?: string
+  /**
+   * The page these controls belong to is no longer the one the URL points at:
+   * the trigger renders as a disabled control and the menu stays shut, so a
+   * click on a page that is on its way out cannot open a menu that dies when
+   * the destination mounts. Callers that do not pass it keep the behavior of
+   * a page that is always current.
+   */
+  disabled?: boolean
   open: boolean
   query: IssueQuery
   /** Tooltip side; `bottom` (default) keeps it inside the inset panel. */
@@ -113,11 +122,16 @@ export function IssueDisplayOptions({
 
   return (
     <div className={cn("relative", className)}>
-      <DropdownMenu modal={false} open={open} onOpenChange={onOpenChange}>
+      <DropdownMenu
+        modal={false}
+        open={disabled ? false : open}
+        onOpenChange={(next) => onOpenChange(disabled ? false : next)}
+      >
         <DropdownMenuTrigger
           render={
             <IconButton
               data-testid="issue-display-trigger"
+              disabled={disabled}
               label={t("issues.display")}
               shortcut="⇧V"
               side={tooltipSide}
