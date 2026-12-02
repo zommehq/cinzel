@@ -30,6 +30,7 @@ import {
   account,
   activityEvent,
   artifact as artifactTable,
+  collabDocument,
   project as projectTable,
 } from "@/server/db/schema"
 import type { AppEnv } from "@/server/env"
@@ -424,6 +425,45 @@ async function updatedEvents(f: RpcFixture, targetId: string): Promise<number> {
         ),
       )
   ).length
+}
+
+/** The authorships the session's checkpoints have already made durable,
+ * read straight from the target's cache row (the same pending effects a
+ * finalize owes to convert into events). */
+async function pendingContributors(
+  f: RpcFixture,
+  targetType: string,
+  targetId: string,
+): Promise<string[]> {
+  const row = await f.fileDb.db.query.collabDocument.findFirst({
+    where: and(
+      eq(collabDocument.targetType, targetType),
+      eq(collabDocument.targetId, targetId),
+    ),
+  })
+  const parsed = JSON.parse(row?.pending ?? '{"contributors":[]}') as {
+    contributors: string[]
+  }
+  return parsed.contributors
+}
+
+/** Every `project.updated` trail of the target, with its actor kind: the
+ * agent's own write and the session's human trails stay distinguishable. */
+async function projectTrail(
+  f: RpcFixture,
+): Promise<{ actorKind: string; actorUserId: string | null }[]> {
+  return await f.fileDb.db
+    .select({
+      actorKind: activityEvent.actorKind,
+      actorUserId: activityEvent.actorUserId,
+    })
+    .from(activityEvent)
+    .where(
+      and(
+        eq(activityEvent.type, "project.updated"),
+        eq(activityEvent.targetId, f.projectId),
+      ),
+    )
 }
 
 describe("signed live-room writes on the real hub", () => {
@@ -1153,5 +1193,101 @@ describe("signed live-room writes on the real hub", () => {
     expect(after.status).toBe(200)
     expect(String(after.body?.content)).toContain("agent body AG")
     expect(String(after.body?.content)).not.toContain("queued agent")
+  }, 30_000)
+
+  test("the last exit after a committed write finalizes at close, not at the idle hook", async () => {
+    // The live audit of CIN-89: with the room's two contributions already
+    // checkpointed, the signed write committed and left the room dirty with
+    // no store scheduled behind it (its delta carries SERVER_ORIGIN, which
+    // skips the server's own store scheduling). Closing both tabs then met a
+    // dirty room, `beforeUnloadDocument` refused the unload — and the human
+    // trail waited for the idle hook or the invalid-room TTL. Both timers
+    // sit far outside this window: only the close itself may finalize.
+    const entries: CollabLog[] = []
+    const f = await fixture({
+      idleFinalizeMs: 300_000,
+      invalidRoomTtlMs: 300_000,
+      logger: (entry) => entries.push(entry),
+    })
+    const appUrl = `http://127.0.0.1:${f.port}`
+    const ownerCookie = await login(f.auth, appUrl, f.owner.actor.email)
+    const memberCookie = await login(f.auth, appUrl, f.member.email)
+    const owner = await provider(f, ownerCookie, `project:${f.projectId}`)
+    const member = await provider(f, memberCookie, `project:${f.projectId}`)
+    appendText(owner.document, " H1")
+    appendText(member.document, " M1")
+    // Both contributions are durable and sit in the session's pending cache:
+    // the exact pre-write state the live audit found.
+    await waitFor(
+      () => projectDescription(f),
+      (value) => value.includes("H1") && value.includes("M1"),
+    )
+    await waitFor(
+      () => pendingContributors(f, "project", f.projectId),
+      (value) =>
+        [...value].sort().join(",") ===
+        [f.member.userId, f.owner.userId].sort().join(","),
+    )
+    const read = await signedRpc(
+      f,
+      "read",
+      { id: f.projectId, kind: "project" },
+      undefined,
+    )
+    expect(read.status).toBe(200)
+    const live = String(read.body?.content)
+    const baseHash = String(read.body?.contentHash)
+    f.hooks.write = async ({ actor, canonicalHash, request }) =>
+      await updateProject(f.fileDb.db, {
+        actor,
+        description: request.content,
+        expectedDescriptionHash: canonicalHash,
+        projectId: f.projectId,
+        now: new Date(),
+      })
+    const response = await signedRpc(
+      f,
+      "write",
+      { id: f.projectId, kind: "project" },
+      { baseHash, content: `${live} AGENT` },
+    )
+    expect(response.status).toBe(200)
+    expect(response.body?.status).toBe("ok")
+    // The agent's own trail is already in the history from the command.
+    const beforeExit = await projectTrail(f)
+    expect(
+      beforeExit.filter((row) => row.actorKind === "ai_agent"),
+    ).toHaveLength(1)
+    // Both sessions close now, before the idle hook could ever run.
+    for (const handle of [owner, member]) {
+      destroyProvider(handle)
+      const index = openProviders.findIndex((h) => h.client === handle.client)
+      if (index >= 0) openProviders.splice(index, 1)
+    }
+    // The close carries the session to the end: the pending cache empties —
+    // on the baseline it holds both contributors until the timers — and the
+    // human trails land with it in the same finalize batch.
+    await waitFor(
+      () => pendingContributors(f, "project", f.projectId),
+      (value) => value.length === 0,
+      10_000,
+    )
+    const trail = await projectTrail(f)
+    expect(
+      new Set(
+        trail
+          .filter((row) => row.actorKind === "human")
+          .map((row) => row.actorUserId ?? ""),
+      ),
+    ).toEqual(new Set([f.owner.userId, f.member.userId]))
+    // One session, one finalize: the store's own unload carries the trail,
+    // and no second timer path records the same session again.
+    expect(entries.filter((entry) => entry.type === "finalize")).toHaveLength(1)
+    // The text of both authorships survives the close unchanged.
+    const final = await projectDescription(f)
+    expect(final).toContain("H1")
+    expect(final).toContain("M1")
+    expect(final).toContain("AGENT")
+    expect(entries.filter((entry) => entry.type === "storeFailed")).toEqual([])
   }, 30_000)
 })

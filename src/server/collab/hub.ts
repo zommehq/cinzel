@@ -1563,6 +1563,28 @@ export function createCollabHub(options: HubOptions): Server<CollabContext> {
             room.revision++
             room.dirty = true
             scheduleIdle(document, room)
+            // The published delta is a SERVER_ORIGIN transaction: the
+            // server's own update path skips store scheduling for it, so
+            // this commit must schedule the debounced checkpoint itself,
+            // exactly as the external poll does after merging a
+            // server-origin change. Without it the room stays dirty with
+            // no store ever coming: the last disconnect finds a dirty room,
+            // `beforeUnloadDocument` refuses the unload (which is where the
+            // description finalization lives) and the write waits for the
+            // idle hook or the invalid-room TTL instead of finalizing at
+            // the last exit like a human edit does. The domain text is
+            // already durable through the write hook; this store advances
+            // the room's checkpoint and clears the dirty flag.
+            const storeContext = room.contexts.values().next().value
+            if (storeContext)
+              void server.hocuspocus.storeDocumentHooks(document, {
+                clientsCount: document.getConnectionsCount(),
+                document,
+                documentName: document.name,
+                instance: server.hocuspocus,
+                lastContext: storeContext,
+                lastTransactionOrigin: SERVER_ORIGIN,
+              })
             return { output: { kind: "write", result }, status: "ok" }
           } finally {
             derived.destroy()
