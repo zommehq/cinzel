@@ -7,6 +7,7 @@ import {
   lt,
   notInArray,
   type SQL,
+  type SQLWrapper,
   sql,
 } from "drizzle-orm"
 import {
@@ -29,6 +30,7 @@ import {
   user,
 } from "@/server/db/schema"
 import { insertWhen, runAtomic } from "@/server/db/transaction"
+import { ValidationError } from "@/server/errors"
 import type { WorkspaceActor } from "./actor"
 import { directedNotificationFanOut, fanOutEvent } from "./notification"
 import type { AppDatabase } from "./types"
@@ -69,9 +71,98 @@ export interface PendingDecision {
   recommendation: ProjectUpdateHealth | null
 }
 
+/** One page of the queue (CIN-136): a slice of the total order, and where
+ * the next slice starts. `nextCursor` is opaque — a position, never a
+ * filter the client may build or read.
+ */
+export interface PendingDecisionPage {
+  items: PendingDecision[]
+  nextCursor: string | null
+}
+
 /**
- * The actor's pending decisions, oldest wait first. Nothing here writes:
- * reading the queue — or reading a notice — never resolves an item.
+ * The page size and cap the inbox list already practices for notifications
+ * (`notificationListMax`): the queue ships the same bounds.
+ */
+export const pendingDecisionsListMax = 100
+
+/** The decoded position of a page in the queue's total order. */
+interface PendingDecisionCursor {
+  createdAt: number
+  id: string
+  kind: PendingDecision["kind"]
+}
+
+// The three parts of the total order joined by dots. Opaque to the client,
+// fully re-validated here before use: a malformed cursor is refused, never
+// ignored (a wrong shape silently read as the first page would duplicate or
+// drop rows on a stale screen). The id charset is what `generateId` and the
+// queue's own targets produce; the timestamp stays a safe integer, so the
+// compared position is the emitted one exactly (every emitted cursor comes
+// back through this same check).
+const cursorPattern =
+  /^(0|[1-9][0-9]{0,15})\.(agent_draft|intake_clarification|project_update)\.([a-z0-9-]{1,64})$/
+
+function parsePendingDecisionCursor(value: string): PendingDecisionCursor {
+  const match = cursorPattern.exec(value)
+  const createdAt = match ? Number(match[1]) : Number.NaN
+  if (!match || !Number.isSafeInteger(createdAt)) {
+    throw new ValidationError("errors.pendingDecision.cursorInvalid")
+  }
+  return {
+    createdAt,
+    id: match[3],
+    kind: match[2] as PendingDecision["kind"],
+  }
+}
+
+function cursorAfter(row: PendingDecision): string {
+  return `${row.createdAt.getTime()}.${row.kind}.${row.id}`
+}
+
+/**
+ * The rows of one source strictly after the cursor in the queue's order.
+ * The source's kind is a constant of this call, so the comparison against
+ * the cursor's kind is decided per source, and the id separates only rows
+ * of the very same instant and kind — which makes the order total across
+ * the sources even when two of them carry the same id.
+ */
+function afterCursor(
+  createdAt: SQLWrapper,
+  id: SQLWrapper,
+  kind: PendingDecision["kind"],
+  cursor: PendingDecisionCursor,
+): SQL {
+  return sql`(${createdAt} > ${cursor.createdAt} or (${createdAt} = ${cursor.createdAt} and (${kind} > ${cursor.kind} or (${kind} = ${cursor.kind} and ${id} > ${cursor.id}))))`
+}
+
+/**
+ * The queue's total order: oldest wait first; the kind (its natural text
+ * order, the one the SQL predicates compare with) then the id separate
+ * equal instants. Matches the per-source `order by createdAt, id` because
+ * the kind is constant inside a source.
+ */
+function comparePendingDecisions(
+  a: PendingDecision,
+  b: PendingDecision,
+): number {
+  const byAge = a.createdAt.getTime() - b.createdAt.getTime()
+  if (byAge !== 0) return byAge
+  if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+}
+
+/**
+ * The actor's pending decisions, oldest wait first, in pages (CIN-136).
+ * Nothing here writes: reading the queue — or reading a notice, or any
+ * page — never resolves an item.
+ *
+ * The page is assembled from the three sources, each queried for its own
+ * slice after the cursor (`limit + 1` rows: one page plus the continuation
+ * proof, so the backlog never loads to be cut in JS). The merged slice is
+ * the global order: each source's slice is that order restricted to the
+ * source, so the first `limit` merged rows are exactly the next page, and
+ * anything left over is the proof that one more page exists.
  *
  * Three sources, each derived the same way its own surface derives it:
  *
@@ -93,10 +184,20 @@ export interface PendingDecision {
 export async function listPendingDecisions(
   db: AppDatabase,
   actor: WorkspaceActor,
-  input: { now?: Date } = {},
-): Promise<PendingDecision[]> {
+  input: { cursor?: string; limit?: number; now?: Date } = {},
+): Promise<PendingDecisionPage> {
   const now = input.now ?? new Date()
+  const limit = Math.min(
+    Math.max(1, Math.trunc(input.limit ?? pendingDecisionsListMax)),
+    pendingDecisionsListMax,
+  )
   const dueBefore = now.getTime() - updateCadenceDays * dayMs
+  const cursor =
+    input.cursor === undefined
+      ? undefined
+      : parsePendingDecisionCursor(input.cursor)
+  // One row past the page, per source: the continuation proof.
+  const probeLimit = limit + 1
 
   // Same shape as `listPendingAgentDraftRuns`' target guard: a draft whose
   // record left this workspace (or its trash) hides from the decision
@@ -122,121 +223,164 @@ export async function listPendingDecisions(
         and ${team.workspaceId} = ${actor.workspaceId}))
   )`
 
-  const drafts = await db
-    .select({
-      createdAt: agentDraft.createdAt,
-      id: agentDraft.id,
-      // The weekly report draft (CIN-132's kind) carries its suggestion as a
-      // health in the payload and its record as the project target. Project the
-      // health raw and validate it in TS below (an unexpected value, JSON type
-      // or null yields no recommendation); scope both projections to the weekly
-      // kind so a stray `$.health` on another draft kind stays ignored.
-      recommendationHealth: sql<
-        string | null
-      >`case when ${agentDraft.kind} = 'project.update' and ${agentDraft.targetType} = 'project'
+  const draftRows = (
+    await db
+      .select({
+        createdAt: agentDraft.createdAt,
+        id: agentDraft.id,
+        // The weekly report draft (CIN-132's kind) carries its suggestion as a
+        // health in the payload and its record as the project target. Project the
+        // health raw and validate it in TS below (an unexpected value, JSON type
+        // or null yields no recommendation); scope both projections to the weekly
+        // kind so a stray `$.health` on another draft kind stays ignored.
+        recommendationHealth: sql<
+          string | null
+        >`case when ${agentDraft.kind} = 'project.update' and ${agentDraft.targetType} = 'project'
         then cast(json_extract(${agentDraft.payload}, '$.health') as text) end`,
-      targetId: agentDraft.runId,
-      targetTitle: sql<string>`coalesce(
+        targetId: agentDraft.runId,
+        targetTitle: sql<string>`coalesce(
         case when ${agentDraft.kind} = 'project.update' and ${agentDraft.targetType} = 'project'
           then ${project.name} end,
         json_extract(${agentDraft.payload}, '$.title'),
         ${agentDraft.kind}
       )`,
-    })
-    .from(agentDraft)
-    .innerJoin(
-      agentRun,
-      and(
-        eq(agentRun.id, agentDraft.runId),
-        eq(agentRun.workspaceId, actor.workspaceId),
-      ),
-    )
-    // The weekly draft's project name (the target guard below already keeps
-    // the row live and in this workspace; the join adds nothing by itself).
-    .leftJoin(
-      project,
-      and(
-        eq(agentDraft.targetType, "project"),
-        eq(project.id, agentDraft.targetId),
-        eq(project.workspaceId, actor.workspaceId),
-      ),
-    )
-    .where(
-      and(
-        eq(agentDraft.workspaceId, actor.workspaceId),
-        eq(agentDraft.status, "pending"),
-        eq(agentRun.actorUserId, actor.userId),
-        targetStillHere,
-      ),
-    )
+      })
+      .from(agentDraft)
+      .innerJoin(
+        agentRun,
+        and(
+          eq(agentRun.id, agentDraft.runId),
+          eq(agentRun.workspaceId, actor.workspaceId),
+        ),
+      )
+      // The weekly draft's project name (the target guard below already keeps
+      // the row live and in this workspace; the join adds nothing by itself).
+      .leftJoin(
+        project,
+        and(
+          eq(agentDraft.targetType, "project"),
+          eq(project.id, agentDraft.targetId),
+          eq(project.workspaceId, actor.workspaceId),
+        ),
+      )
+      .where(
+        and(
+          eq(agentDraft.workspaceId, actor.workspaceId),
+          eq(agentDraft.status, "pending"),
+          eq(agentRun.actorUserId, actor.userId),
+          targetStillHere,
+          cursor
+            ? afterCursor(
+                agentDraft.createdAt,
+                agentDraft.id,
+                "agent_draft",
+                cursor,
+              )
+            : undefined,
+        ),
+      )
+      // Per-source order: the merge's order restricted to this source, so the
+      // cursor and the database agree on the same total order.
+      .orderBy(asc(agentDraft.createdAt), asc(agentDraft.id))
+      .limit(probeLimit)
+  ).map((row) => ({
+    createdAt: row.createdAt,
+    id: row.id,
+    kind: "agent_draft" as const,
+    leadName: null,
+    recommendation:
+      row.recommendationHealth !== null &&
+      isProjectUpdateHealth(row.recommendationHealth)
+        ? row.recommendationHealth
+        : null,
+    targetId: row.targetId,
+    targetTitle: row.targetTitle,
+  }))
 
-  const clarifications = await db
-    .select({
-      createdAt: intake.updatedAt,
-      id: intake.id,
-      targetId: intake.id,
-      targetTitle: intake.title,
-    })
-    .from(intake)
-    .where(
-      and(
-        eq(intake.workspaceId, actor.workspaceId),
-        eq(intake.createdByUserId, actor.userId),
-        eq(intake.status, "needs_info"),
-      ),
-    )
+  const clarificationRows = (
+    await db
+      .select({
+        createdAt: intake.updatedAt,
+        id: intake.id,
+        targetId: intake.id,
+        targetTitle: intake.title,
+      })
+      .from(intake)
+      .where(
+        and(
+          eq(intake.workspaceId, actor.workspaceId),
+          eq(intake.createdByUserId, actor.userId),
+          eq(intake.status, "needs_info"),
+          cursor
+            ? afterCursor(
+                intake.updatedAt,
+                intake.id,
+                "intake_clarification",
+                cursor,
+              )
+            : undefined,
+        ),
+      )
+      .orderBy(asc(intake.updatedAt), asc(intake.id))
+      .limit(probeLimit)
+  ).map((row) => ({
+    createdAt: row.createdAt,
+    id: row.id,
+    kind: "intake_clarification" as const,
+    leadName: null,
+    recommendation: null,
+    targetId: row.targetId,
+    targetTitle: row.targetTitle,
+  }))
 
-  const overdueProjects = await db
-    .select({
-      createdAt: project.lastUpdateAt,
-      id: project.id,
-      leadName: user.name,
-      targetId: project.id,
-      targetTitle: project.name,
-    })
-    .from(project)
-    .leftJoin(user, eq(user.id, project.leadUserId))
-    .where(
-      and(
-        eq(project.workspaceId, actor.workspaceId),
-        eq(project.leadUserId, actor.userId),
-        overdueProjectCondition(dueBefore),
-      ),
-    )
+  const overdueRows = (
+    await db
+      .select({
+        createdAt: project.lastUpdateAt,
+        id: project.id,
+        leadName: user.name,
+        targetId: project.id,
+        targetTitle: project.name,
+      })
+      .from(project)
+      .leftJoin(user, eq(user.id, project.leadUserId))
+      .where(
+        and(
+          eq(project.workspaceId, actor.workspaceId),
+          eq(project.leadUserId, actor.userId),
+          overdueProjectCondition(dueBefore),
+          cursor
+            ? afterCursor(
+                project.lastUpdateAt,
+                project.id,
+                "project_update",
+                cursor,
+              )
+            : undefined,
+        ),
+      )
+      .orderBy(asc(project.lastUpdateAt), asc(project.id))
+      .limit(probeLimit)
+  ).map((row) => ({
+    createdAt: row.createdAt as Date,
+    id: row.id,
+    kind: "project_update" as const,
+    leadName: row.leadName,
+    recommendation: null,
+    targetId: row.targetId,
+    targetTitle: row.targetTitle,
+  }))
 
-  return [
-    ...drafts.map((row) => ({
-      createdAt: row.createdAt,
-      id: row.id,
-      kind: "agent_draft" as const,
-      leadName: null,
-      recommendation:
-        row.recommendationHealth !== null &&
-        isProjectUpdateHealth(row.recommendationHealth)
-          ? row.recommendationHealth
-          : null,
-      targetId: row.targetId,
-      targetTitle: row.targetTitle,
-    })),
-    ...clarifications.map((row) => ({
-      createdAt: row.createdAt,
-      id: row.id,
-      kind: "intake_clarification" as const,
-      leadName: null,
-      recommendation: null,
-      targetId: row.targetId,
-      targetTitle: row.targetTitle,
-    })),
-    ...overdueProjects.map((row) => ({
-      createdAt: row.createdAt as Date,
-      id: row.id,
-      kind: "project_update" as const,
-      leadName: row.leadName,
-      recommendation: null,
-      targetId: row.targetId,
-      targetTitle: row.targetTitle,
-    })),
-  ].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+  const merged = [...draftRows, ...clarificationRows, ...overdueRows].sort(
+    comparePendingDecisions,
+  )
+  const hasMore = merged.length > limit
+  const items = merged.slice(0, limit)
+  const last = items.at(-1)
+  return {
+    items,
+    nextCursor: hasMore && last ? cursorAfter(last) : null,
+  }
 }
 
 /** The project predicate of an overdue update: lead, live, past the cadence. */

@@ -658,6 +658,9 @@ export const ptBR = {
   },
   errors: {
     live: { cursorInvalid: "Cursor de atualização inválido." },
+    pendingDecision: {
+      cursorInvalid: "Cursor da fila de decisões inválido.",
+    },
     auth: {
       signupClosed: "Cadastro fechado: o acesso é por convite",
     },

@@ -660,6 +660,9 @@ export const en: Dictionary = {
   },
   errors: {
     live: { cursorInvalid: "Invalid live update cursor." },
+    pendingDecision: {
+      cursorInvalid: "Invalid pending-decision cursor.",
+    },
     auth: {
       signupClosed: "Sign-ups are closed: access is invite-only",
     },
