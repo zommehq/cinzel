@@ -641,6 +641,15 @@ export const ptBR = {
     title: "Título",
     weekly: {
       body: "Texto do update",
+      decided: {
+        applied:
+          "O rascunho semanal já foi aprovado na revisão. O update foi publicado.",
+        at: "Decisão registrada em {{ when }}.",
+        atBy: "Decisão registrada por {{ name }} em {{ when }}.",
+        rejected:
+          "O rascunho semanal já foi rejeitado na revisão. Nada foi publicado.",
+        trail: "Ver a atividade do projeto",
+      },
       health: "Saúde sugerida",
       missing: "Faltam dados: {{ fields }}",
       missingField: {

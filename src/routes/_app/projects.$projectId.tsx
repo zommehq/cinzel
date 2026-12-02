@@ -125,18 +125,26 @@ type ProjectTab = (typeof projectTabs)[number]
 
 type ProjectSearch = {
   milestone?: string
+  tab?: ProjectTab
 }
 
 type ProjectArtifactPage = Awaited<ReturnType<typeof listArtifactsFn>>
 type ProjectArtifactCursor = NonNullable<ProjectArtifactPage["nextCursor"]>
 
 function projectSearch(search: Record<string, unknown>): ProjectSearch {
+  const parsed: ProjectSearch = {}
   const raw = search.milestone
   const value = Array.isArray(raw) ? raw[0] : raw
-  if (typeof value !== "string") return {}
-  const milestone = value.split(",")[0]?.trim() ?? ""
-  if (!milestone || milestone.length > 64) return {}
-  return { milestone }
+  if (typeof value === "string") {
+    const milestone = value.split(",")[0]?.trim() ?? ""
+    if (milestone && milestone.length <= 64) parsed.milestone = milestone
+  }
+  // A decision link can open a tab by name; an unknown value falls back to
+  // the default overview, never to an arbitrary string.
+  const rawTab = search.tab
+  const tabValue = Array.isArray(rawTab) ? rawTab[0] : rawTab
+  if (isProjectTab(tabValue)) parsed.tab = tabValue
+  return parsed
 }
 
 function isProjectTab(value: unknown): value is ProjectTab {
@@ -346,7 +354,7 @@ function ProjectDetailPage() {
   const [linking, setLinking] = React.useState(false)
   const [composerOpen, setComposerOpen] = React.useState(false)
   const [tab, setTab] = React.useState<ProjectTab>(
-    search.milestone ? "issues" : "overview",
+    search.milestone ? "issues" : (search.tab ?? "overview"),
   )
   const [artifactDialogOpen, setArtifactDialogOpen] = React.useState(false)
   const [extraArtifacts, setExtraArtifacts] = React.useState<ArtifactSummary[]>(
@@ -397,6 +405,15 @@ function ProjectDetailPage() {
   React.useEffect(() => {
     if (milestoneParam) setTab("issues")
   }, [milestoneParam])
+  // A decision link on another screen can deep-link a tab; follow the
+  // parameter when it changes, without fighting a manual tab click
+  // (the parameter does not move on a manual switch).
+  const tabParam = search.tab ?? ""
+  React.useEffect(() => {
+    // The milestone filter keeps its existing precedence over the tab.
+    if (milestoneParam) return
+    if (isProjectTab(tabParam)) setTab(tabParam)
+  }, [milestoneParam, tabParam])
   const [initiativeError, setInitiativeError] = React.useState<string | null>(
     null,
   )
