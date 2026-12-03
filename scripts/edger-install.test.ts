@@ -1,6 +1,8 @@
 import { spawn, spawnSync } from "node:child_process"
 import {
   chmodSync,
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -12,6 +14,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, test, vi } from "vitest"
+import { parse as parseYaml } from "yaml"
 import {
   assertSemver,
   collectInstallEnv,
@@ -26,9 +29,11 @@ import { buildChildEnv } from "./lib/child-env"
 import { fillLocalManifest } from "./lib/edger-local-manifest"
 import {
   ApprovedSecretNames,
+  assertManifestSecrets,
   assertNoSecretEnvCollision,
   BridgeSecretName,
   manifestSecretNames,
+  TelegramSecretName,
 } from "./lib/edger-manifest"
 import { redactSecrets } from "./lib/redact"
 
@@ -44,6 +49,9 @@ const email = "cinzel-notify@example.com"
 const mcp = "mcp-key-should-not-enter-manifest"
 const opencodeKey = "opencode-zen-test-key-secret"
 const envName = "env-production-marker"
+// CIN-76: a bot token the operator environment happens to carry; it must
+// never enable the feature, enter the package or reach any log.
+const botToken = "tg-token-should-never-print-xyz"
 const secrets = [
   secret,
   rootKey,
@@ -56,6 +64,7 @@ const secrets = [
   mcp,
   opencodeKey,
   envName,
+  botToken,
 ]
 
 const ADMIN_SCRIPT = `const configPath = process.argv[2]
@@ -154,6 +163,7 @@ function installEnv(): Record<string, string> {
     CINZEL_MCP_API_KEY: mcp,
     ROOT_API_KEY: rootKey,
     TRUSTED_ORIGINS: "   ",
+    TELEGRAM_BOT_TOKEN: botToken,
   }
 }
 
@@ -1521,6 +1531,971 @@ describe("edger-install", () => {
         rmSync(pkg.parent, { recursive: true, force: true })
       }
     } finally {
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  // CIN-76: a configured bot ships the public username, one exact egress
+  // grant and the vault name. The token value never comes from the installer:
+  // its raw presence in the environment configures nothing and stays out.
+  function telegramEnvValues(username: string): Map<string, string> {
+    return collectInstallEnv({
+      ...installEnv(),
+      TELEGRAM_BOT_USERNAME: username,
+    })
+  }
+
+  function telegramFilled(username: string): string {
+    return fillManifest(
+      readFileSync(join(root, "edger/manifest.yaml"), "utf8"),
+      null,
+      "1.2.3",
+      telegramEnvValues(username),
+    )
+  }
+
+  test.each([
+    ["cinzel_notify_bot", "cinzel_notify_bot"],
+    ["abcde", "abcde"],
+    ["Z9_9z", "Z9_9z"],
+    ["a".repeat(32), "a".repeat(32)],
+    [" MyTelegramBot ", "MyTelegramBot"],
+    ["TelegramBot42", "TelegramBot42"],
+  ])(
+    "packs the bot username %s canonical with the exact grant and vault name",
+    (_input, canonical) => {
+      const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+      const filled = telegramFilled(_input)
+      expect(filled).toContain(`TELEGRAM_BOT_USERNAME: "${canonical}"`)
+      const block = allowNetBlock(filled)
+      expect(block.split("api.telegram.org:443").length - 1).toBe(1)
+      expect(block).toContain("cinzel.edger.svc.cluster.local:8080")
+      expect(block).toContain("api.cloudflare.com:443")
+      expect(block).toContain("ai-gateway.vercel.sh:443")
+      expect(block).toContain(
+        "1427e570ac9806fcc2626c20e0d38b3d.r2.cloudflarestorage.com:443",
+      )
+      expect(manifestSecretNames(filled)).toEqual([
+        ...ApprovedSecretNames,
+        TelegramSecretName,
+      ])
+      expect(filled).not.toMatch(/^ {2}TELEGRAM_BOT_TOKEN:/m)
+      expect(filled).not.toContain(botToken)
+      expect(manifestSecretNames(template)).toEqual(ApprovedSecretNames)
+    },
+  )
+
+  test.each([
+    "@cinzel_bot",
+    "cinzel-bot",
+    "cinzel.bot",
+    "cinzel bot",
+    "cinzel/bot",
+    "cinzel:bot",
+    "cinzel#tag",
+    "abcd",
+    "a".repeat(33),
+    "1bot_ab",
+    "_bot_ab",
+    "https://t.me/cinzel_bot",
+    "cinzel@t.me",
+    "botname\nsecrets:\n  - X",
+    "bot\rtoken",
+    "🤖bot1234",
+    "bot;443",
+    "api.telegram.org:443",
+  ])(
+    "refuses the bot username %s naming the option without the value",
+    (bad) => {
+      let message = ""
+      try {
+        collectInstallEnv({ ...installEnv(), TELEGRAM_BOT_USERNAME: bad })
+      } catch (error) {
+        message = error instanceof Error ? error.message : ""
+      }
+      expect(message, bad).toMatch(/TELEGRAM_BOT_USERNAME/)
+      expect(message, bad).not.toContain(bad)
+      // The fill re-validates a direct map, independent of collectInstallEnv.
+      const values = collectInstallEnv(installEnv())
+      values.set("TELEGRAM_BOT_USERNAME", bad)
+      let fillMessage = ""
+      try {
+        fillManifest(
+          readFileSync(join(root, "edger/manifest.yaml"), "utf8"),
+          null,
+          "1.2.3",
+          values,
+        )
+      } catch (error) {
+        fillMessage = error instanceof Error ? error.message : ""
+      }
+      expect(fillMessage, bad).toMatch(/TELEGRAM_BOT_USERNAME/)
+      expect(fillMessage, bad).not.toContain(bad)
+    },
+  )
+
+  test.each([
+    ["absent", undefined],
+    ["empty", ""],
+    ["blank", "   "],
+  ] as const)(
+    "keeps the bot unconfigured when the username is %s",
+    (_label, value) => {
+      const env = installEnv()
+      if (value === undefined) delete env.TELEGRAM_BOT_USERNAME
+      else env.TELEGRAM_BOT_USERNAME = value
+      const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+      const filled = fillManifest(
+        template,
+        null,
+        "1.2.3",
+        collectInstallEnv(env),
+      )
+      // The raw TELEGRAM_BOT_TOKEN every installEnv carries stays inert.
+      expect(filled).not.toContain("TELEGRAM_BOT")
+      expect(allowNetBlock(filled)).toBe(allowNetBlock(template))
+      expect(manifestSecretNames(filled)).toEqual(ApprovedSecretNames)
+    },
+  )
+
+  test.each([
+    "api.telegram.org:443",
+    '"api.telegram.org:443"',
+    "'api.telegram.org:443' # existing",
+    "API.Telegram.org:443",
+    '"API.TELEGRAM.ORG:443"',
+  ])("does not duplicate an equivalent bot grant %s", (entry) => {
+    const template = readFileSync(
+      join(root, "edger/manifest.yaml"),
+      "utf8",
+    ).replace("allowNet:\n", `allowNet:\n  - ${entry}\n`)
+    const filled = fillManifest(
+      template,
+      null,
+      "1.2.3",
+      telegramEnvValues("cinzel_notify_bot"),
+    )
+    const block = allowNetBlock(filled).toLowerCase()
+    expect(block.split("api.telegram.org:443").length - 1).toBe(1)
+    expect(manifestSecretNames(filled)).toEqual([
+      ...ApprovedSecretNames,
+      TelegramSecretName,
+    ])
+  })
+
+  test("retains a bot vault name already declared once", () => {
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const declaration = `  - ${TelegramSecretName}\n`
+    const configured = template.replace(
+      "secrets:\n",
+      `secrets:\n${declaration}`,
+    )
+    const values = telegramEnvValues("cinzel_notify_bot")
+    const filled = fillManifest(configured, null, "1.2.3", values)
+
+    expect(manifestSecretNames(filled).sort()).toEqual(
+      [...ApprovedSecretNames, TelegramSecretName].sort(),
+    )
+    expect(() =>
+      fillManifest(
+        configured.replace(declaration, declaration + declaration),
+        null,
+        "1.2.3",
+        values,
+      ),
+    ).toThrow(/manifest secrets mismatch:.*repeated \[TELEGRAM_BOT_TOKEN\]/)
+  })
+
+  test("refuses the bot vault name in env, naming it without the value", () => {
+    // Unconditional: the collision holds even with the bot unconfigured.
+    expect(() =>
+      assertNoSecretEnvCollision(
+        'env:\n  "TELEGRAM_BOT_TOKEN": "fixture-token-value"\n',
+      ),
+    ).toThrow("manifest secret TELEGRAM_BOT_TOKEN must not also appear in env")
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const forged = template.replace(
+      "env:\n",
+      'env:\n  "TELEGRAM_BOT_TOKEN": "fixture-token-value"\n',
+    )
+    let message = ""
+    try {
+      fillManifest(
+        forged,
+        null,
+        "1.2.3",
+        telegramEnvValues("cinzel_notify_bot"),
+      )
+    } catch (error) {
+      message = error instanceof Error ? error.message : ""
+    }
+    expect(message).toMatch(/TELEGRAM_BOT_TOKEN must not also appear/)
+    expect(message).not.toContain("fixture-token-value")
+  })
+
+  test.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ] as const)(
+    "keeps strict secret-name policy with bridge on %s and bot on %s",
+    (bridgeOn, botOn) => {
+      const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+      const env = installEnv()
+      if (bridgeOn) {
+        env.COLLAB_ENABLED = "true"
+        env.COLLAB_LIVE_RPC_URL = "https://hub.test"
+      }
+      if (botOn) env.TELEGRAM_BOT_USERNAME = "cinzel_notify_bot"
+      const filled = fillManifest(
+        template,
+        null,
+        "1.2.3",
+        collectInstallEnv(env),
+      )
+      const expected: string[] = [...ApprovedSecretNames]
+      if (bridgeOn) expected.push(BridgeSecretName)
+      if (botOn) expected.push(TelegramSecretName)
+      expect(manifestSecretNames(filled)).toEqual(expected)
+      expect(allowNetBlock(filled).includes("hub.test:443")).toBe(bridgeOn)
+      expect(allowNetBlock(filled).includes("api.telegram.org:443")).toBe(botOn)
+      // The configuration's own policy accepts; the opposite one refuses.
+      expect(() =>
+        assertManifestSecrets(
+          filled,
+          bridgeOn ? "required" : "forbidden",
+          botOn ? "required" : "forbidden",
+        ),
+      ).not.toThrow()
+      expect(() =>
+        assertManifestSecrets(
+          filled,
+          bridgeOn ? "required" : "forbidden",
+          botOn ? "forbidden" : "required",
+        ),
+      ).toThrow(/manifest secrets mismatch/)
+    },
+  )
+
+  test("redacts a Telegram bot token value the operator environment happens to carry", () => {
+    const value = "telegram-token-value-32-bytes-fixture"
+    expect(
+      redactSecrets(`webhook rejected for ${value}`, {
+        TELEGRAM_BOT_TOKEN: value,
+      }),
+    ).toBe("webhook rejected for [redacted]")
+  })
+
+  test("never inherits the bot token into installer subprocesses", () => {
+    const child = buildChildEnv({
+      TELEGRAM_BOT_TOKEN: "vault-value-never-inherited",
+      PATH: "/bin",
+    })
+    expect("TELEGRAM_BOT_TOKEN" in child).toBe(false)
+  })
+
+  test("packs the configured bot and bridge together into the real zip", () => {
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-telegram-zip-"))
+    try {
+      const env = {
+        ...installEnv(),
+        COLLAB_ENABLED: "true",
+        COLLAB_LIVE_RPC_URL: "https://hub.test",
+        TELEGRAM_BOT_USERNAME: " cinzel_notify_bot ",
+        TELEGRAM_BOT_TOKEN: "vault-value-never-serialized",
+      }
+      const pkg = createInstallPackage({
+        artifactDir: fixture,
+        env,
+        envValues: collectInstallEnv(env),
+        host: null,
+        tempParent: scratch,
+        version: "1.2.3",
+      })
+      try {
+        const manifest = unzipEntry(pkg.zipPath, "manifest.yaml")
+        expect(manifest).toContain('TELEGRAM_BOT_USERNAME: "cinzel_notify_bot"')
+        expect(
+          allowNetBlock(manifest).split("api.telegram.org:443").length - 1,
+        ).toBe(1)
+        expect(allowNetBlock(manifest).split("hub.test:443").length - 1).toBe(1)
+        expect(manifest).toContain("  - cinzel.edger.svc.cluster.local:8080")
+        expect(manifestSecretNames(manifest)).toEqual([
+          ...ApprovedSecretNames,
+          BridgeSecretName,
+          TelegramSecretName,
+        ])
+        expect(manifest).not.toMatch(/^ {2}TELEGRAM_BOT_TOKEN:/m)
+        expect(manifest).not.toContain("vault-value-never-serialized")
+      } finally {
+        rmSync(pkg.parent, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  // F1 (review cin76package-rev): a self-hosted template may indent its list
+  // items with four spaces; an inserted grant or declaration must join the
+  // block at the block's own indentation, never at a fixed two spaces.
+  function reindentListBlock(
+    text: string,
+    block: string,
+    indent: string,
+  ): string {
+    const out: string[] = []
+    let inBlock = false
+    for (const line of text.replaceAll("\r\n", "\n").split("\n")) {
+      if (/^[^ \t]/.test(line) && !line.startsWith("#")) {
+        inBlock = new RegExp(`^${block}:`).test(line)
+        out.push(line)
+        continue
+      }
+      out.push(
+        inBlock && line.startsWith("  - ") ? indent + line.slice(2) : line,
+      )
+    }
+    return out.join("\n")
+  }
+
+  function reindentedTemplate(indent: string): string {
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    return reindentListBlock(
+      reindentListBlock(template, "allowNet", indent),
+      "secrets",
+      indent,
+    )
+  }
+
+  const featureMatrix: ReadonlyArray<
+    readonly [string, Record<string, string>]
+  > = [
+    ["neither", {}],
+    [
+      "bridge",
+      { COLLAB_ENABLED: "true", COLLAB_LIVE_RPC_URL: "https://hub.test" },
+    ],
+    ["telegram", { TELEGRAM_BOT_USERNAME: "cinzel_notify_bot" }],
+    [
+      "both",
+      {
+        COLLAB_ENABLED: "true",
+        COLLAB_LIVE_RPC_URL: "https://hub.test",
+        TELEGRAM_BOT_USERNAME: "cinzel_notify_bot",
+      },
+    ],
+  ]
+
+  test.each([2, 4])(
+    "inserts grants and declarations at the template's own %s-space indent",
+    (spaces) => {
+      const indent = " ".repeat(spaces)
+      const template = reindentedTemplate(indent)
+      for (const [label, change] of featureMatrix) {
+        const filled = fillManifest(
+          template,
+          null,
+          "1.2.3",
+          collectInstallEnv({ ...installEnv(), ...change }),
+        )
+        const lines = filled.split("\n")
+        const count = (line: string): number =>
+          lines.filter((item) => item === line).length
+        expect(count(`${indent}- "hub.test:443"`), label).toBe(
+          label === "bridge" || label === "both" ? 1 : 0,
+        )
+        expect(count(`${indent}- "api.telegram.org:443"`), label).toBe(
+          label === "telegram" || label === "both" ? 1 : 0,
+        )
+        expect(count(`${indent}- COLLAB_LIVE_RPC_SECRET`), label).toBe(
+          label === "bridge" || label === "both" ? 1 : 0,
+        )
+        expect(count(`${indent}- TELEGRAM_BOT_TOKEN`), label).toBe(
+          label === "telegram" || label === "both" ? 1 : 0,
+        )
+        // Every item of the two lists keeps the template indent: a fixed
+        // two-space insertion would show up as a foreign-indented line.
+        for (const block of ["allowNet", "secrets"]) {
+          const section = filled.split(`${block}:\n`)[1]?.split(/^\S/m)[0] ?? ""
+          for (const line of section.split("\n")) {
+            if (!/^\s+-\s/.test(line)) continue
+            expect(
+              line.startsWith(`${indent}- `),
+              `${label} ${block} item ${JSON.stringify(line)}`,
+            ).toBe(true)
+          }
+        }
+        // Existing items and the comment run around the lists survive.
+        expect(filled).toContain(
+          `${indent}- cinzel.edger.svc.cluster.local:8080`,
+        )
+        expect(filled).toContain(`${indent}- BETTER_AUTH_SECRET`)
+        expect(filled).toContain("# DJA-612: webhook deliveries leave")
+        expect(filled).toContain("# The persistent EdgeR worker needs only")
+        // The real ZIP consumer parses the filled manifest.
+        const parsed: { allowNet: string[]; secrets: string[] } =
+          parseYaml(filled)
+        expect(parsed.allowNet.filter((g) => g === "hub.test:443").length).toBe(
+          label === "bridge" || label === "both" ? 1 : 0,
+        )
+        expect(
+          parsed.allowNet.filter((g) => g === "api.telegram.org:443").length,
+        ).toBe(label === "telegram" || label === "both" ? 1 : 0)
+        const expectedSecrets: string[] = [...ApprovedSecretNames]
+        if (label === "bridge" || label === "both")
+          expectedSecrets.push(BridgeSecretName)
+        if (label === "telegram" || label === "both")
+          expectedSecrets.push(TelegramSecretName)
+        expect(parsed.secrets, label).toEqual(expectedSecrets)
+      }
+    },
+  )
+
+  test("does not add a bot grant to a four-space list that already has the destination", () => {
+    const template = reindentedTemplate("    ").replace(
+      "allowNet:\n",
+      'allowNet:\n    - "API.Telegram.org:443" # self-hosted\n',
+    )
+    const filled = fillManifest(
+      template,
+      null,
+      "1.2.3",
+      telegramEnvValues("cinzel_notify_bot"),
+    )
+    const block = allowNetBlock(filled)
+    expect(block.toLowerCase().split("api.telegram.org:443").length - 1).toBe(1)
+    expect(block).toContain('    - "API.Telegram.org:443" # self-hosted')
+    expect(block).not.toMatch(/^ {2}- /m)
+    expect(() => parseYaml(filled)).not.toThrow()
+  })
+
+  test("packs a four-space template into the real zip as valid YAML", () => {
+    const fixture = mkdtempSync(join(tmpdir(), "cinzel-edger-indent-fx-"))
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-indent-zip-"))
+    try {
+      writeFileSync(join(fixture, "manifest.yaml"), reindentedTemplate("    "))
+      writeFileSync(join(fixture, "deno.json"), "{}\n")
+      const env = {
+        ...installEnv(),
+        TELEGRAM_BOT_USERNAME: "cinzel_notify_bot",
+      }
+      const pkg = createInstallPackage({
+        artifactDir: fixture,
+        env,
+        envValues: collectInstallEnv(env),
+        host: null,
+        tempParent: scratch,
+        version: "1.2.3",
+      })
+      try {
+        const manifest = unzipEntry(pkg.zipPath, "manifest.yaml")
+        expect(() => parseYaml(manifest)).not.toThrow()
+        expect(manifest).toContain('    - "api.telegram.org:443"')
+        expect(manifest).toContain("    - TELEGRAM_BOT_TOKEN")
+        expect(manifest).not.toMatch(
+          /^ {2}- (?:api\.telegram\.org|BETTER_AUTH)/m,
+        )
+      } finally {
+        rmSync(pkg.parent, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  // F2 (review cin76package-rev): the build spawn must reach the build script
+  // with the filtered environment and without dotenv re-entry, observed by
+  // the real subprocess chain, not by a direct call of the filter helper.
+  const buildMarker = "cinzel-dotenv-marker-fixture"
+  const gatewayValue = "cinzel-fixture-gateway-key-value"
+
+  const BUILD_OBSERVER = `import { writeFileSync } from "node:fs"
+import { join } from "node:path"
+const seen = {
+  marker: process.env.CINZEL_EDGER_BUILD_MARKER !== undefined,
+  token: process.env.TELEGRAM_BOT_TOKEN !== undefined,
+}
+writeFileSync(join(process.cwd(), "observed.json"), JSON.stringify(seen))
+console.log("observed marker=" + seen.marker + " token=" + seen.token)
+`
+
+  test("runBuild keeps the dotenv marker and installer secrets out of the build child", async () => {
+    const buildRoot = mkdtempSync(join(tmpdir(), "cinzel-edger-buildroot-"))
+    const artifact = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-buildtemp-"))
+    const admin = await startFakeAdmin({
+      installBody: JSON.stringify({ name: "cinzel", version: "1.2.3" }),
+      installStatus: 201,
+    })
+    try {
+      mkdirSync(join(buildRoot, "scripts"))
+      writeFileSync(
+        join(buildRoot, "package.json"),
+        `${JSON.stringify({
+          name: "fixture-build",
+          scripts: { "build:edger": "bun scripts/build-edger.ts" },
+        })}\n`,
+      )
+      writeFileSync(
+        join(buildRoot, ".env"),
+        `CINZEL_EDGER_BUILD_MARKER=${buildMarker}\n`,
+      )
+      writeFileSync(join(buildRoot, "scripts/build-edger.ts"), BUILD_OBSERVER)
+      const captured = await capture(() =>
+        installEdger({
+          artifactDir: artifact,
+          build: true,
+          env: {
+            ...installEnv(),
+            PATH: process.env.PATH ?? "/bin",
+            HOME: process.env.HOME ?? buildRoot,
+            TMPDIR: process.env.TMPDIR ?? "/tmp",
+            LANG: process.env.LANG ?? "C",
+          },
+          host: null,
+          repoRoot: buildRoot,
+          rootKey,
+          staged: false,
+          tempParent: scratch,
+          url: admin.baseUrl,
+          version: "1.2.3",
+        }),
+      )
+      expect(captured.error).toBeUndefined()
+      const observed: { marker: boolean; token: boolean } = JSON.parse(
+        readFileSync(join(buildRoot, "observed.json"), "utf8"),
+      )
+      expect(observed.marker).toBe(false)
+      expect(observed.token).toBe(false)
+      expect(captured.logs).not.toContain(buildMarker)
+      expect(captured.logs).not.toContain(botToken)
+    } finally {
+      await admin.stop()
+      rmSync(buildRoot, { recursive: true, force: true })
+      rmSync(artifact, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  const VITE_STUB = `import { mkdirSync, writeFileSync } from "node:fs"
+const seen = {
+  marker: process.env.CINZEL_EDGER_BUILD_MARKER !== undefined,
+  token: process.env.TELEGRAM_BOT_TOKEN !== undefined,
+  value: process.env.AI_GATEWAY_API_KEY !== undefined,
+}
+writeFileSync("vite-observed.json", JSON.stringify(seen))
+mkdirSync("dist/edger/server", { recursive: true })
+mkdirSync("dist/edger/client", { recursive: true })
+writeFileSync("dist/edger/server/app-chunk.js", "export default { fetch }\\n")
+console.log(
+  "vite stub marker=" + seen.marker + " token=" + seen.token,
+)
+`
+
+  // A Vite stand-in that always writes the synthetic key literal into a
+  // client asset, without reading the caller environment at all.
+  const LEAKY_VITE_STUB = `${VITE_STUB}import { writeFileSync as w2 } from "node:fs"
+w2("dist/edger/client/fixture.js", "const k = \\"${gatewayValue}\\";\\n")
+`
+
+  // A fake `zip` first on PATH records the environment names and the argv
+  // values of the packaging child and leaves a tiny artifact where the
+  // script expects the real one.
+  const ZIP_STUB = `#!/bin/sh
+m=false; t=false; v=false; f=false
+[ -n "$CINZEL_EDGER_BUILD_MARKER" ] && m=true
+[ -n "$TELEGRAM_BOT_TOKEN" ] && t=true
+[ -n "$AI_GATEWAY_API_KEY" ] && v=true
+for x in "$@"; do
+  case "$x" in
+    *${buildMarker}*|*${botToken}*|*${gatewayValue}*) f=true ;;
+  esac
+done
+printf '{"marker":%s,"token":%s,"value":%s,"argv":%s}' \\
+  "$m" "$t" "$v" "$f" > "$(dirname "$3")/zip-observed.json"
+printf 'zip stub\\n' > "$3"
+`
+
+  const buildChainEnv = (
+    fixture: string,
+    overrides: Record<string, string> = {},
+  ): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = {
+      PATH: `${join(fixture, "bin")}:${process.env.PATH ?? "/bin"}`,
+      HOME: process.env.HOME ?? fixture,
+      TMPDIR: process.env.TMPDIR ?? "/tmp",
+      LANG: process.env.LANG ?? "C",
+      TELEGRAM_BOT_TOKEN: botToken,
+      AI_GATEWAY_API_KEY: gatewayValue,
+      ...overrides,
+    }
+    // An override set to "" declares the variable absent from the caller
+    // environment: drop it instead of shipping it empty, so a dotenv case
+    // resolves the value only through the file.
+    for (const [key, value] of Object.entries(env)) {
+      if (value === "") delete env[key]
+    }
+    return env
+  }
+
+  function buildChainFixture(viteStub = VITE_STUB): {
+    fixture: string
+    envFile: string
+  } {
+    const fixture = mkdtempSync(join(tmpdir(), "cinzel-edger-buildchain-"))
+    mkdirSync(join(fixture, "scripts"), { recursive: true })
+    mkdirSync(join(fixture, "bin"), { recursive: true })
+    mkdirSync(join(fixture, "edger"), { recursive: true })
+    mkdirSync(join(fixture, "node_modules/vite/bin"), { recursive: true })
+    writeFileSync(
+      join(fixture, "package.json"),
+      `${JSON.stringify({
+        name: "fixture-chain",
+        scripts: {
+          "build:edger": "bun scripts/build-edger.ts",
+          "edger:install": "bun scripts/edger-install.ts",
+        },
+      })}\n`,
+    )
+    const envFile = join(fixture, ".env")
+    writeFileSync(envFile, `CINZEL_EDGER_BUILD_MARKER=${buildMarker}\n`)
+    writeFileSync(
+      join(fixture, "scripts/build-edger.ts"),
+      readFileSync(join(root, "scripts/build-edger.ts"), "utf8"),
+    )
+    // The real script reaches its env filter and its parent-side scanner
+    // through the shared modules: copy them so the fixture resolves the
+    // same graph the real consumer runs.
+    mkdirSync(join(fixture, "scripts/lib"), { recursive: true })
+    for (const name of ["child-env.ts", "edger-manifest.ts", "redact.ts"]) {
+      writeFileSync(
+        join(fixture, "scripts/lib", name),
+        readFileSync(join(root, "scripts/lib", name), "utf8"),
+      )
+    }
+    writeFileSync(
+      join(fixture, "scripts/check-client-secrets.ts"),
+      readFileSync(join(root, "scripts/check-client-secrets.ts"), "utf8"),
+    )
+    // The installer CLI is exercised end to end too: copy its module graph
+    // so the fixture resolves the same imports the real command runs.
+    writeFileSync(
+      join(fixture, "scripts/edger-install.ts"),
+      readFileSync(join(root, "scripts/edger-install.ts"), "utf8"),
+    )
+    mkdirSync(join(fixture, "src/lib"), { recursive: true })
+    writeFileSync(
+      join(fixture, "src/lib/telegram-bot-username.ts"),
+      readFileSync(join(root, "src/lib/telegram-bot-username.ts"), "utf8"),
+    )
+    mkdirSync(join(fixture, "src/server/blob"), { recursive: true })
+    writeFileSync(
+      join(fixture, "src/server/blob/config.ts"),
+      readFileSync(join(root, "src/server/blob/config.ts"), "utf8"),
+    )
+    writeFileSync(join(fixture, "node_modules/vite/bin/vite.js"), viteStub)
+    writeFileSync(
+      join(fixture, "edger/manifest.yaml"),
+      readFileSync(join(root, "edger/manifest.yaml"), "utf8"),
+    )
+    const zipStub = join(fixture, "bin", "zip")
+    // Besides the marker artifact, the stub appends its zip-path argument
+    // and working directory to a per-fixture call log, so a test can
+    // count packaging calls, tell a build-side zip (under dist) from the
+    // install-package zip (under the temporary directory), and see which
+    // directory was packed.
+    writeFileSync(
+      zipStub,
+      `${ZIP_STUB}echo "$3 $PWD" >> '${join(fixture, "zip-calls.log")}'\n`,
+    )
+    chmodSync(zipStub, 0o755)
+    return { fixture, envFile }
+  }
+
+  test("the EdgeR build script keeps dotenv re-entry and inherited secrets out of its subprocesses", () => {
+    const { fixture } = buildChainFixture()
+    try {
+      const run = spawnSync("bun", ["run", "build:edger"], {
+        cwd: fixture,
+        encoding: "utf8",
+        env: buildChainEnv(fixture),
+      })
+      expect(run.stdout).not.toContain(buildMarker)
+      expect(run.stderr).not.toContain(buildMarker)
+      expect(run.stdout).not.toContain(gatewayValue)
+      expect(run.stderr).not.toContain(gatewayValue)
+      expect(run.status, run.stderr).toBe(0)
+      for (const file of ["vite-observed.json", "dist/zip-observed.json"]) {
+        const observed: {
+          marker: boolean
+          token: boolean
+          value: boolean
+          argv?: boolean
+        } = JSON.parse(readFileSync(join(fixture, file), "utf8"))
+        expect(observed.marker, file).toBe(false)
+        expect(observed.token, file).toBe(false)
+        expect(observed.value, file).toBe(false)
+      }
+      // The packaging child must not even receive the values as arguments.
+      const zipObserved = JSON.parse(
+        readFileSync(join(fixture, "dist", "zip-observed.json"), "utf8"),
+      ) as { argv: boolean }
+      expect(zipObserved.argv).toBe(false)
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+    }
+  })
+
+  // F1 (review cin76package-rev): the scan runs in the build process
+  // itself, on the environment Bun's own dotenv loader resolved for it.
+  // The cases cover the dotenv shapes a hand-rolled re-parse used to
+  // misread (a trailing comment, surrounding quotes): the asset holds the
+  // resolved value, so the build must refuse whatever spelling the file
+  // used. The caller-environment case keeps the exported path.
+  const dotenvCases = [
+    [
+      "a dotenv comment form",
+      `AI_GATEWAY_API_KEY=${gatewayValue} # fixture comment\n`,
+    ],
+    ["a dotenv quoted form", `AI_GATEWAY_API_KEY="${gatewayValue}"\n`],
+  ] as const
+  test.each([["the caller environment", ""], ...dotenvCases] as const)(
+    "the EdgeR build rejects a client asset holding the configured key from %s and leaves no zip",
+    (_source, keyLine) => {
+      const { fixture, envFile } = buildChainFixture(LEAKY_VITE_STUB)
+      try {
+        writeFileSync(
+          envFile,
+          `CINZEL_EDGER_BUILD_MARKER=${buildMarker}\n${keyLine}`,
+        )
+        const run = spawnSync("bun", ["run", "build:edger"], {
+          cwd: fixture,
+          encoding: "utf8",
+          env: buildChainEnv(
+            fixture,
+            keyLine === "" ? {} : { AI_GATEWAY_API_KEY: "" },
+          ),
+        })
+        const output = `${run.stdout}${run.stderr}`
+        expect(run.status, output).not.toBe(0)
+        expect(output).toContain(join("dist", "edger", "client", "fixture.js"))
+        expect(output).not.toContain(gatewayValue)
+        expect(existsSync(join(fixture, "dist", "cinzel-edger.zip"))).toBe(
+          false,
+        )
+        expect(existsSync(join(fixture, "dist", "zip-observed.json"))).toBe(
+          false,
+        )
+        // The scan rejects before the zip call: the stub never ran at all.
+        expect(existsSync(join(fixture, "zip-calls.log"))).toBe(false)
+      } finally {
+        rmSync(fixture, { recursive: true, force: true })
+      }
+    },
+  )
+
+  // Control for the direct build (no installer, no flag): the scan passes
+  // on synthetic fixture values, the ZIP is produced, and the stub ran
+  // exactly once, for that ZIP.
+  test("the direct EdgeR build zips once when the client assets are clean", () => {
+    const { fixture } = buildChainFixture()
+    try {
+      const run = spawnSync("bun", ["run", "build:edger"], {
+        cwd: fixture,
+        encoding: "utf8",
+        env: buildChainEnv(fixture),
+      })
+      const output = `${run.stdout}${run.stderr}`
+      expect(run.status, output).toBe(0)
+      expect(existsSync(join(fixture, "dist", "cinzel-edger.zip"))).toBe(true)
+      const calls = readFileSync(join(fixture, "zip-calls.log"), "utf8")
+        .trim()
+        .split("\n")
+      expect(calls).toHaveLength(1)
+      // The single call is the build's own zip: the exact path the script
+      // passes, packed from the inspected `dist/edger` tree (the shell's
+      // PWD may resolve symlinked temp prefixes, so the cwd is matched by
+      // suffix).
+      expect(calls.join("\n")).toContain(
+        join(fixture, "dist", "cinzel-edger.zip"),
+      )
+      expect(calls.join("\n")).toMatch(/\/dist\/edger$/)
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+    }
+  })
+
+  // F1 (review cin76package-rev): the installer inspects the artifact in
+  // its own process, on the values its config loader resolved and the
+  // caller authorized, before it zips or posts anything. The build child
+  // runs allowlisted and cannot see the values, so without this in-process
+  // scan the leaky asset below would reach the Admin. The cases vary the
+  // configuration source (dotenv forms, exported environment) and keep a
+  // clean control on loopback.
+  const cliBaseEnv = `ENV=test\nAPP_URL=https://cinzel.test\nDATABASE_URL=libsql://db.cinzel.test/fixture\n`
+  test.each([
+    [
+      "a dotenv comment form",
+      `AI_GATEWAY_API_KEY=${gatewayValue} # fixture comment\n`,
+      { AI_GATEWAY_API_KEY: "" },
+    ],
+    [
+      "a dotenv quoted form",
+      `AI_GATEWAY_API_KEY="${gatewayValue}"\n`,
+      { AI_GATEWAY_API_KEY: "" },
+    ],
+    ["the exported environment", "", {}],
+  ] as const)(
+    "the installer CLI refuses a client asset holding the configured key from %s before uploading",
+    async (_source, keyLine, overrides) => {
+      const admin = await startFakeAdmin({
+        installBody: JSON.stringify({ name: "cinzel", version: "1.2.3" }),
+        installStatus: 201,
+      })
+      const { fixture, envFile } = buildChainFixture(LEAKY_VITE_STUB)
+      try {
+        writeFileSync(envFile, `${cliBaseEnv}${keyLine}`)
+        const run = spawnSync(
+          "bun",
+          [
+            "run",
+            "edger:install",
+            "--",
+            "--url",
+            admin.baseUrl,
+            "--no-host",
+            "--version",
+            "1.2.3",
+          ],
+          {
+            cwd: fixture,
+            encoding: "utf8",
+            env: buildChainEnv(fixture, {
+              EDGER_ROOT_KEY: rootKey,
+              ...overrides,
+            }),
+          },
+        )
+        const output = `${run.stdout}${run.stderr}`
+        expect(run.status, output).not.toBe(0)
+        expect(output).toContain(join("dist", "edger", "client", "fixture.js"))
+        expect(output).not.toContain(gatewayValue)
+        expect(output).not.toContain(rootKey)
+        expect(admin.requests()).toHaveLength(0)
+        // The refusal happens before any packaging: the build child
+        // delivered the directory only, so no zip was called and no new
+        // ZIP exists anywhere on the fixture.
+        expect(existsSync(join(fixture, "dist", "cinzel-edger.zip"))).toBe(
+          false,
+        )
+        expect(existsSync(join(fixture, "dist", "zip-observed.json"))).toBe(
+          false,
+        )
+        expect(existsSync(join(fixture, "zip-calls.log"))).toBe(false)
+      } finally {
+        await admin.stop()
+        rmSync(fixture, { recursive: true, force: true })
+      }
+    },
+    30_000,
+  )
+
+  test("the installer CLI uploads a clean build configured through a dotenv comment form", async () => {
+    const admin = await startFakeAdmin({
+      installBody: JSON.stringify({ name: "cinzel", version: "1.2.3" }),
+      installStatus: 201,
+    })
+    const { fixture, envFile } = buildChainFixture()
+    try {
+      writeFileSync(
+        envFile,
+        `${cliBaseEnv}CINZEL_EDGER_BUILD_MARKER=${buildMarker}\nAI_GATEWAY_API_KEY=${gatewayValue} # fixture comment\n`,
+      )
+      const run = spawnSync(
+        "bun",
+        [
+          "run",
+          "edger:install",
+          "--",
+          "--url",
+          admin.baseUrl,
+          "--no-host",
+          "--version",
+          "1.2.3",
+        ],
+        {
+          cwd: fixture,
+          encoding: "utf8",
+          env: buildChainEnv(fixture, {
+            EDGER_ROOT_KEY: rootKey,
+            AI_GATEWAY_API_KEY: "",
+          }),
+        },
+      )
+      const output = `${run.stdout}${run.stderr}`
+      expect(run.status, output).toBe(0)
+      expect(output).toContain("cinzel 1.2.3 201")
+      expect(output).not.toContain(gatewayValue)
+      expect(output).not.toContain(buildMarker)
+      expect(admin.requests()).toHaveLength(1)
+      // Exactly one packaging call happened: the install package, under
+      // the temporary directory, packed from the copied artifact tree the
+      // parent scan inspected (the worker directory; the shell's PWD may
+      // resolve symlinked temp prefixes, so it is matched by suffix). The
+      // build child delivered the directory only, so nothing was zipped
+      // under the fixture's dist.
+      const calls = readFileSync(join(fixture, "zip-calls.log"), "utf8")
+        .trim()
+        .split("\n")
+      expect(calls).toHaveLength(1)
+      expect(calls.join("\n")).not.toContain(join(fixture, "dist"))
+      expect(calls.join("\n")).toMatch(/\/cinzel-edger\.zip \/\S*\/worker$/)
+      expect(existsSync(join(fixture, "dist", "cinzel-edger.zip"))).toBe(false)
+    } finally {
+      await admin.stop()
+      rmSync(fixture, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test("refuses a prebuilt artifact holding the configured key before posting", async () => {
+    const admin = await startFakeAdmin({
+      installBody: JSON.stringify({ name: "cinzel", version: "1.2.3" }),
+      installStatus: 201,
+    })
+    const fixture = writeFixture()
+    mkdirSync(join(fixture, "client"))
+    writeFileSync(
+      join(fixture, "client", "fixture.js"),
+      `const k = "${gatewayValue}";\n`,
+    )
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-scan-"))
+    try {
+      const captured = await capture(() =>
+        installEdger({
+          artifactDir: fixture,
+          build: false,
+          env: { ...installEnv(), AI_GATEWAY_API_KEY: gatewayValue },
+          host: "cinzel.app",
+          rootKey,
+          staged: false,
+          tempParent: scratch,
+          url: admin.baseUrl,
+          version: "1.2.3",
+        }),
+      )
+      expect(captured.error).toBeDefined()
+      const message = `${captured.error}`
+      expect(message).toContain(join("client", "fixture.js"))
+      expect(message).not.toContain(gatewayValue)
+      expect(admin.requests()).toHaveLength(0)
+      expect(readdirSync(scratch)).toEqual([])
+    } finally {
+      await admin.stop()
       rmSync(fixture, { recursive: true, force: true })
       rmSync(scratch, { recursive: true, force: true })
     }

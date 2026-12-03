@@ -18,11 +18,33 @@ import {
 } from "node:fs"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
+import {
+  CLIENT_SECRET_PATTERNS,
+  configuredNeedles,
+  scanForSecrets,
+} from "./check-client-secrets"
+import { buildChildEnv } from "./lib/child-env"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 const edgerDir = join(root, "dist/edger")
 const zipPath = join(root, "dist/cinzel-edger.zip")
 const zipCap = 64 * 1024 * 1024
+
+// Internal output option, passed by `edger:install` to its build child: the
+// build then delivers the output directory only and never writes the ZIP.
+// The installer inspects the assets in its own process, on the values its
+// loader resolved, and zips the install package only after that scan, so a
+// rejected asset leaves no ZIP behind. A direct `bun run build:edger` (and
+// `edger:dev`) takes no argument and keeps producing the ZIP. Any other
+// argument is refused so a mistyped flag cannot silently restore the old
+// zip-in-the-child behavior.
+const buildArgs = process.argv.slice(2)
+for (const arg of buildArgs) {
+  if (arg !== "--directory-only") {
+    throw new Error(`unknown build-edger argument: ${arg}`)
+  }
+}
+const directoryOnly = buildArgs.includes("--directory-only")
 
 function ensureServerEntry() {
   const serverDir = join(edgerDir, "server")
@@ -43,11 +65,16 @@ rmSync(edgerDir, { recursive: true, force: true })
 rmSync(zipPath, { force: true })
 mkdirSync(join(root, "dist"), { recursive: true })
 
+// The build chain must not carry dotenv or the caller's environment forward:
+// Bun reloads `.env` from the working directory for every script it runs, so
+// each child enters with `--no-env-file` and the allowlisted env (the same
+// filter the installer applies to this process).
+const childEnv = buildChildEnv(process.env) as NodeJS.ProcessEnv
 const viteBin = join(root, "node_modules/vite/bin/vite.js")
 const built = spawnSync(
   process.execPath,
-  [viteBin, "build", "--config", "vite.config.edger.ts"],
-  { cwd: root, stdio: "inherit" },
+  ["--no-env-file", viteBin, "build", "--config", "vite.config.edger.ts"],
+  { cwd: root, stdio: "inherit", env: childEnv },
 )
 if (built.status !== 0) {
   throw new Error("vite build failed")
@@ -77,13 +104,31 @@ if (!existsSync(join(edgerDir, "client"))) {
   throw new Error("dist/edger/client is missing")
 }
 
-const scan = spawnSync(
-  process.execPath,
-  [join(root, "scripts/check-client-secrets.ts"), join(edgerDir, "client")],
-  { cwd: root, stdio: "inherit" },
+// The secret scan runs here, in the build process, on the environment this
+// process already resolved: under `bun run build:edger` Bun's own dotenv
+// loader has applied the repository `.env` (quotes, comments and expansion
+// included) and an exported value wins over the file, so the scan needs no
+// dotenv re-parse of its own. Under `edger:install` this child runs on the
+// allowlisted environment and carries no configured values at all, and it
+// was told to deliver the directory only: the installer process re-runs
+// the same scan there, on the values its loader resolved, before it zips
+// the install package or sends it, so the first ZIP on disk is the one the
+// scan already cleared. Either way every child below stays on the
+// allowlisted environment and cannot leak values onward. Matches are
+// reported by file only; a rejected build never reaches the zip.
+const leaked = scanForSecrets(
+  join(edgerDir, "client"),
+  configuredNeedles(process.env),
+  CLIENT_SECRET_PATTERNS,
 )
-if (scan.error) throw new Error("client secret scan failed")
-if (scan.status !== 0) throw new Error("client secret scan failed")
+if (leaked.length > 0) {
+  for (const path of leaked) {
+    console.error(
+      `Client bundle contains a configured secret: ${relative(root, path)}`,
+    )
+  }
+  throw new Error("client secret scan failed")
+}
 
 cpSync(join(root, "edger/manifest.yaml"), join(edgerDir, "manifest.yaml"))
 // Own config root so Deno does not walk up to a repo tsconfig.json
@@ -93,19 +138,24 @@ writeFileSync(
   `${JSON.stringify({ compilerOptions: { strict: true } }, null, 2)}\n`,
 )
 
-const zip = spawnSync("zip", ["-r", "-X", zipPath, ".", "-x", "*.DS_Store"], {
-  cwd: edgerDir,
-  stdio: "inherit",
-})
-if (zip.status !== 0) {
-  throw new Error("zip failed")
-}
+if (directoryOnly) {
+  console.log("dist/edger ready (directory only, no zip)")
+} else {
+  const zip = spawnSync("zip", ["-r", "-X", zipPath, ".", "-x", "*.DS_Store"], {
+    cwd: edgerDir,
+    stdio: "inherit",
+    env: childEnv,
+  })
+  if (zip.status !== 0) {
+    throw new Error("zip failed")
+  }
 
-const size = statSync(zipPath).size
-if (size >= zipCap) {
-  throw new Error(`dist/cinzel-edger.zip is ${size} bytes; cap is ${zipCap}`)
+  const size = statSync(zipPath).size
+  if (size >= zipCap) {
+    throw new Error(`dist/cinzel-edger.zip is ${size} bytes; cap is ${zipCap}`)
+  }
+  console.log(`dist/cinzel-edger.zip ${size} bytes`)
 }
-console.log(`dist/cinzel-edger.zip ${size} bytes`)
 
 function listJsFiles(dir: string): string[] {
   const out: string[] = []

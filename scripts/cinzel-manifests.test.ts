@@ -185,6 +185,18 @@ test("the pending-decision scan runs hourly on the internal route", () => {
   )
 })
 
+// CIN-76 (F4): the tuple itself, not just "a telegram entry exists". The Node
+// timer pins 15 s in `telegram-cron.test.ts`; the tick's queue budget assumes
+// the 15 s cadence and the 30 s route ceiling, so a schedule, method or route
+// edited on only one side must fail here (mutation captured: retiming this
+// stanza to 20 s alone left every manifest test green before the pin).
+test("the Telegram tick runs every 15 s as a POST on the internal route", () => {
+  const worker = read("edger/manifest.yaml")
+  expect(worker).toContain(
+    '  - schedule: "@every 15s"\n    path: /_internal/telegram/tick\n    method: POST',
+  )
+})
+
 // Mutation captured: the versioned allowNet carries the maintainers' own database
 // and attachment hosts, and edger:install never rewrites allowNet. A self-hosting
 // guide that stops telling the hoster to replace them leaves the hoster's worker

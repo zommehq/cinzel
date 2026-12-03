@@ -2105,7 +2105,7 @@ async function runMoveBatch(
   )
   // One fan-out for the whole batch, in the destination, instead of one
   // per event: the same audience and the `issue_updates` preference, with
-  // three statements instead of three per event. The predicate names this
+  // four statements instead of four per event. The predicate names this
   // attempt's own event ids, which only exist when the claim held, and it
   // also carries `claim.claimed`, so a lost claim leaves every statement
   // of the batch writing nothing. The team's departure and arrival events

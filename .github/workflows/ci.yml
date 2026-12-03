@@ -107,6 +107,21 @@ jobs:
           tests/e2e/collab-project-initiative.e2e.test.ts
           tests/e2e/collab-artifact.e2e.test.ts
           --grep 'ponte MCP ao vivo' --workers=1
+      # CIN-76: the pending-link lifecycle of Settings › Notifications, on a
+      # synthetic bot pair (the block never opens the link and never calls
+      # the Bot API: confirmation goes straight to the test database). One
+      # shard runs the named block with the fixture; the regular shards then
+      # prove the off mode (the section reads the channel unavailable) in
+      # the full run. The request flag turns a lost fixture pair into a
+      # failure, not a silent skip.
+      - name: Telegram link lifecycle before shards (synthetic bot)
+        if: matrix.shard == 1
+        run: >-
+          TELEGRAM_BOT_TOKEN=123456789:AAcinzel-e2e-synthetic-token-no-real-bot
+          TELEGRAM_BOT_USERNAME=cinzel_e2e_bot
+          E2E_TELEGRAM_FIXTURE=1 bun run test:e2e --
+          tests/e2e/settings.e2e.test.ts
+          --grep 'Telegram: ciclo de vida do link pendente' --workers=1
       - run: bun run test:e2e -- --shard=${{ matrix.shard }}/4
       - name: Upload Playwright artifacts
         if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)

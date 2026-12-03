@@ -42,9 +42,40 @@ export function scanForSecrets(
  */
 const AI_API_KEY_NAME = /(?<![A-Za-z0-9_])AI_(?:GATEWAY_)?API_KEY/
 
-function configuredValue(name: string): string | undefined {
-  const value = process.env[name]?.trim()
+/** Names whose configured value is a secret, including the alias. */
+export const CONFIGURED_SECRET_NAMES = [
+  "OPENCODE_CINZEL_API_KEY",
+  "AI_API_KEY",
+  "AI_GATEWAY_API_KEY",
+] as const
+
+/** Patterns that flag a client asset even with no configured value. */
+export const CLIENT_SECRET_PATTERNS: readonly RegExp[] = [AI_API_KEY_NAME]
+
+function configuredValue(
+  env: Record<string, string | undefined>,
+  name: string,
+): string | undefined {
+  const value = env[name]?.trim()
   return value && value.length >= 8 ? value : undefined
+}
+
+/**
+ * The needles a scan must carry: the literal configuration name plus the
+ * exact configured value of each gateway key (never printed). A key echoed
+ * into a client asset is the leak the OpenAI SDK itself names
+ * `OPENAI_API_KEY` for, and the generic `AI_API_KEY` is what the Cinzel
+ * stack reads.
+ */
+export function configuredNeedles(
+  env: Record<string, string | undefined>,
+): string[] {
+  const needles = ["OPENCODE_CINZEL_API_KEY"]
+  for (const name of CONFIGURED_SECRET_NAMES) {
+    const value = configuredValue(env, name)
+    if (value) needles.push(value)
+  }
+  return needles
 }
 
 function main(): void {
@@ -55,21 +86,8 @@ function main(): void {
     return
   }
 
-  // The exact configured value of each gateway key is scanned (never
-  // printed): a key echoed into a client asset is the leak the OpenAI SDK
-  // itself names `OPENAI_API_KEY` for, and the generic `AI_API_KEY` is
-  // what the Cinzel stack reads.
-  const needles = ["OPENCODE_CINZEL_API_KEY"]
-  for (const name of [
-    "OPENCODE_CINZEL_API_KEY",
-    "AI_API_KEY",
-    "AI_GATEWAY_API_KEY",
-  ]) {
-    const value = configuredValue(name)
-    if (value) needles.push(value)
-  }
-
-  const matches = scanForSecrets(dir, needles, [AI_API_KEY_NAME])
+  const needles = configuredNeedles(process.env)
+  const matches = scanForSecrets(dir, needles, CLIENT_SECRET_PATTERNS)
   if (matches.length === 0) return
 
   for (const path of matches) {

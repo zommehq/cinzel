@@ -17,12 +17,24 @@ export const ApprovedSecretNames = [
 export const BridgeSecretName = "COLLAB_LIVE_RPC_SECRET"
 
 /**
- * What the manifest's secrets block may declare: `forbidden` is the template
- * rule (exactly the seven approved names), `allowed` accepts the bridge name
- * once (input seen while the operator configured a hub), `required` is the
- * filled-manifest rule in that configuration (the name must be present once).
+ * CIN-76: vault name of the Telegram bot token. Optional like the bridge
+ * name: the installer adds it once only when the operator configures a bot
+ * username, and the value stays in the EdgeR vault — the installer never
+ * reads or carries it, so it must never appear as an `env:` key either.
  */
-export type BridgeSecretPolicy = "forbidden" | "allowed" | "required"
+export const TelegramSecretName = "TELEGRAM_BOT_TOKEN"
+
+/**
+ * What the manifest's secrets block may declare for one optional vault name:
+ * `forbidden` is the template rule (exactly the seven approved names),
+ * `allowed` accepts the name once (input seen while the operator configured
+ * the feature), `required` is the filled-manifest rule in that configuration
+ * (the name must be present once).
+ */
+export type OptionalSecretState = "forbidden" | "allowed" | "required"
+
+/** CIN-89 name kept for the bridge state; same semantics, same values. */
+export type BridgeSecretPolicy = OptionalSecretState
 
 /** The installer accepts the template's block YAML syntax and fails closed on other forms. */
 export function manifestSecretNames(template: string): string[] {
@@ -71,11 +83,13 @@ export function manifestSecretNames(template: string): string[] {
 }
 
 export function assertNoSecretEnvCollision(template: string): void {
-  // The bridge name joins the collision set unconditionally: its value comes
-  // from the vault in any configuration, so no manifest may carry it in env.
+  // The bridge and Telegram names join the collision set unconditionally:
+  // their values come from the vault in any configuration, so no manifest may
+  // carry either in env, configured or not.
   const names = new Set<string>([
     ...ApprovedSecretNames,
     BridgeSecretName,
+    TelegramSecretName,
     ...manifestSecretNames(template),
   ])
   let inEnv = false
@@ -100,17 +114,19 @@ export function assertNoSecretEnvCollision(template: string): void {
 export function assertManifestSecrets(
   template: string,
   bridge: BridgeSecretPolicy = "forbidden",
+  telegram: OptionalSecretState = "forbidden",
 ): void {
   const names = manifestSecretNames(template)
-  const approved = new Set<string>(
-    bridge === "forbidden"
-      ? ApprovedSecretNames
-      : [...ApprovedSecretNames, BridgeSecretName],
-  )
-  const required: readonly string[] =
-    bridge === "required"
-      ? [...ApprovedSecretNames, BridgeSecretName]
-      : ApprovedSecretNames
+  const optional: ReadonlyArray<readonly [string, OptionalSecretState]> = [
+    [BridgeSecretName, bridge],
+    [TelegramSecretName, telegram],
+  ]
+  const approved = new Set<string>(ApprovedSecretNames)
+  const required: string[] = [...ApprovedSecretNames]
+  for (const [name, state] of optional) {
+    if (state !== "forbidden") approved.add(name)
+    if (state === "required") required.push(name)
+  }
   const seen = new Set(names)
   const missing = required.filter((name) => !seen.has(name))
   const repeated = names.filter((name, index) => names.indexOf(name) !== index)

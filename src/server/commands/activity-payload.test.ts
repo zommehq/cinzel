@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest"
 import {
   activityDraftRunId,
+  activityPayloadIdKeys,
   projectActivityPayload,
   projectActivityPayloadForStorage,
 } from "./activity-payload"
@@ -571,5 +572,40 @@ describe("activity payload projection", () => {
         projectActivityPayload(type, JSON.stringify({ body: "texto secreto" })),
       ).toEqual({})
     }
+  })
+
+  test("issue.commented stores the pinned comment id but no body, publicly", () => {
+    // CIN-76: the storage projection pins the generated comment id so the
+    // Telegram read re-reads that exact comment. The body never enters the
+    // trail, and the public projection keeps answering {} — the id is
+    // storage evidence, not feed text, so the public contract is unchanged.
+    expect(
+      projectActivityPayloadForStorage("issue.commented", {
+        body: "texto secreto",
+        commentId: "550e8400-e29b-41d4-a716-446655440000",
+      }),
+    ).toEqual({ commentId: "550e8400-e29b-41d4-a716-446655440000" })
+    for (const commentId of [
+      "",
+      "nota-uuid",
+      "https://evil.example",
+      "550e8400-e29b-41d4-c716-446655440000",
+      1,
+      { v: "550e8400-e29b-41d4-a716-446655440000" },
+    ]) {
+      expect(
+        projectActivityPayloadForStorage("issue.commented", { commentId }),
+      ).toEqual({})
+    }
+    expect(
+      projectActivityPayload(
+        "issue.commented",
+        JSON.stringify({
+          body: "texto secreto",
+          commentId: "550e8400-e29b-41d4-a716-446655440000",
+        }),
+      ),
+    ).toEqual({})
+    expect(activityPayloadIdKeys("issue.commented")).toEqual(["commentId"])
   })
 })
