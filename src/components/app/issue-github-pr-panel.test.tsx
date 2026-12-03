@@ -331,6 +331,11 @@ beforeAll(async () => {
         }
 
         let root = null
+        // The cadence belongs to the mounted instance: a loader
+        // revalidation push that says nothing about it must not silently
+        // retime the component (a recreated 100 ms interval would tick
+        // reads that the test wants to attribute to arbitration only).
+        let liveIntervalMs = 100
         window.__mountPanel = function (options) {
           // The route's own state form: { enabled, link } and nothing else.
           // Each call passes a fresh object, like a loader revalidation does.
@@ -341,6 +346,9 @@ beforeAll(async () => {
           // The label is bound per mount call so each mounted instance's
           // reads carry its own issue key, even after a remount.
           const issueKey = options.key ?? "panel"
+          if (options.intervalMs !== undefined) {
+            liveIntervalMs = options.intervalMs
+          }
           if (root === null) {
             root = createRoot(document.getElementById("root"))
           }
@@ -356,7 +364,7 @@ beforeAll(async () => {
                 reload: function () {
                   return fakeReload(issueKey)
                 },
-                reloadIntervalMs: options.intervalMs ?? 100,
+                reloadIntervalMs: liveIntervalMs,
                 unlinkPr: fakeUnlink,
               }),
             ),
@@ -442,6 +450,15 @@ async function readCount(page: Page, issue: string): Promise<number> {
   return page.evaluate(
     (label) => window.__readDefs.filter((d) => d.issue === label).length,
     issue,
+  )
+}
+
+async function testidText(page: Page, testId: string): Promise<string> {
+  return page.evaluate(
+    (id) =>
+      document.querySelector(`[data-testid="${id}"]`)?.textContent?.trim() ??
+      "",
+    testId,
   )
 }
 
@@ -862,6 +879,237 @@ test("estado novo do loader preserva foco e rascunho do formulário", async () =
       ),
     ).resolves.toBe("github-pr-url")
   })
+}, 30_000)
+
+test("eco antigo com o mesmo ID não restaura CI nem qualidade depois do sucesso", async () => {
+  // Review F1, interleaving 1: the idempotent POST confirms the same
+  // occurrence with failed CI and a stale read; a loader snapshot read
+  // before the POST arrives late. The occurrence id is stable across
+  // scheduler updates, so identity equality would adopt the pre-POST face
+  // (Verificações aprovadas / Leitura recente). The snapshot must be held
+  // and arbitrated by a fresh read instead. The mount interval is 60 s, so
+  // the read the panel needs can only be an on-demand one.
+  await withPanel(
+    {
+      intervalMs: 60_000,
+      projection: { availability: "unavailable", linkId: "link-1" },
+    },
+    async (page) => {
+      await page.getByTestId("github-pr-relink").click()
+      await page
+        .getByTestId("github-pr-form")
+        .getByTestId("github-pr-url")
+        .fill("https://github.com/zommehq/cinzel/pull/42")
+      await page.getByTestId("github-pr-confirm").click()
+      await expect
+        .poll(async () => page.evaluate(() => window.__linkArgs.length))
+        .toBe(1)
+      await page.evaluate(() => {
+        window.__linkDefs[0].resolve(
+          window.__linkFixture({
+            checkState: "failed",
+            id: "link-1",
+            quality: "stale",
+          }),
+        )
+      })
+      await expectVisibleText(page, "Verificações com falha")
+      await expectVisibleText(page, "Leitura desatualizada")
+      await page.evaluate(() =>
+        window.__mountPanel({
+          projection: window.__linkFixture({
+            checkState: "succeeded",
+            id: "link-1",
+            quality: "fresh",
+          }),
+        }),
+      )
+      await page.waitForTimeout(200)
+      expect(await testidText(page, "github-pr-ci")).toBe(
+        "Verificações com falha",
+      )
+      expect(await testidText(page, "github-pr-freshness")).toBe(
+        "Leitura desatualizada",
+      )
+      // Arbitration: the panel asked for a fresh read; its answer (the
+      // server, after the POST) closes the window and keeps the face.
+      await expect.poll(() => readCount(page, "panel")).toBe(1)
+      await page.evaluate(() => {
+        window.__readsFor("panel")[0].resolve({
+          enabled: true,
+          link: window.__linkFixture({
+            checkState: "failed",
+            id: "link-1",
+            quality: "stale",
+          }),
+        })
+      })
+      await page.waitForTimeout(150)
+      expect(await testidText(page, "github-pr-ci")).toBe(
+        "Verificações com falha",
+      )
+      expect(await testidText(page, "github-pr-freshness")).toBe(
+        "Leitura desatualizada",
+      )
+    },
+  )
+}, 30_000)
+
+test("indisponível recebido durante um POST falho é aplicado quando a escrita falha", async () => {
+  // Review F1, interleaving 2: the row turns unavailable while the POST is
+  // in flight and the POST is then rejected. The failed write changed
+  // nothing on the server, so the held projection is consistent with the
+  // row as it stands and must show when the rejection lands — the old URL
+  // must not stay visible until the next periodic read (60 s interval).
+  await withPanel(
+    { intervalMs: 60_000, projection: mountLink() },
+    async (page) => {
+      await page.getByTestId("github-pr-relink").click()
+      await page
+        .getByTestId("github-pr-form")
+        .getByTestId("github-pr-url")
+        .fill("https://github.com/zommehq/cinzel/pull/42")
+      await page.getByTestId("github-pr-confirm").click()
+      await expect
+        .poll(async () => page.evaluate(() => window.__linkArgs.length))
+        .toBe(1)
+      await page.evaluate(() =>
+        window.__mountPanel({
+          projection: { availability: "unavailable", linkId: "link-1" },
+        }),
+      )
+      // Let the loader effect land while the POST is still in flight: the
+      // snapshot is held (never adopted mid-write), so the pre-write face
+      // stays visible until the write's own outcome.
+      await page.waitForTimeout(150)
+      await expect(page.getByTestId("github-pr-rows").count()).resolves.toBe(1)
+      await page.evaluate(() => {
+        window.__linkDefs[0].reject(new Error("errors.common.conflict"))
+      })
+      await expectVisibleText(page, "Vínculo indisponível")
+      // The form stays open with the draft (a refused write keeps it):
+      // what must be hidden is the rows block with the old URL.
+      await expect
+        .poll(() => page.getByTestId("github-pr-rows").count())
+        .toBe(0)
+      await expectVisibleText(page, "Outra alteração venceu; tente de novo")
+    },
+  )
+}, 30_000)
+
+test("projeção nova depois de sucesso e falha é arbitrada por leitura imediata", async () => {
+  // Review F1, interleaving 3: a successful POST opens the arbitration
+  // window; a second POST is rejected; the authorized update (unavailable)
+  // is published after the failure. It must not sit blocked until an echo
+  // of the first write or the next interval tick (60 s): the panel
+  // requests a fresh read the moment the held update arrives.
+  await withPanel(
+    { intervalMs: 60_000, projection: mountLink() },
+    async (page) => {
+      await page.getByTestId("github-pr-relink").click()
+      await page
+        .getByTestId("github-pr-form")
+        .getByTestId("github-pr-url")
+        .fill("https://github.com/zommehq/cinzel/pull/42")
+      await page.getByTestId("github-pr-confirm").click()
+      await expect
+        .poll(async () => page.evaluate(() => window.__linkArgs.length))
+        .toBe(1)
+      await page.evaluate(() => {
+        window.__linkDefs[0].resolve(
+          window.__linkFixture({ id: "link-2", quality: "fresh" }),
+        )
+      })
+      await expectVisibleText(page, "Leitura recente")
+      await page.getByTestId("github-pr-relink").click()
+      await page
+        .getByTestId("github-pr-form")
+        .getByTestId("github-pr-url")
+        .fill("https://github.com/zommehq/cinzel/pull/42")
+      await page.getByTestId("github-pr-confirm").click()
+      await expect
+        .poll(async () => page.evaluate(() => window.__linkArgs.length))
+        .toBe(2)
+      await page.evaluate(() => {
+        window.__linkDefs[1].reject(new Error("errors.common.conflict"))
+      })
+      await expectVisibleText(page, "Outra alteração venceu; tente de novo")
+      await page.evaluate(() =>
+        window.__mountPanel({
+          projection: { availability: "unavailable", linkId: "link-2" },
+        }),
+      )
+      await expect.poll(() => readCount(page, "panel")).toBe(1)
+      await page.evaluate(() => {
+        window.__readsFor("panel")[0].resolve({
+          enabled: true,
+          link: { availability: "unavailable", linkId: "link-2" },
+        })
+      })
+      await expectVisibleText(page, "Vínculo indisponível")
+      await expect
+        .poll(() => page.getByTestId("github-pr-rows").count())
+        .toBe(0)
+    },
+  )
+}, 30_000)
+
+test("integração desligada com o formulário aberto retira a confirmação e o teclado ainda alcança a remoção", async () => {
+  // Review F2: opening the form by keyboard and turning the integration
+  // off must remove the write affordances while the removal, driven from
+  // the keyboard, stays; a stray Enter after that must not reach the POST
+  // with the configuration off, and the unavailable URL stays hidden.
+  await withPanel(
+    { intervalMs: 60_000, projection: mountLink() },
+    async (page) => {
+      await page.getByTestId("github-pr-relink").focus()
+      await page.keyboard.press("Enter")
+      await page.getByTestId("github-pr-form").waitFor()
+      await page
+        .getByTestId("github-pr-form")
+        .getByTestId("github-pr-url")
+        .fill("https://github.com/zommehq/cinzel/pull/7")
+      await page.evaluate(() =>
+        window.__mountPanel({
+          enabled: false,
+          projection: window.__linkFixture(),
+        }),
+      )
+      await expect
+        .poll(() => page.getByTestId("github-pr-form").count())
+        .toBe(0)
+      await page.keyboard.press("Enter")
+      await page.waitForTimeout(150)
+      await expect(page.evaluate(() => window.__linkArgs.length)).resolves.toBe(
+        0,
+      )
+      await page.evaluate(() =>
+        window.__mountPanel({
+          enabled: false,
+          projection: { availability: "unavailable", linkId: "link-1" },
+        }),
+      )
+      await expectVisibleText(page, "Vínculo indisponível")
+      await expect
+        .poll(() => page.getByTestId("github-pr-rows").count())
+        .toBe(0)
+      await expect(page.getByTestId("github-pr-remove").count()).resolves.toBe(
+        1,
+      )
+      await page.getByTestId("github-pr-remove").focus()
+      await page.keyboard.press("Enter")
+      await expect
+        .poll(async () => page.evaluate(() => window.__unlinkArgs.join(",")))
+        .toBe("link-1")
+      await page.evaluate(() => {
+        window.__unlinkDefs[0].resolve(null)
+      })
+      // Removed with configuration off: no block, no write affordance.
+      await expect
+        .poll(() => page.getByTestId("github-pr-panel").count())
+        .toBe(0)
+    },
+  )
 }, 30_000)
 
 test("vínculo indisponível aceita URL colada e confirma sem remoção prévia", async () => {

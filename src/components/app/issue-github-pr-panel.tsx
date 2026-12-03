@@ -94,20 +94,6 @@ function deriveFreshness(
   return projection.lastReadAt === null ? "waiting" : "fresh"
 }
 
-/**
- * Identity equality of two projections: same absence, or the same
- * occurrence (`id`/`linkId` are the opaque occurrence identities). Two
- * answers describing the same occurrence agree on what the card shows, so
- * adopting the newer object cannot change the presentation.
- */
-function sameProjection(a: GithubPrProjection, b: GithubPrProjection): boolean {
-  if (a === null || b === null) return a === b
-  if (a.availability !== b.availability) return false
-  return a.availability === "available"
-    ? a.id === (b as GithubPrLinkView).id
-    : a.linkId === (b as { linkId: string }).linkId
-}
-
 function viewFromState(state: IssueGithubPrReadState): View {
   return {
     enabled: state.enabled,
@@ -149,38 +135,71 @@ export function IssueGithubPrPanel(
     }
   }, [])
 
-  // Settling window of a confirmed write: the projection that write
-  // confirmed, or `undefined` when no write awaits its loader echo. A
-  // re-render can hand over an `initialState` read before the write only
-  // after the write already settled; while the window is armed, any state
-  // that disagrees with the confirmed answer is such a stale read and is
-  // dropped. The window closes when a state agrees with the write (the
-  // route's own post-write revalidation does) or when an interval reload
-  // applies — a real change made by someone else is then carried by the
-  // next read.
-  const settledWrite = useRef<GithubPrProjection | undefined>(undefined)
+  // Loader reconciliation under write arbitration. A reference-new
+  // `initialState` is a snapshot of this same issue (the route key keeps
+  // workspace and issue apart), but a snapshot that arrives while a local
+  // write is in flight — or while the arbitration window of a settled
+  // write is open — cannot be ordered against that write: loader answers
+  // carry no stamp, and the opaque occurrence id survives scheduler
+  // updates, so the same id can legally arrive with a different CI state
+  // or quality. No age is guessed from the identity: the snapshot is
+  // held, never adopted, and the ambiguity is settled by order — a fresh
+  // read requested the moment it can be, whose answer starts after the
+  // write and therefore supersedes the write's race and the snapshot
+  // alike. When a write is rejected it changed nothing on the server, so
+  // the held snapshot is applied as-is (recovery does not wait for the
+  // next interval or for an old write's echo). Outside the window the
+  // snapshot is the freshest word and is adopted — first enablement,
+  // mid-session disablement, either direction of availability — and it
+  // supersedes a read started earlier, so the seq bumps with it.
+  const arbitration = useRef(false)
+  const heldLoader = useRef<IssueGithubPrReadState | null>(null)
+  const reread = useRef(false)
+  const runReadRef = useRef<() => Promise<void>>(async () => {})
 
-  // Loader reconciliation: the route re-renders this component with a newer
-  // `initialState` whenever the loader revalidates for the same issue (the
-  // key still isolates workspace and issue, so a new value is always about
-  // this card). Every change is adopted — first enablement, mid-session
-  // disablement, either direction of availability — and it supersedes a
-  // read started earlier, so the seq bumps with it. While a write is in
-  // flight the write is not over: the state is dropped without touching
-  // the window; after it, the window guards the confirmed answer.
+  // Identities below are stable (refs only), so the effect and callback
+  // lists that name them never widen the reconciliation's trigger set.
+  const requestArbitrationRead = useCallback((): void => {
+    if (reading.current || mutating.current) {
+      // The in-flight actor re-runs the read when it finishes.
+      reread.current = true
+      return
+    }
+    void runReadRef.current()
+  }, [])
+
+  const drainReread = useCallback((): void => {
+    if (!reread.current) return
+    reread.current = false
+    requestArbitrationRead()
+  }, [requestArbitrationRead])
+
+  const applyHeldLoaderOnFailure = useCallback((): void => {
+    // A rejected write changed nothing on the server, so a snapshot held
+    // during it is consistent with the row as it stands: apply it now,
+    // recovery must not wait for an old write's echo or for the next
+    // interval. If an earlier confirmed write still has the window open,
+    // a fresh read settles that ordering race.
+    const held = heldLoader.current
+    if (held === null || !mounted.current) return
+    heldLoader.current = null
+    seq.current += 1
+    setView(viewFromState(held))
+    if (arbitration.current) requestArbitrationRead()
+  }, [requestArbitrationRead])
+
   const loaderRef = useRef(initialState)
   useEffect(() => {
     if (initialState === loaderRef.current) return
     loaderRef.current = initialState
-    if (mutating.current) return
-    const next = viewFromState(initialState)
-    const expected = settledWrite.current
-    if (expected !== undefined && !sameProjection(next.projection, expected))
+    if (mutating.current || arbitration.current) {
+      heldLoader.current = initialState
+      requestArbitrationRead()
       return
-    settledWrite.current = undefined
+    }
     seq.current += 1
-    setView(next)
-  }, [initialState])
+    setView(viewFromState(initialState))
+  }, [initialState, requestArbitrationRead])
 
   const runRead = useCallback(async () => {
     const current = viewRef.current
@@ -193,9 +212,11 @@ export function IssueGithubPrPanel(
     try {
       const next = await reload()
       if (mounted.current && ticket === seq.current) {
-        // A read started after the write: the server's word now, and the
-        // settling window is no longer needed.
-        settledWrite.current = undefined
+        // A read started after every write it races: the server's word
+        // now, the arbitration it arbitrated is over, and any snapshot
+        // held behind it lost the race by order, not by identity.
+        arbitration.current = false
+        heldLoader.current = null
         setView(viewFromState(next))
       }
     } catch {
@@ -203,8 +224,10 @@ export function IssueGithubPrPanel(
       // is and the next cycle tries again.
     } finally {
       reading.current = false
+      drainReread()
     }
-  }, [reload])
+  }, [drainReread, reload])
+  runReadRef.current = runRead
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -216,6 +239,10 @@ export function IssueGithubPrPanel(
   async function submitLink(event: React.FormEvent): Promise<void> {
     event.preventDefault()
     if (mutating.current) return
+    // The current configuration decides, not the one the form was opened
+    // under: the loader can disable the integration while the form is on
+    // screen, and a key pressed before the unmount must not POST.
+    if (!viewRef.current.enabled) return
     // The same parser as the server boundary: anything that is not exactly
     // one canonical pull-request URL never leaves the component.
     const ref = parseGithubPrUrl(draft)
@@ -233,8 +260,9 @@ export function IssueGithubPrPanel(
         // A confirmed write updates through the returned projection; the
         // presentation takes its quality (the idempotent answer may be
         // stale) and nothing carries over from the replaced link. The
-        // projection also arms the loader settling window.
-        settledWrite.current = projection
+        // window it opens defers every racing loader snapshot to a fresh
+        // read.
+        arbitration.current = true
         setView((prev) => ({
           enabled: prev.enabled,
           freshness: deriveFreshness(projection),
@@ -246,9 +274,11 @@ export function IssueGithubPrPanel(
     } catch (cause) {
       // A refused write keeps the confirmed presentation and the draft.
       if (mounted.current) setError(translateError(cause, t))
+      applyHeldLoaderOnFailure()
     } finally {
       mutating.current = false
       if (mounted.current) setBusy(null)
+      drainReread()
     }
   }
 
@@ -272,9 +302,10 @@ export function IssueGithubPrPanel(
     try {
       const next = await unlinkPr(id)
       if (mounted.current) {
-        // Same settling window as a link: the removal is confirmed, and a
-        // loader snapshot taken before it must not resurrect the rows.
-        settledWrite.current = next
+        // Same arbitration as a link: the removal is confirmed, and a
+        // loader snapshot racing it is held for a fresh read instead of
+        // resurrecting the rows.
+        arbitration.current = true
         setView((prev) => ({
           enabled: prev.enabled,
           freshness: deriveFreshness(next),
@@ -284,9 +315,11 @@ export function IssueGithubPrPanel(
     } catch (cause) {
       // A conflict keeps the current presentation exactly as it is.
       if (mounted.current) setError(translateError(cause, t))
+      applyHeldLoaderOnFailure()
     } finally {
       mutating.current = false
       if (mounted.current) setBusy(null)
+      drainReread()
     }
   }
 
@@ -298,7 +331,13 @@ export function IssueGithubPrPanel(
   // link must stay removable.
   if (projection === null && (!view.enabled || readOnly)) return null
 
-  const showForm = !readOnly && (projection === null || formOpen)
+  // The write form exists only while the integration is on: a loader that
+  // disables the configuration with the form open retires the field and
+  // the confirmation (the submit handler also re-checks `enabled` for a
+  // key pressed before the unmount). The draft and the open state stay,
+  // so a re-enablement returns the form as it was.
+  const showForm =
+    !readOnly && view.enabled && (projection === null || formOpen)
 
   return (
     <section
@@ -431,12 +470,13 @@ export function IssueGithubPrPanel(
         ) : null}
         {projection !== null && !readOnly ? (
           <div className="flex gap-2">
-            {/* An available link offers a replacement; an unavailable one
-                offers re-confirmation with a freshly pasted URL as long as
-                the integration is on (the domain accepts re-linking over an
-                unavailable occurrence without a prior removal). Without
-                configuration, removal stays the only action. */}
-            {available || view.enabled ? (
+            {/* A write affordance exists only with the integration on: an
+                available link offers a replacement, an unavailable one
+                offers re-confirmation with a freshly pasted URL (the
+                domain accepts re-linking over an unavailable occurrence
+                without a prior removal). Without configuration, removal
+                stays the only action. */}
+            {view.enabled ? (
               <Button
                 data-testid="github-pr-relink"
                 disabled={busy !== null}
