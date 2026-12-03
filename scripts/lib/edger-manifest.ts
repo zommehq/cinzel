@@ -25,6 +25,17 @@ export const BridgeSecretName = "COLLAB_LIVE_RPC_SECRET"
 export const TelegramSecretName = "TELEGRAM_BOT_TOKEN"
 
 /**
+ * CIN-139: vault names of the GitHub App material — the PKCS#8 signing key
+ * and the workspace/repository bindings. Optional as a pair: the installer
+ * adds both once only when the operator configures the public App id (the
+ * bindings may name private repositories, so they are vault material too).
+ * The values stay in the EdgeR vault: the installer never reads or carries
+ * them, so neither may appear as an `env:` key, whatever the config.
+ */
+export const GithubPrivateKeySecretName = "GITHUB_APP_PRIVATE_KEY"
+export const GithubBindingsSecretName = "GITHUB_APP_BINDINGS"
+
+/**
  * What the manifest's secrets block may declare for one optional vault name:
  * `forbidden` is the template rule (exactly the seven approved names),
  * `allowed` accepts the name once (input seen while the operator configured
@@ -83,13 +94,15 @@ export function manifestSecretNames(template: string): string[] {
 }
 
 export function assertNoSecretEnvCollision(template: string): void {
-  // The bridge and Telegram names join the collision set unconditionally:
-  // their values come from the vault in any configuration, so no manifest may
-  // carry either in env, configured or not.
+  // The bridge, Telegram and GitHub App names join the collision set
+  // unconditionally: their values come from the vault in any configuration,
+  // so no manifest may carry any of them in env, configured or not.
   const names = new Set<string>([
     ...ApprovedSecretNames,
     BridgeSecretName,
     TelegramSecretName,
+    GithubPrivateKeySecretName,
+    GithubBindingsSecretName,
     ...manifestSecretNames(template),
   ])
   let inEnv = false
@@ -115,11 +128,16 @@ export function assertManifestSecrets(
   template: string,
   bridge: BridgeSecretPolicy = "forbidden",
   telegram: OptionalSecretState = "forbidden",
+  github: OptionalSecretState = "forbidden",
 ): void {
   const names = manifestSecretNames(template)
   const optional: ReadonlyArray<readonly [string, OptionalSecretState]> = [
     [BridgeSecretName, bridge],
     [TelegramSecretName, telegram],
+    // CIN-139: the App material is optional as a pair — one state governs
+    // both names; a manifest with only one of them is a mismatch.
+    [GithubPrivateKeySecretName, github],
+    [GithubBindingsSecretName, github],
   ]
   const approved = new Set<string>(ApprovedSecretNames)
   const required: string[] = [...ApprovedSecretNames]

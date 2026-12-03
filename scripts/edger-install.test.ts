@@ -32,6 +32,8 @@ import {
   assertManifestSecrets,
   assertNoSecretEnvCollision,
   BridgeSecretName,
+  GithubBindingsSecretName,
+  GithubPrivateKeySecretName,
   manifestSecretNames,
   TelegramSecretName,
 } from "./lib/edger-manifest"
@@ -52,6 +54,14 @@ const envName = "env-production-marker"
 // CIN-76: a bot token the operator environment happens to carry; it must
 // never enable the feature, enter the package or reach any log.
 const botToken = "tg-token-should-never-print-xyz"
+// CIN-139: synthetic vault material (a PKCS#8-shaped key with line breaks
+// and a bindings JSON) the operator environment happens to carry. Neither
+// enables the feature, and neither may enter the package, a subprocess or
+// any log.
+const githubKey =
+  "-----BEGIN PRIVATE KEY-----\nZm9yZ2VkLXN5bnRoZXRpYy1wa2NzOC1rZXk=\n-----END PRIVATE KEY-----"
+const githubBindings =
+  '[{"workspaceId":"0f5f6c9e-2c9b-4d4e-9b7a-1f0e2d3c4b5a","installationId":"42","repositories":[{"id":"84","fullName":"zommehq/private-repo-fixture"}]}]'
 const secrets = [
   secret,
   rootKey,
@@ -65,6 +75,8 @@ const secrets = [
   opencodeKey,
   envName,
   botToken,
+  githubKey,
+  githubBindings,
 ]
 
 const ADMIN_SCRIPT = `const configPath = process.argv[2]
@@ -164,6 +176,8 @@ function installEnv(): Record<string, string> {
     ROOT_API_KEY: rootKey,
     TRUSTED_ORIGINS: "   ",
     TELEGRAM_BOT_TOKEN: botToken,
+    GITHUB_APP_PRIVATE_KEY: githubKey,
+    GITHUB_APP_BINDINGS: githubBindings,
   }
 }
 
@@ -1735,13 +1749,17 @@ describe("edger-install", () => {
   })
 
   test.each([
-    [false, false],
-    [true, false],
-    [false, true],
-    [true, true],
+    [false, false, false],
+    [true, false, false],
+    [false, true, false],
+    [false, false, true],
+    [true, true, false],
+    [true, false, true],
+    [false, true, true],
+    [true, true, true],
   ] as const)(
-    "keeps strict secret-name policy with bridge on %s and bot on %s",
-    (bridgeOn, botOn) => {
+    "keeps strict secret-name policy with bridge on %s, bot on %s and github on %s",
+    (bridgeOn, botOn, githubOn) => {
       const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
       const env = installEnv()
       if (bridgeOn) {
@@ -1749,6 +1767,7 @@ describe("edger-install", () => {
         env.COLLAB_LIVE_RPC_URL = "https://hub.test"
       }
       if (botOn) env.TELEGRAM_BOT_USERNAME = "cinzel_notify_bot"
+      if (githubOn) env.GITHUB_APP_ID = "1234567"
       const filled = fillManifest(
         template,
         null,
@@ -1758,22 +1777,29 @@ describe("edger-install", () => {
       const expected: string[] = [...ApprovedSecretNames]
       if (bridgeOn) expected.push(BridgeSecretName)
       if (botOn) expected.push(TelegramSecretName)
+      if (githubOn)
+        expected.push(GithubPrivateKeySecretName, GithubBindingsSecretName)
       expect(manifestSecretNames(filled)).toEqual(expected)
       expect(allowNetBlock(filled).includes("hub.test:443")).toBe(bridgeOn)
       expect(allowNetBlock(filled).includes("api.telegram.org:443")).toBe(botOn)
+      expect(allowNetBlock(filled).includes("api.github.com:443")).toBe(
+        githubOn,
+      )
       // The configuration's own policy accepts; the opposite one refuses.
       expect(() =>
         assertManifestSecrets(
           filled,
           bridgeOn ? "required" : "forbidden",
           botOn ? "required" : "forbidden",
+          githubOn ? "required" : "forbidden",
         ),
       ).not.toThrow()
       expect(() =>
         assertManifestSecrets(
           filled,
           bridgeOn ? "required" : "forbidden",
-          botOn ? "forbidden" : "required",
+          botOn ? "required" : "forbidden",
+          githubOn ? "forbidden" : "required",
         ),
       ).toThrow(/manifest secrets mismatch/)
     },
@@ -1830,6 +1856,357 @@ describe("edger-install", () => {
         ])
         expect(manifest).not.toMatch(/^ {2}TELEGRAM_BOT_TOKEN:/m)
         expect(manifest).not.toContain("vault-value-never-serialized")
+      } finally {
+        rmSync(pkg.parent, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  // CIN-139: a configured App ships the public id, one exact egress grant
+  // and the two vault names. The private key and the bindings never come
+  // from the installer: their raw presence in the environment configures
+  // nothing and stays out. The id parses on the same boundaries as the
+  // runtime parser (`src/server/github/config.ts`): a positive safe-integer
+  // decimal without leading zeros, canonicalized to its decimal string.
+  function githubEnvValues(id: string): Map<string, string> {
+    return collectInstallEnv({ ...installEnv(), GITHUB_APP_ID: id })
+  }
+
+  function githubFilled(id: string): string {
+    return fillManifest(
+      readFileSync(join(root, "edger/manifest.yaml"), "utf8"),
+      null,
+      "1.2.3",
+      githubEnvValues(id),
+    )
+  }
+
+  test.each([
+    ["1", "1"],
+    ["42", "42"],
+    [" 1234567 ", "1234567"],
+    ["10", "10"],
+    ["9007199254740991", "9007199254740991"],
+  ])(
+    "packs the App id %s canonical with the exact grant and both vault names",
+    (_input, canonical) => {
+      const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+      const filled = githubFilled(_input)
+      expect(filled).toContain(`GITHUB_APP_ID: "${canonical}"`)
+      const block = allowNetBlock(filled)
+      expect(block.split("api.github.com:443").length - 1).toBe(1)
+      expect(block).toContain("cinzel.edger.svc.cluster.local:8080")
+      expect(block).toContain("api.cloudflare.com:443")
+      expect(block).toContain("ai-gateway.vercel.sh:443")
+      expect(block).toContain(
+        "1427e570ac9806fcc2626c20e0d38b3d.r2.cloudflarestorage.com:443",
+      )
+      expect(manifestSecretNames(filled)).toEqual([
+        ...ApprovedSecretNames,
+        GithubPrivateKeySecretName,
+        GithubBindingsSecretName,
+      ])
+      // Names only: the vault values never reach the manifest, whatever
+      // spelling (line breaks, JSON) they carry in the operator environment.
+      expect(filled).not.toMatch(/^ {2}GITHUB_APP_(?:PRIVATE_KEY|BINDINGS):/m)
+      expect(filled).not.toContain(githubKey)
+      expect(filled).not.toContain(githubBindings)
+      expect(filled).not.toContain("PRIVATE KEY")
+      expect(manifestSecretNames(template)).toEqual(ApprovedSecretNames)
+    },
+  )
+
+  test.each([
+    "0",
+    "01",
+    "0042",
+    "-1",
+    "+1",
+    "1e7",
+    "abc",
+    "1.5",
+    "12 34",
+    "0x1f",
+    "*",
+    "ghs_AbCdEf1234567890",
+    "api.github.com",
+    "10000000000000000",
+    "12345678901234567",
+    "9223372036854775807",
+    "123; secrets:",
+  ])("refuses the App id %s naming the option without the value", (bad) => {
+    let message = ""
+    try {
+      collectInstallEnv({ ...installEnv(), GITHUB_APP_ID: bad })
+    } catch (error) {
+      message = error instanceof Error ? error.message : ""
+    }
+    expect(message, bad).toMatch(/GITHUB_APP_ID/)
+    expect(message, bad).not.toContain(bad)
+    // The fill re-validates a direct map, independent of collectInstallEnv:
+    // an invalid string never reaches the manifest, so it grants nothing.
+    const values = collectInstallEnv(installEnv())
+    values.set("GITHUB_APP_ID", bad)
+    let fillMessage = ""
+    let filled = ""
+    try {
+      filled = fillManifest(
+        readFileSync(join(root, "edger/manifest.yaml"), "utf8"),
+        null,
+        "1.2.3",
+        values,
+      )
+    } catch (error) {
+      fillMessage = error instanceof Error ? error.message : ""
+    }
+    expect(fillMessage, bad).toMatch(/GITHUB_APP_ID/)
+    expect(fillMessage, bad).not.toContain(bad)
+    expect(filled, bad).toBe("")
+  })
+
+  test("keeps the safe-integer boundary the runtime parser shares", () => {
+    // 2^53-1 is the last safe decimal; the 16-digit 2^53 is not safe and the
+    // runtime parser (`normalizeDecimalId`) refuses it — same boundary here.
+    expect(githubFilled("9007199254740991")).toContain(
+      'GITHUB_APP_ID: "9007199254740991"',
+    )
+    expect(() => githubFilled("9007199254740992")).toThrow(/GITHUB_APP_ID/)
+  })
+
+  test.each([
+    ["absent", undefined],
+    ["empty", ""],
+    ["blank", "   "],
+  ] as const)(
+    "keeps GitHub unconfigured when the App id is %s, whatever the vault values carry",
+    (_label, value) => {
+      const env = installEnv()
+      if (value === undefined) delete env.GITHUB_APP_ID
+      else env.GITHUB_APP_ID = value
+      const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+      const filled = fillManifest(
+        template,
+        null,
+        "1.2.3",
+        collectInstallEnv(env),
+      )
+      // The raw private key and bindings every installEnv carries stay inert:
+      // only the public id configures the feature.
+      const githubEnvKeys = Object.keys(parseYaml(filled).env).filter((key) =>
+        key.startsWith("GITHUB_APP"),
+      )
+      expect(githubEnvKeys).toEqual([])
+      expect(allowNetBlock(filled)).toBe(allowNetBlock(template))
+      expect(manifestSecretNames(filled)).toEqual(ApprovedSecretNames)
+    },
+  )
+
+  test.each([
+    "api.github.com:443",
+    '"api.github.com:443"',
+    "'api.github.com:443' # existing",
+    "API.GitHub.com:443",
+    '"API.GITHUB.COM:443"',
+  ])("does not duplicate an equivalent App grant %s", (entry) => {
+    const template = readFileSync(
+      join(root, "edger/manifest.yaml"),
+      "utf8",
+    ).replace("allowNet:\n", `allowNet:\n  - ${entry}\n`)
+    const filled = fillManifest(
+      template,
+      null,
+      "1.2.3",
+      githubEnvValues("1234567"),
+    )
+    const block = allowNetBlock(filled).toLowerCase()
+    expect(block.split("api.github.com:443").length - 1).toBe(1)
+    expect(manifestSecretNames(filled)).toEqual([
+      ...ApprovedSecretNames,
+      GithubPrivateKeySecretName,
+      GithubBindingsSecretName,
+    ])
+  })
+
+  test("retains the App vault names already declared once", () => {
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const declarations = `  - ${GithubPrivateKeySecretName}\n  - ${GithubBindingsSecretName}\n`
+    const configured = template.replace(
+      "secrets:\n",
+      `secrets:\n${declarations}`,
+    )
+    const values = githubEnvValues("1234567")
+    const filled = fillManifest(configured, null, "1.2.3", values)
+
+    expect(manifestSecretNames(filled).sort()).toEqual(
+      [
+        ...ApprovedSecretNames,
+        GithubPrivateKeySecretName,
+        GithubBindingsSecretName,
+      ].sort(),
+    )
+    expect(() =>
+      fillManifest(
+        configured.replace(declarations, declarations + declarations),
+        null,
+        "1.2.3",
+        values,
+      ),
+    ).toThrow(
+      /manifest secrets mismatch:.*repeated \[GITHUB_APP_PRIVATE_KEY(, )?.*\]/,
+    )
+  })
+
+  test("filling twice does not duplicate the App grant or vault names", () => {
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const values = githubEnvValues("1234567")
+    // A filled `--no-host` manifest drops the hosts marker, so the second
+    // fill runs on a hosted fill: what is under test is the fill itself
+    // being repeatable, not the host handling.
+    const once = fillManifest(template, "cinzel.test", "1.2.3", values)
+    const twice = fillManifest(once, "cinzel.test", "1.2.3", values)
+    expect(twice).toBe(once)
+    expect(allowNetBlock(once).split("api.github.com:443").length - 1).toBe(1)
+    expect(manifestSecretNames(once)).toEqual([
+      ...ApprovedSecretNames,
+      GithubPrivateKeySecretName,
+      GithubBindingsSecretName,
+    ])
+  })
+
+  test("refuses the App vault names in env, whatever the configuration", () => {
+    // Unconditional: the collision holds even with GitHub unconfigured.
+    for (const name of [GithubPrivateKeySecretName, GithubBindingsSecretName]) {
+      expect(() =>
+        assertNoSecretEnvCollision(
+          `env:\n  "${name}": "fixture-vault-value"\n`,
+        ),
+      ).toThrow(`manifest secret ${name} must not also appear in env`)
+    }
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    for (const configured of [false, true]) {
+      const forged = template.replace(
+        "env:\n",
+        `env:\n  "${GithubPrivateKeySecretName}": "fixture-private-key-value"\n  "${GithubBindingsSecretName}": "fixture-bindings-value"\n`,
+      )
+      const values = configured
+        ? githubEnvValues("1234567")
+        : collectInstallEnv(installEnv())
+      let message = ""
+      try {
+        fillManifest(forged, null, "1.2.3", values)
+      } catch (error) {
+        message = error instanceof Error ? error.message : ""
+      }
+      expect(message).toMatch(/GITHUB_APP_PRIVATE_KEY must not also appear/)
+      expect(message).not.toContain("fixture-private-key-value")
+      expect(message).not.toContain("fixture-bindings-value")
+    }
+  })
+
+  test("redacts a GitHub App private key the operator environment carries", () => {
+    expect(
+      redactSecrets(`installation token failed: ${githubKey}`, {
+        GITHUB_APP_PRIVATE_KEY: githubKey,
+      }),
+    ).toBe("installation token failed: [redacted]")
+    expect(
+      redactSecrets(`bindings rejected: ${githubBindings}`, {
+        GITHUB_APP_BINDINGS: githubBindings,
+      }),
+    ).toBe("bindings rejected: [redacted]")
+  })
+
+  test("never inherits the App vault values into installer subprocesses", () => {
+    const child = buildChildEnv({
+      GITHUB_APP_PRIVATE_KEY: "vault-value-never-inherited",
+      GITHUB_APP_BINDINGS: "vault-bindings-never-inherited",
+      PATH: "/bin",
+    })
+    expect("GITHUB_APP_PRIVATE_KEY" in child).toBe(false)
+    expect("GITHUB_APP_BINDINGS" in child).toBe(false)
+  })
+
+  test("packs the configured App into the real zip", () => {
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-github-zip-"))
+    try {
+      const env = { ...installEnv(), GITHUB_APP_ID: " 1234567 " }
+      const pkg = createInstallPackage({
+        artifactDir: fixture,
+        env,
+        envValues: collectInstallEnv(env),
+        host: null,
+        tempParent: scratch,
+        version: "1.2.3",
+      })
+      try {
+        const manifest = unzipEntry(pkg.zipPath, "manifest.yaml")
+        expect(manifest).toContain('GITHUB_APP_ID: "1234567"')
+        expect(
+          allowNetBlock(manifest).split("api.github.com:443").length - 1,
+        ).toBe(1)
+        expect(manifest).toContain("  - cinzel.edger.svc.cluster.local:8080")
+        expect(manifestSecretNames(manifest)).toEqual([
+          ...ApprovedSecretNames,
+          GithubPrivateKeySecretName,
+          GithubBindingsSecretName,
+        ])
+        expect(manifest).not.toMatch(
+          /^ {2}GITHUB_APP_(?:PRIVATE_KEY|BINDINGS):/m,
+        )
+        expect(manifest).not.toContain(githubKey)
+        expect(manifest).not.toContain(githubBindings)
+      } finally {
+        rmSync(pkg.parent, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+
+  test("packs the configured App, bot and bridge together into the real zip", () => {
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-all3-zip-"))
+    try {
+      const env = {
+        ...installEnv(),
+        COLLAB_ENABLED: "true",
+        COLLAB_LIVE_RPC_URL: "https://hub.test",
+        TELEGRAM_BOT_USERNAME: "cinzel_notify_bot",
+        GITHUB_APP_ID: "1234567",
+      }
+      const pkg = createInstallPackage({
+        artifactDir: fixture,
+        env,
+        envValues: collectInstallEnv(env),
+        host: null,
+        tempParent: scratch,
+        version: "1.2.3",
+      })
+      try {
+        const manifest = unzipEntry(pkg.zipPath, "manifest.yaml")
+        const block = allowNetBlock(manifest)
+        for (const destination of [
+          "hub.test:443",
+          "api.telegram.org:443",
+          "api.github.com:443",
+        ])
+          expect(block.split(destination).length - 1, destination).toBe(1)
+        expect(manifestSecretNames(manifest)).toEqual([
+          ...ApprovedSecretNames,
+          BridgeSecretName,
+          TelegramSecretName,
+          GithubPrivateKeySecretName,
+          GithubBindingsSecretName,
+        ])
+        expect(manifest).not.toContain(githubKey)
+        expect(manifest).not.toContain(githubBindings)
+        expect(manifest).not.toContain(botToken)
+        expect(manifest).toContain('GITHUB_APP_ID: "1234567"')
       } finally {
         rmSync(pkg.parent, { recursive: true, force: true })
       }
@@ -2500,6 +2877,62 @@ printf 'zip stub\\n' > "$3"
       rmSync(scratch, { recursive: true, force: true })
     }
   })
+
+  // CIN-139 F1 (mutation captured: a scan carrying only the raw bytes let
+  // a ready package embed the vault material as a JS/JSON string literal
+  // and post it to the Admin). Each value goes into its own prebuilt
+  // client asset in its serialized spelling; the install must refuse in
+  // this process, before the upload, naming the file and printing neither
+  // spelling.
+  test.each([
+    ["GITHUB_APP_PRIVATE_KEY", githubKey],
+    ["GITHUB_APP_BINDINGS", githubBindings],
+  ])(
+    "refuses a prebuilt artifact whose client serialized %s before posting",
+    async (name, value) => {
+      const admin = await startFakeAdmin({
+        installBody: JSON.stringify({ name: "cinzel", version: "1.2.3" }),
+        installStatus: 201,
+      })
+      const fixture = writeFixture()
+      mkdirSync(join(fixture, "client"))
+      const serialized = JSON.stringify(value)
+      writeFileSync(
+        join(fixture, "client", "fixture.js"),
+        `const material = ${serialized};\n`,
+      )
+      const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-scan-"))
+      try {
+        const captured = await capture(() =>
+          installEdger({
+            artifactDir: fixture,
+            build: false,
+            env: { ...installEnv(), [name]: value },
+            host: "cinzel.app",
+            rootKey,
+            staged: false,
+            tempParent: scratch,
+            url: admin.baseUrl,
+            version: "1.2.3",
+          }),
+        )
+        expect(captured.error).toBeDefined()
+        const message = `${captured.error}`
+        expect(message).toContain(join("client", "fixture.js"))
+        expect(message).not.toContain(value)
+        expect(message).not.toContain(serialized)
+        // Refusal before upload: the Admin never saw a request, and no
+        // packaging directory was left behind.
+        expect(admin.requests()).toHaveLength(0)
+        expect(readdirSync(scratch)).toEqual([])
+      } finally {
+        await admin.stop()
+        rmSync(fixture, { recursive: true, force: true })
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    },
+    20_000,
+  )
 
   test("creates the temporary directory 0700 and restores the umask", () => {
     const fixture = writeFixture()

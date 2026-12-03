@@ -58,6 +58,7 @@ import { Route as AppSettingsSplatRouteImport } from './routes/_app/settings.$'
 import { Route as AppViewsIndexRouteImport } from './routes/_app/views.index'
 import { Route as AppViewsViewIdRouteImport } from './routes/_app/views.$viewId'
 import { Route as InternalAttachmentsGcRouteImport } from './routes/[_]internal.attachments.gc'
+import { Route as InternalGithubPrTickRouteImport } from './routes/[_]internal.github-pr.tick'
 import { Route as InternalPendingDecisionsScanRouteImport } from './routes/[_]internal.pending-decisions.scan'
 import { Route as InternalTelegramTickRouteImport } from './routes/[_]internal.telegram.tick'
 import { Route as InternalWebhooksDeliverRouteImport } from './routes/[_]internal.webhooks.deliver'
@@ -307,6 +308,11 @@ const InternalAttachmentsGcRoute = InternalAttachmentsGcRouteImport.update({
   path: '/_internal/attachments/gc',
   getParentRoute: () => rootRouteImport,
 } as any)
+const InternalGithubPrTickRoute = InternalGithubPrTickRouteImport.update({
+  id: '/_internal/github-pr/tick',
+  path: '/_internal/github-pr/tick',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const InternalPendingDecisionsScanRoute =
   InternalPendingDecisionsScanRouteImport.update({
     id: '/_internal/pending-decisions/scan',
@@ -369,6 +375,7 @@ export interface FileRoutesByFullPath {
   '/settings/$': typeof AppSettingsSplatRoute
   '/views/$viewId': typeof AppViewsViewIdRoute
   '/_internal/attachments/gc': typeof InternalAttachmentsGcRoute
+  '/_internal/github-pr/tick': typeof InternalGithubPrTickRoute
   '/_internal/pending-decisions/scan': typeof InternalPendingDecisionsScanRoute
   '/_internal/telegram/tick': typeof InternalTelegramTickRoute
   '/_internal/webhooks/deliver': typeof InternalWebhooksDeliverRoute
@@ -414,6 +421,7 @@ export interface FileRoutesByTo {
   '/settings/$': typeof AppSettingsSplatRoute
   '/views/$viewId': typeof AppViewsViewIdRoute
   '/_internal/attachments/gc': typeof InternalAttachmentsGcRoute
+  '/_internal/github-pr/tick': typeof InternalGithubPrTickRoute
   '/_internal/pending-decisions/scan': typeof InternalPendingDecisionsScanRoute
   '/_internal/telegram/tick': typeof InternalTelegramTickRoute
   '/_internal/webhooks/deliver': typeof InternalWebhooksDeliverRoute
@@ -470,6 +478,7 @@ export interface FileRoutesById {
   '/_app/settings/$': typeof AppSettingsSplatRoute
   '/_app/views/$viewId': typeof AppViewsViewIdRoute
   '/_internal/attachments/gc': typeof InternalAttachmentsGcRoute
+  '/_internal/github-pr/tick': typeof InternalGithubPrTickRoute
   '/_internal/pending-decisions/scan': typeof InternalPendingDecisionsScanRoute
   '/_internal/telegram/tick': typeof InternalTelegramTickRoute
   '/_internal/webhooks/deliver': typeof InternalWebhooksDeliverRoute
@@ -525,6 +534,7 @@ export interface FileRouteTypes {
     | '/settings/$'
     | '/views/$viewId'
     | '/_internal/attachments/gc'
+    | '/_internal/github-pr/tick'
     | '/_internal/pending-decisions/scan'
     | '/_internal/telegram/tick'
     | '/_internal/webhooks/deliver'
@@ -570,6 +580,7 @@ export interface FileRouteTypes {
     | '/settings/$'
     | '/views/$viewId'
     | '/_internal/attachments/gc'
+    | '/_internal/github-pr/tick'
     | '/_internal/pending-decisions/scan'
     | '/_internal/telegram/tick'
     | '/_internal/webhooks/deliver'
@@ -625,6 +636,7 @@ export interface FileRouteTypes {
     | '/_app/settings/$'
     | '/_app/views/$viewId'
     | '/_internal/attachments/gc'
+    | '/_internal/github-pr/tick'
     | '/_internal/pending-decisions/scan'
     | '/_internal/telegram/tick'
     | '/_internal/webhooks/deliver'
@@ -652,6 +664,7 @@ export interface RootRouteChildren {
   AuthSplatRoute: typeof AuthSplatRoute
   AttachmentsIndexRoute: typeof AttachmentsIndexRoute
   InternalAttachmentsGcRoute: typeof InternalAttachmentsGcRoute
+  InternalGithubPrTickRoute: typeof InternalGithubPrTickRoute
   InternalPendingDecisionsScanRoute: typeof InternalPendingDecisionsScanRoute
   InternalTelegramTickRoute: typeof InternalTelegramTickRoute
   InternalWebhooksDeliverRoute: typeof InternalWebhooksDeliverRoute
@@ -1002,6 +1015,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof InternalAttachmentsGcRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/_internal/github-pr/tick': {
+      id: '/_internal/github-pr/tick'
+      path: '/_internal/github-pr/tick'
+      fullPath: '/_internal/github-pr/tick'
+      preLoaderRoute: typeof InternalGithubPrTickRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/_internal/pending-decisions/scan': {
       id: '/_internal/pending-decisions/scan'
       path: '/_internal/pending-decisions/scan'
@@ -1218,6 +1238,7 @@ const rootRouteChildren: RootRouteChildren = {
   AuthSplatRoute: AuthSplatRoute,
   AttachmentsIndexRoute: AttachmentsIndexRoute,
   InternalAttachmentsGcRoute: InternalAttachmentsGcRoute,
+  InternalGithubPrTickRoute: InternalGithubPrTickRoute,
   InternalPendingDecisionsScanRoute: InternalPendingDecisionsScanRoute,
   InternalTelegramTickRoute: InternalTelegramTickRoute,
   InternalWebhooksDeliverRoute: InternalWebhooksDeliverRoute,

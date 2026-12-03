@@ -30,6 +30,12 @@ export const secretEnvNames = [
   // the worker, and a value the operator's environment happens to hold must
   // never surface in installer or subprocess logs.
   "TELEGRAM_BOT_TOKEN",
+  // CIN-139: same rule for the GitHub App material — the vault carries the
+  // private key and the bindings (which may name private repositories) to
+  // the worker, and a value the operator's environment happens to hold must
+  // never surface in installer or subprocess logs.
+  "GITHUB_APP_PRIVATE_KEY",
+  "GITHUB_APP_BINDINGS",
 ] as const
 
 export type SecretEnvName = (typeof secretEnvNames)[number]

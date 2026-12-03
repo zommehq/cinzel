@@ -31,6 +31,9 @@ const keys = [
   "AI_PROVIDER",
   "TELEGRAM_BOT_USERNAME",
   "TELEGRAM_BOT_TOKEN",
+  "GITHUB_APP_ID",
+  "GITHUB_APP_PRIVATE_KEY",
+  "GITHUB_APP_BINDINGS",
   "NODE_ENV",
   "VITEST",
   "VITEST_POOL_ID",
@@ -111,6 +114,9 @@ describe("env.node", () => {
       COLLAB_LIVE_RPC_URL: undefined,
       DATABASE_AUTH_TOKEN: "token-value",
       DATABASE_URL: "libsql://db.example",
+      GITHUB_APP_BINDINGS: undefined,
+      GITHUB_APP_ID: undefined,
+      GITHUB_APP_PRIVATE_KEY: undefined,
       ENV: "production",
       CINZEL_MCP_API_KEY: "cinzel-mcp-key",
       OPENCODE_CINZEL_API_KEY: "cinzel-ai-key",
@@ -141,6 +147,32 @@ describe("env.node", () => {
     expect(getEnv()).toMatchObject({
       TELEGRAM_BOT_TOKEN: "123456:token-value",
       TELEGRAM_BOT_USERNAME: undefined,
+    })
+  })
+
+  test("reads the GitHub App settings trimmed and undefined when blank", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+
+    process.env.GITHUB_APP_ID = " 777 "
+    process.env.GITHUB_APP_PRIVATE_KEY =
+      " -----BEGIN PRIVATE KEY----------END PRIVATE KEY----- "
+    process.env.GITHUB_APP_BINDINGS = ' [{"workspaceId":"x"}] '
+    expect(getEnv()).toMatchObject({
+      GITHUB_APP_BINDINGS: '[{"workspaceId":"x"}]',
+      GITHUB_APP_ID: "777",
+      GITHUB_APP_PRIVATE_KEY:
+        "-----BEGIN PRIVATE KEY----------END PRIVATE KEY-----",
+    })
+
+    // Blank is absent: the optional trio never reaches the parser as "".
+    process.env.GITHUB_APP_ID = "   "
+    process.env.GITHUB_APP_PRIVATE_KEY = ""
+    expect(getEnv()).toMatchObject({
+      GITHUB_APP_ID: undefined,
+      GITHUB_APP_PRIVATE_KEY: undefined,
     })
   })
 

@@ -19,6 +19,7 @@ import {
   intakeClarification,
   intakePromotion,
   issue,
+  issueGithubPr,
   issueKeyAlias,
   issueLabel,
   issueRelation,
@@ -2131,6 +2132,18 @@ async function runMoveBatch(
   push(teamUpdate)
   const teamUpdateIndex = statements.length - 1
   push(teamIssueUpdate)
+  // The source GitHub installation does not authorize links in the destination.
+  push(
+    db
+      .delete(issueGithubPr)
+      .where(
+        and(
+          eq(issueGithubPr.workspaceId, src),
+          sql`${issueGithubPr.issueId} in (${movingIssues})`,
+          claim.claimed,
+        ),
+      ),
+  )
   if (sequenceBump) push(sequenceBump)
   for (const statement of renumberedUpdates) push(statement)
   for (const statement of renumberedAliases) push(statement)

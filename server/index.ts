@@ -135,21 +135,17 @@ function readStartFetch(value: unknown): StartFetch {
   }
 }
 
-/**
- * CIN-76: the Telegram runtime scheduler, reached only through the compiled
- * entrypoint (the image carries `dist/node`, not `src/`). The bundle exports
- * `startTelegramCron`; a bundle without it (an older build) simply runs
- * without the tick. The handle is kept only to stop the timer: the timer
- * itself is unref'd inside the bundle, so it never keeps the process alive.
- */
-type TelegramCronStarter = () => { stop: () => void }
+type CronStarter = () => { stop: () => void }
 
-function readTelegramCronStarter(value: unknown): TelegramCronStarter | null {
+/** Older bundles may lack one or both scheduler exports. */
+function readCronStarter(
+  value: unknown,
+  name: "startTelegramCron" | "startGithubPrCron",
+): CronStarter | null {
   if (typeof value !== "object" || value === null) return null
-  const candidate: unknown = (value as { startTelegramCron?: unknown })
-    .startTelegramCron
+  const candidate = (value as Partial<Record<typeof name, unknown>>)[name]
   if (typeof candidate !== "function") return null
-  return candidate as TelegramCronStarter
+  return candidate as CronStarter
 }
 
 function resolvePublicFile(pathname: string): string | null {
@@ -195,11 +191,10 @@ async function main(): Promise<void> {
   const imported: unknown = await import(serverEntry.href)
   const startFetch = readStartFetch(imported)
 
-  // CIN-76: the Telegram tick runs in-process on Node/Docker, right after
-  // the migration, with no public route to start it. Unconfigured instances
-  // answer `off` without a query. The handle is not kept: the timer is
-  // unref'd inside the bundle and ends with the process.
-  readTelegramCronStarter(imported)?.()
+  // Start the in-process schedulers after migrations. Their timers are
+  // unref'd inside the bundle and end with the process.
+  readCronStarter(imported, "startTelegramCron")?.()
+  readCronStarter(imported, "startGithubPrCron")?.()
 
   const bun = requireBun()
 

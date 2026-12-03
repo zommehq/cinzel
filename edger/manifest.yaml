@@ -81,6 +81,16 @@ cron:
   - schedule: "@every 15s"
     path: /_internal/telegram/tick
     method: POST
+  # CIN-139: the PR refresh pass over the linked pull requests, the same
+  # 15 s cadence the Node scheduler pins in `src/server/github-pr-cron.test.ts`.
+  # The EdgeR request has a default external timeout of 30 s. Without the
+  # public App id the handler answers `off` without a query or a fetch. This
+  # declaration grants no egress by itself: `edger:install` adds the single
+  # api.github.com destination and the private-key plus bindings vault pair
+  # only when it sees the configured public App id.
+  - schedule: "@every 15s"
+    path: /_internal/github-pr/tick
+    method: POST
 # DJA-612: webhook deliveries leave through the EdgeR egress guard, which
 # refuses private, cluster and metadata destinations and revalidates every
 # redirect hop (up to five). The app fails closed without the guard, so

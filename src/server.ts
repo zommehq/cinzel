@@ -9,10 +9,9 @@ import { warnIfRootTokenDisabled } from "@/server/env-provider"
 
 warnIfRootTokenDisabled()
 
-// CIN-76: the Node/Docker runtime scheduler, started by `server/index.ts`
-// (the compiled entrypoint is the only way the container reaches `src/`).
-// The EdgeR adapter never calls this: there the cron in `edger/manifest.yaml`
-// drives the same tick through `/_internal/telegram/tick`.
+// Node/Docker starts these schedulers from the compiled server entry.
+// EdgeR invokes the same ticks through its internal cron routes.
+export { startGithubPrCron } from "@/server/github-pr-cron"
 export { startTelegramCron } from "@/server/telegram-cron"
 
 const fetch = createStartHandler(defaultStreamHandler)
