@@ -1403,6 +1403,11 @@ export const ptBR = {
     tabsAria: "Filtros rápidos",
     visibility: "Visibilidade",
   },
+  issueRelease: {
+    decisionsAria: "{{ count }} decisões para abrir",
+    detailsAria: "Detalhes do pull request #{{ number }}",
+    noPr: "Sem PR",
+  },
   kind: {
     bug: "Bug",
     chore: "Chore",

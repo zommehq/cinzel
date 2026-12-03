@@ -1,11 +1,13 @@
 import { eq, sql } from "drizzle-orm"
 import { describe, expect, test } from "vitest"
+import { issueListLimitMax, issueQueryBindsMax } from "@/lib/issue-query"
 import { updateCadenceDays } from "@/lib/project-fields"
 import { generateId } from "@/server/db/id"
 import {
   activityEvent,
   agentDraft,
   intake,
+  issue,
   notification,
   project,
   team,
@@ -28,6 +30,7 @@ import {
   requestIntakeClarification,
   respondToIntakeClarification,
 } from "./intake"
+import { createIssue } from "./issue"
 import {
   deleteNotifications,
   markNotificationsRead,
@@ -40,6 +43,7 @@ import {
 import {
   emitOverdueUpdateReminders,
   listPendingDecisions,
+  listPendingDecisionsForIssues,
   type PendingDecision,
   pendingDecisionsBatchMax,
 } from "./pending-decisions"
@@ -2546,5 +2550,539 @@ describe("listPendingDecisions pagination", () => {
       recommendation: "at_risk",
       targetTitle: "Reported project",
     })
+  })
+})
+
+describe("listPendingDecisionsForIssues (CIN-141)", () => {
+  /**
+   * A pending draft on a run `requester` started itself, targeting `target`
+   * explicitly. Inserted directly so age and payload are the fixture's own:
+   * the payload carries a body the projection must never return.
+   */
+  async function seedTargetDraft(
+    db: ReturnType<typeof createMemoryDb>,
+    requester: { actor: WorkspaceActor },
+    target: { id: string; type: "issue" | "project" },
+    input: { createdAt: Date; teamId: string; title: string },
+  ) {
+    const run = await startAgentRun(db, requester.actor, {
+      contextId: target.id,
+      contextType: target.type,
+      model: "test-model",
+      prompt: `Plan ${input.title}`,
+      provider: "fake",
+    })
+    const id = generateId()
+    await db.insert(agentDraft).values({
+      appliedPayload: null,
+      appliedRecordId: null,
+      appliedRecordType: null,
+      baseVersion: null,
+      createdAt: input.createdAt,
+      decidedAt: null,
+      decidedByUserId: null,
+      edited: false,
+      id,
+      kind: target.type === "issue" ? "issue.create" : "project.update",
+      payload: JSON.stringify({
+        body: "Draft body that must never project.",
+        teamId: input.teamId,
+        title: input.title,
+      }),
+      rejectReason: null,
+      runId: run.id,
+      status: "pending",
+      targetId: target.id,
+      targetType: target.type,
+      workspaceId: requester.actor.workspaceId,
+    })
+    return { draftId: id, runId: run.id }
+  }
+
+  /**
+   * One read page of the view: two projects the owner leads and are overdue
+   * (Alpha with three issues, Gamma with one), one the peer leads (Beta),
+   * one freshly updated (Fresh), an issue with no project, and an issue in
+   * another workspace. Owner-requested drafts wait on A1, A2 and A3; a
+   * peer-requested one on A1; a weekly draft targets Alpha; one intake
+   * clarification waits on the owner. `queries` records the statements the
+   * projection alone runs (`counting.on` gates it).
+   */
+  async function seedProjectionPage() {
+    const queries: string[] = []
+    const counting = { on: false }
+    const db = createMemoryDb({
+      onQuery: (query) => {
+        if (counting.on) queries.push(query)
+      },
+    })
+    const owner = await seedOwner(db)
+    const peer = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    const other = await seedOwner(db, { name: "Other" })
+    const alpha = await seedOverdueProject(
+      db,
+      owner,
+      "Alpha",
+      owner.userId,
+      ago(9),
+    )
+    const gamma = await seedOverdueProject(
+      db,
+      owner,
+      "Gamma",
+      owner.userId,
+      ago(8),
+    )
+    const beta = await seedOverdueProject(
+      db,
+      owner,
+      "Beta",
+      peer.userId,
+      ago(9),
+    )
+    const fresh = await seedOverdueProject(
+      db,
+      owner,
+      "Fresh",
+      owner.userId,
+      ago(2),
+    )
+    const inAlpha = (title: string) =>
+      createIssue(db, {
+        actor: owner.actor,
+        projectId: alpha.id,
+        teamId: owner.teamId,
+        title,
+      })
+    const a1 = await inAlpha("A1")
+    const a2 = await inAlpha("A2")
+    const a3 = await inAlpha("A3")
+    const b1 = await createIssue(db, {
+      actor: owner.actor,
+      projectId: beta.id,
+      teamId: owner.teamId,
+      title: "B1",
+    })
+    const g1 = await createIssue(db, {
+      actor: owner.actor,
+      projectId: gamma.id,
+      teamId: owner.teamId,
+      title: "G1",
+    })
+    const f1 = await createIssue(db, {
+      actor: owner.actor,
+      projectId: fresh.id,
+      teamId: owner.teamId,
+      title: "F1",
+    })
+    const free = await createIssue(db, {
+      actor: owner.actor,
+      teamId: owner.teamId,
+      title: "No project",
+    })
+    const foreign = await createIssue(db, {
+      actor: other.actor,
+      teamId: other.teamId,
+      title: "Elsewhere",
+    })
+    // An other-workspace row whose `projectId` points at Alpha — a state
+    // the commands never create, held only by the row itself. The
+    // association's workspace filter must drop it before the waiting
+    // project's own clauses can vouch for the actor's read context.
+    await db.insert(issue).values({
+      createdAt: NOW,
+      id: "issue-foreign-linked",
+      key: "EL1",
+      number: 900,
+      projectId: alpha.id,
+      teamId: other.teamId,
+      title: "Elsewhere, pointing here",
+      updatedAt: NOW,
+      workspaceId: other.workspaceId,
+    })
+    const dA1 = await seedTargetDraft(
+      db,
+      owner,
+      { id: a1.id, type: "issue" },
+      {
+        createdAt: ago(4),
+        teamId: owner.teamId,
+        title: "Draft on A1",
+      },
+    )
+    const dA2 = await seedTargetDraft(
+      db,
+      owner,
+      { id: a2.id, type: "issue" },
+      {
+        createdAt: ago(3),
+        teamId: owner.teamId,
+        title: "Draft on A2",
+      },
+    )
+    const dPeer = await seedTargetDraft(
+      db,
+      peer,
+      { id: a1.id, type: "issue" },
+      {
+        createdAt: ago(3),
+        teamId: owner.teamId,
+        title: "Peer draft on A1",
+      },
+    )
+    const dA3 = await seedTargetDraft(
+      db,
+      owner,
+      { id: a3.id, type: "issue" },
+      {
+        createdAt: ago(3),
+        teamId: owner.teamId,
+        title: "Draft on A3",
+      },
+    )
+    const weekly = await seedTargetDraft(
+      db,
+      owner,
+      { id: alpha.id, type: "project" },
+      { createdAt: ago(2), teamId: owner.teamId, title: "Weekly Alpha" },
+    )
+    // The queue's target guard keeps a draft whose target type it does
+    // not know; a projection must not key one to the row whose id its
+    // target merely quotes — it stays an Inbox-only item.
+    const unknownRun = await startAgentRun(db, owner.actor, {
+      contextType: "none",
+      model: "test-model",
+      prompt: "Widget plan",
+      provider: "fake",
+    })
+    await db.insert(agentDraft).values({
+      appliedPayload: null,
+      appliedRecordId: null,
+      appliedRecordType: null,
+      baseVersion: null,
+      createdAt: ago(1),
+      decidedAt: null,
+      decidedByUserId: null,
+      edited: false,
+      id: "d-unknown-target",
+      kind: "issue.create",
+      payload: JSON.stringify({
+        teamId: owner.teamId,
+        title: "Widget target",
+      }),
+      rejectReason: null,
+      runId: unknownRun.id,
+      status: "pending",
+      targetId: a2.id,
+      targetType: "widget",
+      workspaceId: owner.workspaceId,
+    })
+    const waitingIntake = await createIntake(db, {
+      actor: owner.actor,
+      teamId: owner.teamId,
+      title: "My intake",
+    })
+    await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: waitingIntake.id,
+      now: ago(3),
+      question: "Which endpoint?",
+    })
+    return {
+      a1,
+      a2,
+      a3,
+      alpha,
+      beta,
+      b1,
+      counting,
+      dA1,
+      dA2,
+      dA3,
+      dPeer,
+      db,
+      foreign,
+      free,
+      f1,
+      fresh,
+      g1,
+      gamma,
+      other,
+      owner,
+      peer,
+      queries,
+      waitingIntake,
+      weekly,
+    }
+  }
+
+  /** The queue's own order, projected onto one issue row. */
+  function expectedFor(
+    inbox: PendingDecision[],
+    ids: string[],
+    issueId: string,
+  ) {
+    return inbox
+      .filter((item) => ids.includes(item.id))
+      .map((item) => ({
+        id: item.id,
+        issueId,
+        kind: item.kind,
+        targetId: item.targetId,
+      }))
+  }
+
+  test("projects the reader's own linked drafts and overdue projects onto their rows", async () => {
+    const f = await seedProjectionPage()
+    const inbox = await queueOf(f.db, f.owner.actor, { now: NOW })
+    const projected = await listPendingDecisionsForIssues(f.db, f.owner.actor, {
+      issueIds: [
+        f.a1.id,
+        f.a2.id,
+        f.b1.id,
+        f.g1.id,
+        f.free.id,
+        "issue-unknown",
+        "issue-foreign-linked",
+      ],
+      now: NOW,
+    })
+    // Each row carries exactly its Inbox items that reach it, in the
+    // Inbox's own total order (result and authorization parity at once).
+    expect(projected.filter((row) => row.issueId === f.a1.id)).toEqual(
+      expectedFor(inbox, [f.dA1.draftId, f.alpha.id], f.a1.id),
+    )
+    expect(projected.filter((row) => row.issueId === f.a2.id)).toEqual(
+      expectedFor(inbox, [f.dA2.draftId, f.alpha.id], f.a2.id),
+    )
+    expect(projected.filter((row) => row.issueId === f.g1.id)).toEqual(
+      expectedFor(inbox, [f.gamma.id], f.g1.id),
+    )
+    // Beta waits on the peer, not on the owner reading the same page.
+    expect(projected.some((row) => row.issueId === f.b1.id)).toBe(false)
+    expect(projected.some((row) => row.issueId === f.free.id)).toBe(false)
+    expect(projected.some((row) => row.issueId === "issue-unknown")).toBe(false)
+    // The foreign row that points at the reader's waiting project is not
+    // the reader's to associate: the page filter is the actor's workspace.
+    expect(
+      projected.some((row) => row.issueId === "issue-foreign-linked"),
+    ).toBe(false)
+    // What must stay in the Inbox: the peer's draft (A1 is on the page but
+    // the decision is not the reader's), the draft on A3 (explicit link to
+    // a row outside the page), the weekly draft (targets the project, not
+    // an issue), the unknown-target draft (its target quotes A2's id but
+    // is no issue link), the clarification (no issue link at all).
+    expect(inbox.some((row) => row.id === "d-unknown-target")).toBe(true)
+    const projectedIds = new Set(projected.map((row) => row.id))
+    expect([...projectedIds].sort()).toEqual(
+      [f.dA1.draftId, f.dA2.draftId, f.alpha.id, f.gamma.id].sort(),
+    )
+    // Rows come ordered by issue id, and an item carries only the
+    // navigation fields — never the body, prompt or provider.
+    const issueIds = projected.map((row) => row.issueId)
+    expect(issueIds).toEqual([...issueIds].sort())
+    expect(Object.keys(projected[0] ?? {}).sort()).toEqual([
+      "id",
+      "issueId",
+      "kind",
+      "targetId",
+    ])
+  })
+
+  test("permission follows the decision, not the page", async () => {
+    const f = await seedProjectionPage()
+    // The peer sees their own draft on A1, and nothing else there.
+    const peerInbox = await queueOf(f.db, f.peer.actor, { now: NOW })
+    const peerView = await listPendingDecisionsForIssues(f.db, f.peer.actor, {
+      issueIds: [f.a1.id],
+      now: NOW,
+    })
+    expect(peerView).toEqual(expectedFor(peerInbox, [f.dPeer.draftId], f.a1.id))
+    // A draft of the reader's own, aimed at an issue of another workspace,
+    // is invisible to both surfaces (the target guard is shared).
+    const crossRun = await startAgentRun(f.db, f.owner.actor, {
+      contextType: "none",
+      model: "test-model",
+      prompt: "Elsewhere plan",
+      provider: "fake",
+    })
+    await f.db.insert(agentDraft).values({
+      appliedPayload: null,
+      appliedRecordId: null,
+      appliedRecordType: null,
+      baseVersion: null,
+      createdAt: ago(1),
+      decidedAt: null,
+      decidedByUserId: null,
+      edited: false,
+      id: "d-cross",
+      kind: "issue.create",
+      payload: JSON.stringify({
+        teamId: f.owner.teamId,
+        title: "Elsewhere draft",
+      }),
+      rejectReason: null,
+      runId: crossRun.id,
+      status: "pending",
+      targetId: f.foreign.id,
+      targetType: "issue",
+      workspaceId: f.owner.workspaceId,
+    })
+    const withCross = await listPendingDecisionsForIssues(f.db, f.owner.actor, {
+      issueIds: [f.a1.id, f.foreign.id],
+      now: NOW,
+    })
+    expect(withCross.some((row) => row.id === "d-cross")).toBe(false)
+    const crossInbox = await queueOf(f.db, f.owner.actor, { now: NOW })
+    expect(crossInbox.some((row) => row.id === "d-cross")).toBe(false)
+    // A decided draft leaves both surfaces.
+    await rejectDraft(f.db, f.owner.actor, { draftId: f.dA1.draftId, now: NOW })
+    const decidedInbox = await queueOf(f.db, f.owner.actor, { now: NOW })
+    const decidedView = await listPendingDecisionsForIssues(
+      f.db,
+      f.owner.actor,
+      { issueIds: [f.a1.id], now: NOW },
+    )
+    expect(decidedView).toEqual(
+      expectedFor(decidedInbox, [f.alpha.id], f.a1.id),
+    )
+    // A trashed row associates nothing: its draft and its project link go.
+    await f.db
+      .update(issue)
+      .set({ deletedAt: NOW })
+      .where(eq(issue.id, f.a2.id))
+    const trashedView = await listPendingDecisionsForIssues(
+      f.db,
+      f.owner.actor,
+      { issueIds: [f.a2.id], now: NOW },
+    )
+    expect(trashedView).toEqual([])
+    const trashedInbox = await queueOf(f.db, f.owner.actor, { now: NOW })
+    expect(trashedInbox.some((row) => row.id === f.dA2.draftId)).toBe(false)
+  })
+
+  test("the overdue projection follows the queue's lead, cadence and state", async () => {
+    const f = await seedProjectionPage()
+    // Beta waits on its lead: the peer's row shows it, the owner's page does not.
+    const peerInbox = await queueOf(f.db, f.peer.actor, { now: NOW })
+    const peerView = await listPendingDecisionsForIssues(f.db, f.peer.actor, {
+      issueIds: [f.b1.id],
+      now: NOW,
+    })
+    expect(peerView).toEqual(expectedFor(peerInbox, [f.beta.id], f.b1.id))
+    // A project inside its cadence projects nothing to its own lead.
+    const freshView = await listPendingDecisionsForIssues(f.db, f.owner.actor, {
+      issueIds: [f.f1.id],
+      now: NOW,
+    })
+    expect(freshView).toEqual([])
+    // Closing a project retires the pending from both surfaces at once.
+    await updateProject(f.db, {
+      actor: f.owner.actor,
+      projectId: f.alpha.id,
+      now: NOW,
+      status: "completed",
+    })
+    const closedInbox = await queueOf(f.db, f.owner.actor, { now: NOW })
+    const closedView = await listPendingDecisionsForIssues(
+      f.db,
+      f.owner.actor,
+      { issueIds: [f.a1.id, f.a2.id], now: NOW },
+    )
+    expect(closedInbox.some((row) => row.id === f.alpha.id)).toBe(false)
+    expect(closedView.filter((row) => row.id === f.alpha.id)).toEqual([])
+    expect(closedView.filter((row) => row.issueId === f.a1.id)).toEqual(
+      expectedFor(closedInbox, [f.dA1.draftId], f.a1.id),
+    )
+  })
+
+  test("one page runs three queries, deduplicated, binds bounded at 500 rows", async () => {
+    const f = await seedProjectionPage()
+    const page = [f.a1.id, f.a2.id, f.b1.id, f.g1.id, f.free.id]
+    f.counting.on = true
+    try {
+      const once = await listPendingDecisionsForIssues(f.db, f.owner.actor, {
+        issueIds: page,
+        now: NOW,
+      })
+      // Association, drafts, waiting projects: three statements whatever
+      // the page holds, and none of them per row.
+      expect(f.queries).toHaveLength(3)
+      // A full page keeps every query inside the view's own bind budget
+      // (`issueQueryBindsMax`): the id list travels as one JSON array per
+      // statement, not one bind per id.
+      for (const query of f.queries) {
+        expect((query.match(/\?/g) ?? []).length).toBeLessThanOrEqual(
+          issueQueryBindsMax,
+        )
+      }
+      // Duplicated ids change nothing, and spend no extra query.
+      f.queries.length = 0
+      const twice = await listPendingDecisionsForIssues(f.db, f.owner.actor, {
+        issueIds: [...page, ...page],
+        now: NOW,
+      })
+      expect(twice).toEqual(once)
+      expect(f.queries).toHaveLength(3)
+      // A full authorized page: one project's overdue decision projects
+      // onto every one of its rows, still in three statements.
+      f.queries.length = 0
+      await f.db.insert(issue).values(
+        Array.from({ length: issueListLimitMax }, (_unused, index) => ({
+          createdAt: NOW,
+          id: `issue-bulk-${index}`,
+          key: `BULK${index}`,
+          number: 1000 + index,
+          projectId: index % 2 === 0 ? f.alpha.id : null,
+          teamId: f.owner.teamId,
+          title: `Bulk ${index}`,
+          updatedAt: NOW,
+          workspaceId: f.owner.workspaceId,
+        })),
+      )
+      // The seeding insert is not part of the projection's budget.
+      f.queries.length = 0
+      const bulkView = await listPendingDecisionsForIssues(
+        f.db,
+        f.owner.actor,
+        {
+          issueIds: Array.from(
+            { length: issueListLimitMax },
+            (_unused, index) => `issue-bulk-${index}`,
+          ),
+          now: NOW,
+        },
+      )
+      expect(
+        bulkView.filter(
+          (row) => row.kind === "project_update" && row.id === f.alpha.id,
+        ),
+      ).toHaveLength(issueListLimitMax / 2)
+      expect(f.queries).toHaveLength(3)
+      for (const query of f.queries) {
+        expect((query.match(/\?/g) ?? []).length).toBeLessThanOrEqual(
+          issueQueryBindsMax,
+        )
+      }
+    } finally {
+      f.counting.on = false
+    }
+    // An empty page runs no query at all.
+    f.queries.length = 0
+    f.counting.on = true
+    try {
+      expect(
+        await listPendingDecisionsForIssues(f.db, f.owner.actor, {
+          issueIds: [],
+          now: NOW,
+        }),
+      ).toEqual([])
+      expect(f.queries).toHaveLength(0)
+    } finally {
+      f.counting.on = false
+    }
   })
 })

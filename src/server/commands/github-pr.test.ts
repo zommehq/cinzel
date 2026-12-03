@@ -1,5 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm"
 import { describe, expect, test } from "vitest"
+import { issueListLimitMax, issueQueryBindsMax } from "@/lib/issue-query"
 import type { WorkspaceActor } from "@/server/commands/actor"
 import type { GithubRepoGrant } from "@/server/commands/github-pr"
 import {
@@ -15,6 +16,7 @@ import {
   TimeoutError,
   ValidationError,
 } from "@/server/errors"
+import { createLocalLibsqlDb } from "@/server/test/local-libsql-db"
 import {
   beforeFirstBatch,
   createMemoryDb,
@@ -27,6 +29,7 @@ import {
   type GithubPrVerifier,
   linkGithubPr,
   loadGithubPrLink,
+  loadGithubPrLinksBatch,
   removeGithubPrLink,
 } from "./github-pr"
 import { createIssue, deleteIssue } from "./issue"
@@ -1240,5 +1243,683 @@ describe("removeGithubPrLink", () => {
       GITHUB_PR_LINKED_EVENT,
       GITHUB_PR_LINKED_EVENT,
     ])
+  })
+})
+
+describe("loadGithubPrLinksBatch", () => {
+  /** The local configuration the view read consults, per repository. */
+  const REPO_GRANTS: Record<string, GithubRepoGrant | null> = {
+    "zomme/cinzel": GRANT,
+    "other/thing": GRANT,
+    "zomme/gone": null,
+    "zomme/shifted": {
+      installationId: "999",
+      repositoryId: GRANT.repositoryId,
+    },
+  }
+  const URL_C = "https://github.com/other/thing/pull/7"
+
+  function keyedStubs() {
+    const grantCalls: { owner: string; repo: string; workspaceId: string }[] =
+      []
+    const readGrant: GithubPrGrantReader = async (input) => {
+      grantCalls.push(input)
+      return REPO_GRANTS[`${input.owner}/${input.repo}`] ?? null
+    }
+    return { grantCalls, readGrant }
+  }
+
+  /** A row written straight in: any state the scheduler leaves behind. */
+  async function rawRow(
+    db: AppDatabase,
+    o: {
+      availability?: "available" | "revoked"
+      failStreak?: number
+      id: string
+      installationId?: string
+      issueId: string
+      lastReadAt?: Date | null
+      prNumber: number
+      prState?: "closed" | "merged" | "open" | null
+      prUrl: string
+      repositoryId?: string
+      workspaceId: string
+    },
+  ) {
+    await db.insert(issueGithubPr).values({
+      availability: o.availability ?? "available",
+      checkState: null,
+      createdAt: NOW,
+      failStreak: o.failStreak ?? 0,
+      headSha: null,
+      id: o.id,
+      installationId: o.installationId ?? GRANT.installationId,
+      issueId: o.issueId,
+      lastReadAt: o.lastReadAt ?? null,
+      nextReadAt: NOW,
+      prNumber: o.prNumber,
+      prState: o.prState ?? null,
+      prUrl: o.prUrl,
+      repositoryId: o.repositoryId ?? GRANT.repositoryId,
+      workspaceId: o.workspaceId,
+    })
+  }
+
+  test("the page answers exactly what the card answers, state for state", async () => {
+    const { created, db, owner } = await seed()
+    const mk = async (title: string) =>
+      (
+        await createIssue(db, {
+          actor: owner.actor,
+          now: NOW,
+          teamId: owner.teamId,
+          title,
+        })
+      ).id
+    const iAwait = created.id
+    const first = await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: iAwait,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    const iFresh = await mk("fresh read")
+    await rawRow(db, {
+      id: "l-fresh",
+      issueId: iFresh,
+      lastReadAt: LATER,
+      prNumber: 100,
+      prState: "open",
+      prUrl: "https://github.com/zomme/cinzel/pull/100",
+      workspaceId: owner.workspaceId,
+    })
+    const iStale = await mk("late read")
+    await rawRow(db, {
+      id: "l-stale",
+      issueId: iStale,
+      lastReadAt: NOW,
+      prNumber: 101,
+      prState: "closed",
+      prUrl: "https://github.com/zomme/cinzel/pull/101",
+      workspaceId: owner.workspaceId,
+    })
+    const iFail = await mk("failing reads")
+    await rawRow(db, {
+      failStreak: 3,
+      id: "l-fail",
+      issueId: iFail,
+      lastReadAt: LATER,
+      prNumber: 102,
+      prState: "open",
+      prUrl: "https://github.com/zomme/cinzel/pull/102",
+      workspaceId: owner.workspaceId,
+    })
+    const iGone = await mk("grant withdrawn")
+    await rawRow(db, {
+      id: "l-gone",
+      issueId: iGone,
+      lastReadAt: LATER,
+      prNumber: 7,
+      prState: "open",
+      prUrl: "https://github.com/zomme/gone/pull/7",
+      workspaceId: owner.workspaceId,
+    })
+    const iShifted = await mk("grant diverged")
+    await rawRow(db, {
+      id: "l-shifted",
+      issueId: iShifted,
+      lastReadAt: LATER,
+      prNumber: 8,
+      prState: "open",
+      prUrl: "https://github.com/zomme/shifted/pull/8",
+      workspaceId: owner.workspaceId,
+    })
+    const iBad = await mk("foreign row")
+    await rawRow(db, {
+      id: "l-bad",
+      issueId: iBad,
+      lastReadAt: LATER,
+      prNumber: 104,
+      prState: "open",
+      // Written outside these commands: passes the table CHECK, parses to
+      // nothing, so the row hides behind the opaque form like on the card.
+      prUrl: "https://github.com/zomme/cinzel/pulls/104",
+      workspaceId: owner.workspaceId,
+    })
+    const iRevoked = await mk("persisted revoked")
+    await rawRow(db, {
+      availability: "revoked",
+      id: "l-revoked",
+      issueId: iRevoked,
+      lastReadAt: LATER,
+      prNumber: 105,
+      prState: "open",
+      prUrl: "https://github.com/zomme/cinzel/pull/105",
+      workspaceId: owner.workspaceId,
+    })
+    const iNone = await mk("no link at all")
+
+    const s = keyedStubs()
+    const ids = [
+      iAwait,
+      iFresh,
+      iStale,
+      iFail,
+      iGone,
+      iShifted,
+      iBad,
+      iRevoked,
+      iNone,
+    ]
+    const batch = await loadGithubPrLinksBatch(db, {
+      actor: owner.actor,
+      issueIds: ids,
+      now: LATER,
+      readGrant: s.readGrant,
+    })
+    const byId = new Map(
+      batch.map((entry) => [entry.issueId, entry.projection]),
+    )
+    // Detail and batch, same database, same instant, same configuration.
+    for (const issueId of ids) {
+      const detail = await loadGithubPrLink(db, {
+        actor: owner.actor,
+        issueId,
+        now: LATER,
+        readGrant: s.readGrant,
+      })
+      if (issueId === iNone) {
+        // For the view, no link is the absence of data: no entry at all.
+        expect(detail).toBeNull()
+        expect(byId.has(issueId)).toBe(false)
+        continue
+      }
+      expect(byId.get(issueId)).toEqual(detail)
+    }
+    // The shared decision cannot be wrong the same way in both: the states
+    // are pinned here against what the card's own tests establish.
+    expect(batch).toHaveLength(8)
+    expect(byId.get(iAwait)).toMatchObject({
+      availability: "available",
+      canonicalUrl: URL_A,
+      quality: "awaiting",
+    })
+    expect(byId.get(iFresh)).toMatchObject({ quality: "fresh" })
+    expect(byId.get(iStale)).toMatchObject({
+      availability: "available",
+      lastReadAt: NOW,
+      quality: "stale",
+    })
+    expect(byId.get(iFail)).toEqual({
+      availability: "unavailable",
+      linkId: "l-fail",
+    })
+    expect(byId.get(iGone)).toEqual({
+      availability: "unavailable",
+      linkId: "l-gone",
+    })
+    expect(byId.get(iShifted)).toEqual({
+      availability: "unavailable",
+      linkId: "l-shifted",
+    })
+    expect(byId.get(iBad)).toEqual({
+      availability: "unavailable",
+      linkId: "l-bad",
+    })
+    expect(byId.get(iRevoked)).toEqual({
+      availability: "unavailable",
+      linkId: "l-revoked",
+    })
+    // The grant reader is consulted per distinct repository of the page
+    // (never per row), always with the actor's workspace and parsed halves.
+    expect(
+      new Set(s.grantCalls.map((call) => `${call.owner}/${call.repo}`)),
+    ).toEqual(new Set(["zomme/cinzel", "zomme/gone", "zomme/shifted"]))
+    expect(
+      s.grantCalls.every((call) => call.workspaceId === owner.workspaceId),
+    ).toBe(true)
+
+    // Integration disabled entirely (the reader answers null): every linked
+    // issue still carries its row's opaque form, nothing else.
+    const off = await loadGithubPrLinksBatch(db, {
+      actor: owner.actor,
+      issueIds: ids,
+      now: LATER,
+      readGrant: async () => null,
+    })
+    expect(off.map((entry) => entry.projection)).toEqual([
+      { availability: "unavailable", linkId: first.id },
+      { availability: "unavailable", linkId: "l-fresh" },
+      { availability: "unavailable", linkId: "l-stale" },
+      { availability: "unavailable", linkId: "l-fail" },
+      { availability: "unavailable", linkId: "l-gone" },
+      { availability: "unavailable", linkId: "l-shifted" },
+      { availability: "unavailable", linkId: "l-bad" },
+      { availability: "unavailable", linkId: "l-revoked" },
+    ])
+  })
+
+  test("issues and rows of another workspace never reach the page", async () => {
+    const { created, db, owner } = await seed()
+    await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    const alien = await seedOwner(db, { email: "c@x", name: "Cy", now: NOW })
+    const theirs = (
+      await createIssue(db, {
+        actor: alien.actor,
+        now: NOW,
+        teamId: alien.teamId,
+        title: "Theirs",
+      })
+    ).id
+    await linkGithubPr(db, {
+      actor: alien.actor,
+      issueId: theirs,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    const s = keyedStubs()
+    const batch = await loadGithubPrLinksBatch(db, {
+      actor: owner.actor,
+      issueIds: [created.id, theirs],
+      now: LATER,
+      readGrant: s.readGrant,
+    })
+    // The foreign issue is simply absent, and its row never reaches a grant
+    // lookup: only this workspace's repository was consulted.
+    expect(batch.map((entry) => entry.issueId)).toEqual([created.id])
+    expect(s.grantCalls).toHaveLength(1)
+    // An actor of the other workspace reading a page of these issues gets an
+    // empty answer and no grant call: not even the link's absence leaks.
+    const off = keyedStubs()
+    await expect(
+      loadGithubPrLinksBatch(db, {
+        actor: alien.actor,
+        issueIds: [created.id],
+        readGrant: off.readGrant,
+      }),
+    ).resolves.toEqual([])
+    expect(off.grantCalls).toEqual([])
+    // A degenerate row naming this issue but another workspace stays as
+    // invisible as it is on the card.
+    const zoe = await seedOwner(db, { email: "z@x", name: "Zoe", now: NOW })
+    const mine = (
+      await createIssue(db, {
+        actor: owner.actor,
+        now: NOW,
+        teamId: owner.teamId,
+        title: "Mismatched row",
+      })
+    ).id
+    await rawRow(db, {
+      id: "l-mismatch",
+      issueId: mine,
+      prNumber: 42,
+      prUrl: URL_A,
+      workspaceId: zoe.workspaceId,
+    })
+    const after = await loadGithubPrLinksBatch(db, {
+      actor: owner.actor,
+      issueIds: [mine],
+      readGrant: keyedStubs().readGrant,
+    })
+    expect(after).toEqual([])
+    await expect(
+      loadGithubPrLink(db, {
+        actor: owner.actor,
+        issueId: mine,
+        readGrant: stubs().readGrant,
+      }),
+    ).resolves.toBeNull()
+  })
+
+  test("membership pulled during a grant await forbids the whole page", async () => {
+    const { created, db, owner } = await seed()
+    await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    // The same closure the detail read repeats: membership is pulled while
+    // the grant read is in flight, so no projection and no id come back.
+    const s = stubs()
+    const pull: GithubPrGrantReader = async (input) => {
+      await db
+        .delete(workspaceMembership)
+        .where(eq(workspaceMembership.userId, owner.userId))
+      return s.readGrant(input)
+    }
+    await expect(
+      loadGithubPrLinksBatch(db, {
+        actor: owner.actor,
+        issueIds: [created.id],
+        readGrant: pull,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenError)
+    expect(s.grantCalls).toHaveLength(1)
+    // Control: with the membership in place the very same page answers.
+    const second = await seed()
+    await linkGithubPr(second.db, {
+      actor: second.owner.actor,
+      issueId: second.created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    const ok = await loadGithubPrLinksBatch(second.db, {
+      actor: second.owner.actor,
+      issueIds: [second.created.id],
+      now: LATER,
+      readGrant: stubs().readGrant,
+    })
+    expect(ok[0]?.projection).toMatchObject({
+      availability: "available",
+      canonicalUrl: URL_A,
+    })
+  })
+
+  test("an actor without membership is refused before any grant; an empty page answers empty", async () => {
+    const { db, owner } = await seed()
+    const outsider: WorkspaceActor = {
+      email: "out@x",
+      kind: "human",
+      role: "member",
+      userId: "never-a-member",
+      workspaceId: owner.workspaceId,
+    }
+    const s = keyedStubs()
+    await expect(
+      loadGithubPrLinksBatch(db, {
+        actor: outsider,
+        issueIds: ["whatever"],
+        readGrant: s.readGrant,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenError)
+    expect(s.grantCalls).toEqual([])
+    // An empty page exposes nothing, so it answers empty without a read.
+    const queries: string[] = []
+    const counted = createMemoryDb({ onQuery: (query) => queries.push(query) })
+    await expect(
+      loadGithubPrLinksBatch(counted, {
+        actor: owner.actor,
+        issueIds: [],
+        readGrant: keyedStubs().readGrant,
+      }),
+    ).resolves.toEqual([])
+    expect(queries).toEqual([])
+  })
+
+  test("a page at the 500 cap reads in bind-capped batches without per-issue queries or grants", async () => {
+    const queries: string[] = []
+    const db = createMemoryDb({ onQuery: (query) => queries.push(query) })
+    const owner = await seedOwner(db, { name: "Ana", now: NOW })
+    for (let start = 0; start < issueListLimitMax; start += 100) {
+      await db.insert(issueTable).values(
+        Array.from({ length: 100 }, (_, index) => {
+          const n = start + index
+          return {
+            createdAt: NOW,
+            id: `bulk-${n}`,
+            key: `CIN-B-${n}`,
+            number: n + 1,
+            title: `Bulk ${n}`,
+            teamId: owner.teamId,
+            updatedAt: NOW,
+            workspaceId: owner.workspaceId,
+          }
+        }),
+      )
+    }
+    const { verify } = stubs()
+    for (const [issueId, url] of [
+      ["bulk-0", URL_A],
+      ["bulk-1", URL_C],
+      ["bulk-59", URL_B],
+    ] as const) {
+      await linkGithubPr(db, {
+        actor: owner.actor,
+        issueId,
+        now: NOW,
+        readGrant: stubs().readGrant,
+        url,
+        verify,
+      })
+    }
+    queries.length = 0
+    const s = stubs()
+    const ids = Array.from({ length: issueListLimitMax }, (_, n) => `bulk-${n}`)
+    // A repeated id must not duplicate the entry or the binds.
+    const batch = await loadGithubPrLinksBatch(db, {
+      actor: owner.actor,
+      issueIds: [...ids, "bulk-0"],
+      now: NOW,
+      readGrant: s.readGrant,
+    })
+    expect(batch.map((entry) => entry.issueId)).toEqual([
+      "bulk-0",
+      "bulk-1",
+      "bulk-59",
+    ])
+    expect(batch[0]?.projection).toMatchObject({
+      availability: "available",
+      quality: "awaiting",
+    })
+    // One membership read, one join per id batch (500 ids over 58 per
+    // statement is nine), one closure read and one batched issue re-read:
+    // 12 statements for a 500-row page, whatever the number of links.
+    expect(queries).toHaveLength(12)
+    const binds = queries.map((q) => (q.match(/\?/g) ?? []).length)
+    // Every statement honors the issue query's own parameter budget.
+    expect(Math.max(...binds)).toBeLessThanOrEqual(issueQueryBindsMax)
+    // And the batches are real: a full id list actually rides one statement.
+    expect(Math.max(...binds)).toBe(issueQueryBindsMax)
+    // The provider-shaped reader: once per distinct repository of the page.
+    expect(s.grantCalls).toHaveLength(2)
+    expect(
+      new Set(s.grantCalls.map((call) => `${call.owner}/${call.repo}`)),
+    ).toEqual(new Set(["zomme/cinzel", "other/thing"]))
+    expect(
+      s.grantCalls.every((call) => call.workspaceId === owner.workspaceId),
+    ).toBe(true)
+  })
+
+  test("a page above the list limit is refused before anything is read", async () => {
+    const { db } = await seed()
+    const s = keyedStubs()
+    const ids = Array.from(
+      { length: issueListLimitMax + 1 },
+      (_, n) => `absent-${n}`,
+    )
+    await expect(
+      loadGithubPrLinksBatch(db, {
+        actor: (await seedOwner(db, { email: "q@x", name: "Q", now: NOW }))
+          .actor,
+        issueIds: ids,
+        readGrant: s.readGrant,
+      }),
+    ).rejects.toMatchObject({ key: "errors.issue.queryTooLarge" })
+    expect(s.grantCalls).toEqual([])
+  })
+
+  test("an issue deleted during a grant await loses its entry, not the page", async () => {
+    const { db, owner } = await seed()
+    // A row inserted straight in: activity events are append-only, so only
+    // an eventless issue can hard-disappear under the cascade mid-flight —
+    // the state a prune or an out-of-band removal leaves behind.
+    await db.insert(issueTable).values({
+      createdAt: NOW,
+      id: "gone-issue",
+      key: "CIN-GONE",
+      number: 900,
+      title: "Gone",
+      teamId: owner.teamId,
+      updatedAt: NOW,
+      workspaceId: owner.workspaceId,
+    })
+    await rawRow(db, {
+      id: "l-gone-issue",
+      issueId: "gone-issue",
+      prNumber: 42,
+      prUrl: URL_A,
+      workspaceId: owner.workspaceId,
+    })
+    const mate = (
+      await createIssue(db, {
+        actor: owner.actor,
+        now: NOW,
+        teamId: owner.teamId,
+        title: "Stays",
+      })
+    ).id
+    await rawRow(db, {
+      id: "l-mate",
+      issueId: mate,
+      prNumber: 7,
+      prState: "open",
+      prUrl: URL_C,
+      workspaceId: owner.workspaceId,
+    })
+    // While the first repository's grant is in flight the issue goes away
+    // (the cascade takes its row too): the batched re-read closes the same
+    // window the detail read closes with its per-issue re-check, and the
+    // rest of the page is answered.
+    const base = keyedStubs()
+    const racing: GithubPrGrantReader = async (input) => {
+      const grant = await base.readGrant(input)
+      if (input.repo === "cinzel") {
+        await db.delete(issueTable).where(eq(issueTable.id, "gone-issue"))
+      }
+      return grant
+    }
+    const batch = await loadGithubPrLinksBatch(db, {
+      actor: owner.actor,
+      issueIds: ["gone-issue", mate],
+      now: LATER,
+      readGrant: racing,
+    })
+    expect(batch.map((entry) => entry.issueId)).toEqual([mate])
+    expect(batch[0]?.projection).toMatchObject({
+      availability: "available",
+      canonicalUrl: URL_C,
+    })
+  })
+
+  test("an issue moved out of the workspace during a grant await loses its entry", async () => {
+    const { created, db, owner } = await seed()
+    await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    const mate = (
+      await createIssue(db, {
+        actor: owner.actor,
+        now: NOW,
+        teamId: owner.teamId,
+        title: "Stays",
+      })
+    ).id
+    await rawRow(db, {
+      id: "l-mate",
+      issueId: mate,
+      prNumber: 7,
+      prState: "open",
+      prUrl: URL_C,
+      workspaceId: owner.workspaceId,
+    })
+    const alien = await seedOwner(db, { email: "c@x", name: "Cy", now: NOW })
+    // The second grant answers after the issue left the workspace: what the
+    // page read a moment ago is no longer authorized, so it reads absent —
+    // nothing of the row (url, number, id) comes back.
+    const base = keyedStubs()
+    const racing: GithubPrGrantReader = async (input) => {
+      const grant = await base.readGrant(input)
+      if (input.repo === "thing") {
+        await db
+          .update(issueTable)
+          .set({ workspaceId: alien.workspaceId })
+          .where(eq(issueTable.id, created.id))
+      }
+      return grant
+    }
+    const batch = await loadGithubPrLinksBatch(db, {
+      actor: owner.actor,
+      issueIds: [created.id, mate],
+      now: LATER,
+      readGrant: racing,
+    })
+    expect(batch.map((entry) => entry.issueId)).toEqual([mate])
+  })
+
+  test("the libSQL driver answers the missing-link left join identically", async () => {
+    const { close, db } = await createLocalLibsqlDb()
+    try {
+      const owner = await seedOwner(db, { name: "Ana", now: NOW })
+      const linked = (
+        await createIssue(db, {
+          actor: owner.actor,
+          now: NOW,
+          teamId: owner.teamId,
+          title: "Linked",
+        })
+      ).id
+      await rawRow(db, {
+        id: "l-libsql",
+        issueId: linked,
+        prNumber: 42,
+        prUrl: URL_A,
+        workspaceId: owner.workspaceId,
+      })
+      const bare = (
+        await createIssue(db, {
+          actor: owner.actor,
+          now: NOW,
+          teamId: owner.teamId,
+          title: "No link",
+        })
+      ).id
+      const batch = await loadGithubPrLinksBatch(db, {
+        actor: owner.actor,
+        issueIds: [linked, bare, "absent-issue"],
+        now: LATER,
+        readGrant: keyedStubs().readGrant,
+      })
+      // On libSQL the all-null left-join side reads as "no link" too: the
+      // bare issue carries no entry, an unknown id carries none, and the
+      // linked one projects exactly what the detail read answers.
+      expect(batch.map((entry) => entry.issueId)).toEqual([linked])
+      const detail = await loadGithubPrLink(db, {
+        actor: owner.actor,
+        issueId: linked,
+        now: LATER,
+        readGrant: keyedStubs().readGrant,
+      })
+      expect(batch[0]?.projection).toEqual(detail)
+      expect(detail).toEqual({
+        availability: "available",
+        canonicalUrl: URL_A,
+        checkState: null,
+        headSha: null,
+        id: "l-libsql",
+        lastReadAt: null,
+        nextReadAt: NOW,
+        prNumber: 42,
+        prState: null,
+        quality: "awaiting",
+      })
+    } finally {
+      close()
+    }
   })
 })
