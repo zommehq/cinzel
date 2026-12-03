@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { expect, test } from "vitest"
+import { parse as parseYaml } from "yaml"
 import { ApprovedSecretNames } from "./lib/edger-manifest"
 
 function read(path: string): string {
@@ -213,9 +214,23 @@ test("the GitHub PR tick runs every 15 s as a POST on the internal route", () =>
   expect(worker).toContain(
     '  - schedule: "@every 15s"\n    path: /_internal/github-pr/tick\n    method: POST',
   )
-  const stanza =
-    /^ {2}- schedule: "@every 15s"\n {4}path: \/_internal\/github-pr\/tick\n {4}method: POST\n/gm
-  expect(worker.match(stanza) ?? []).toHaveLength(1)
+  // F3 (review cin139runtime-rev): parse the template, take every cron
+  // entry on the GitHub path and compare the whole list with the single
+  // expected tuple. Counting only the exact-tuple spelling let a second
+  // entry on the same path survive with another method or cadence; the
+  // parsed selection fails on any duplicate, whatever it says.
+  const cron = (parseYaml(worker) as { cron: unknown }).cron
+  expect(Array.isArray(cron)).toBe(true)
+  const github = (cron as Array<Record<string, unknown>>).filter(
+    (entry) => entry.path === "/_internal/github-pr/tick",
+  )
+  expect(github).toEqual([
+    {
+      schedule: "@every 15s",
+      path: "/_internal/github-pr/tick",
+      method: "POST",
+    },
+  ])
 })
 
 // CIN-139: the canonical template ships GitHub off. The public App id is the

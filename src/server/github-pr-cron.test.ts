@@ -1,4 +1,17 @@
+import { spawnSync } from "node:child_process"
 import { generateKeyPairSync } from "node:crypto"
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { eq } from "drizzle-orm"
 import { expect, test, vi } from "vitest"
 import { linkGithubPr } from "@/server/commands/github-pr"
@@ -7,6 +20,7 @@ import { issueGithubPr } from "@/server/db/schema"
 import type { AppEnv } from "@/server/env"
 import { createMemoryDb, seedOwner } from "@/server/test/memory-db"
 import { handleGithubPrCronRequest, startGithubPrCron } from "./github-pr-cron"
+import { startTelegramCron } from "./telegram-cron"
 
 const now = new Date("2026-12-03T12:00:00Z")
 const headSha = "a".repeat(40)
@@ -282,4 +296,146 @@ test("Node schedules the same tick without piling up an interval that fires mid-
   expect(clearIntervalFn).toHaveBeenCalledExactlyOnceWith(timer)
   setIntervalFn.mock.calls[0]?.[0]()
   expect(getDatabase).toHaveBeenCalledTimes(2)
+})
+
+// F2 (review cin139runtime-rev): the real launcher, not only the helper.
+// A child process runs `server/index.ts` itself against a synthetic
+// distribution module, with the real migrations on a temporary database
+// and `Bun.serve` stubbed. Each scheduler starter reads the migrated
+// database before recording itself, so the child proves the boot order
+// (migrations → Telegram → GitHub → serve). Dropping the launcher's call
+// to `startGithubPrCron` reddens the case with the export (the starter is
+// there and never runs); the legacy-bundle control keeps the Telegram
+// cron and the post-migration order when the export is absent.
+const LAUNCHER_CHILD = `import { Database } from "bun:sqlite"
+const events = []
+const dbPath = process.env.CINZEL_CHILD_DB ?? ""
+globalThis.launcherStarted = (name) => {
+  const db = new Database(dbPath, { readonly: true })
+  try {
+    const table = db
+      .query("SELECT name FROM sqlite_master WHERE name = 'github_pr_installation'")
+      .get()
+    const applied = db
+      .query("SELECT name FROM __migrations WHERE name = '0049_github_pr_refresh'")
+      .get()
+    if (!table || !applied) throw new Error("migrations not visible to " + name)
+    events.push(name)
+  } finally {
+    db.close()
+  }
+  return { stop() {} }
+}
+const listen = Promise.withResolvers()
+Object.defineProperty(Bun, "serve", {
+  value: (options) => {
+    events.push("serve")
+    listen.resolve(options)
+    return { port: options.port }
+  },
+})
+await import(process.env.CINZEL_CHILD_ENTRY)
+let health = 0
+let bundle = 0
+try {
+  const options = await listen.promise
+  health = (await options.fetch(new Request("http://127.0.0.1/health"))).status
+  bundle = (await options.fetch(new Request("http://127.0.0.1/_fixture"))).status
+} catch (error) {
+  console.error(String(error))
+  process.exit(1)
+}
+process.stdout.write(JSON.stringify({ bundle, events, health }))
+`
+
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url))
+
+function bootLauncher(withGithubExport: boolean): {
+  bundle: number
+  events: string[]
+  health: number
+} {
+  const fixture = mkdtempSync(join(tmpdir(), "cinzel-launcher-"))
+  try {
+    mkdirSync(join(fixture, "server"))
+    mkdirSync(join(fixture, "dist/node/client"), { recursive: true })
+    mkdirSync(join(fixture, "dist/node/server"), { recursive: true })
+    symlinkSync(
+      join(repoRoot, "node_modules"),
+      join(fixture, "node_modules"),
+      "dir",
+    )
+    // The launcher copy reaches its real imports through the fixture: copy
+    // the migration script and the journal exactly as the shipped tree has
+    // them, so the child migrates this composition.
+    for (const dir of ["scripts", "drizzle"]) {
+      cpSync(join(repoRoot, dir), join(fixture, dir), { recursive: true })
+    }
+    writeFileSync(
+      join(fixture, "server/index.ts"),
+      readFileSync(join(repoRoot, "server/index.ts"), "utf8"),
+    )
+    writeFileSync(
+      join(fixture, "dist/node/server/server.js"),
+      [
+        'export default { fetch: () => new Response("fixture") }',
+        'export const startTelegramCron = () => globalThis.launcherStarted("telegram")',
+        ...(withGithubExport
+          ? [
+              'export const startGithubPrCron = () => globalThis.launcherStarted("github")',
+            ]
+          : []),
+      ].join("\n"),
+    )
+    const dbPath = join(fixture, "launcher.sqlite")
+    writeFileSync(join(fixture, "boot.mjs"), LAUNCHER_CHILD)
+    const run = spawnSync("bun", ["--no-env-file", "boot.mjs"], {
+      cwd: fixture,
+      encoding: "utf8",
+      env: {
+        CINZEL_CHILD_DB: dbPath,
+        CINZEL_CHILD_ENTRY: pathToFileURL(join(fixture, "server/index.ts"))
+          .href,
+        DATABASE_URL: `file:${dbPath}`,
+        PATH: process.env.PATH,
+        PORT: "39001",
+      },
+      timeout: 30_000,
+    })
+    const output = `${run.stdout}${run.stderr}`
+    expect(run.status, output).toBe(0)
+    const line = run.stdout.split("\n").find((text) => text.startsWith("{"))
+    expect(line, output).toBeDefined()
+    return JSON.parse(line ?? "") as {
+      bundle: number
+      events: string[]
+      health: number
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true })
+  }
+}
+
+test("the Node launcher starts the GitHub refresh after migrating, between Telegram and serving", () => {
+  const observed = bootLauncher(true)
+  expect(observed.events).toEqual(["telegram", "github", "serve"])
+  expect(observed.health).toBe(200)
+  expect(observed.bundle).toBe(200)
+}, 60_000)
+
+test("the Node launcher boots a bundle without the GitHub export and keeps Telegram and the order", () => {
+  const observed = bootLauncher(false)
+  expect(observed.events).toEqual(["telegram", "serve"])
+  expect(observed.health).toBe(200)
+  expect(observed.bundle).toBe(200)
+}, 60_000)
+
+// The other half of the F2 contract: the entrypoint must publish the
+// export the launcher reads. Removing `export { startGithubPrCron }` from
+// `src/server.ts` reddens this test while the launcher child stays green
+// (the bundle there is synthetic) — the two decouplings fail separately.
+test("the server entrypoint publishes the refresh export the Node launcher reads", async () => {
+  const entry: Record<string, unknown> = await import("../server")
+  expect(entry.startGithubPrCron).toBe(startGithubPrCron)
+  expect(entry.startTelegramCron).toBe(startTelegramCron)
 })

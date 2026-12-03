@@ -11,6 +11,13 @@ const scriptPath = fileURLToPath(
 )
 const secret = "zen-provider-test-secret-value"
 const aiKey = "lbvllm-gateway-secret-value-1"
+// CIN-139 F1: synthetic vault material with realistic structure (a PKCS#8
+// PEM with real line breaks, a bindings JSON with quotes). Each case runs
+// on its own; neither value may ever be printed by the checker.
+const githubKey =
+  "-----BEGIN PRIVATE KEY-----\nZm9yZ2VkLXN5bnRoZXRpYy1wa2NzOC1rZXk=\n-----END PRIVATE KEY-----"
+const githubBindings =
+  '[{"workspaceId":"0f5f6c9e-2c9b-4d4e-9b7a-1f0e2d3c4b5a","installationId":"42","repositories":[{"id":"84","fullName":"zommehq/private-repo-fixture"}]}]'
 
 function baseEnv(overrides: Record<string, string>): NodeJS.ProcessEnv {
   return {
@@ -127,14 +134,8 @@ test("does not flag the SDK OPENAI_API_KEY name, and does flag a bare AI_API_KEY
 // flagged in a client asset by its configured value, reported by path only,
 // and a control without the configured name stays clean.
 test.each([
-  [
-    "GITHUB_APP_PRIVATE_KEY",
-    "-----BEGIN PRIVATE KEY-----\nZm9yZ2VkLXN5bnRoZXRpYy1wa2NzOC1rZXk=\n-----END PRIVATE KEY-----",
-  ],
-  [
-    "GITHUB_APP_BINDINGS",
-    '[{"workspaceId":"0f5f6c9e-2c9b-4d4e-9b7a-1f0e2d3c4b5a","installationId":"42","repositories":[{"id":"84","fullName":"zommehq/private-repo-fixture"}]}]',
-  ],
+  ["GITHUB_APP_PRIVATE_KEY", githubKey],
+  ["GITHUB_APP_BINDINGS", githubBindings],
 ])(
   "detects the configured %s value in a client asset and never prints it",
   (name, value) => {
@@ -153,6 +154,41 @@ test.each([
 
       // Control: the same asset without the configured value stays clean —
       // the refusal comes from the configured value, not from the text.
+      const control = runChecker(dir, baseEnv({}))
+      expect(control.stderr, name).toBe("")
+      expect(control.status, name).toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+)
+
+// CIN-139 F1 (mutation captured: a scan carrying only the raw bytes let a
+// built asset that embedded the value as a JS/JSON string literal —
+// escaped line breaks and quotes — reach the uploaded package). The same
+// two values, each on its own asset, in their serialized spelling; the
+// refusal names the file and prints neither spelling.
+test.each([
+  ["GITHUB_APP_PRIVATE_KEY", githubKey],
+  ["GITHUB_APP_BINDINGS", githubBindings],
+])(
+  "detects the serialized %s literal in a client asset and never prints it",
+  (name, value) => {
+    const dir = mkdtempSync(join(tmpdir(), "cinzel-github-serialized-"))
+    const assetPath = join(dir, "chunk.js")
+    const serialized = JSON.stringify(value)
+    try {
+      writeFileSync(assetPath, `const material = ${serialized};\n`)
+      const result = runChecker(dir, baseEnv({ [name]: value }))
+      expect(result.status, name).toBe(1)
+      expect(result.stderr).toContain("chunk.js")
+      expect(result.stderr, name).not.toContain(value)
+      expect(result.stderr, name).not.toContain(serialized)
+      expect(result.stderr).not.toContain("private-repo-fixture")
+
+      // Control: the same serialized asset without the configured value
+      // stays clean — the refusal follows the configured value, not the
+      // shape of the text.
       const control = runChecker(dir, baseEnv({}))
       expect(control.stderr, name).toBe("")
       expect(control.status, name).toBe(0)

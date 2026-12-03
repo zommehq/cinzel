@@ -2878,6 +2878,62 @@ printf 'zip stub\\n' > "$3"
     }
   })
 
+  // CIN-139 F1 (mutation captured: a scan carrying only the raw bytes let
+  // a ready package embed the vault material as a JS/JSON string literal
+  // and post it to the Admin). Each value goes into its own prebuilt
+  // client asset in its serialized spelling; the install must refuse in
+  // this process, before the upload, naming the file and printing neither
+  // spelling.
+  test.each([
+    ["GITHUB_APP_PRIVATE_KEY", githubKey],
+    ["GITHUB_APP_BINDINGS", githubBindings],
+  ])(
+    "refuses a prebuilt artifact whose client serialized %s before posting",
+    async (name, value) => {
+      const admin = await startFakeAdmin({
+        installBody: JSON.stringify({ name: "cinzel", version: "1.2.3" }),
+        installStatus: 201,
+      })
+      const fixture = writeFixture()
+      mkdirSync(join(fixture, "client"))
+      const serialized = JSON.stringify(value)
+      writeFileSync(
+        join(fixture, "client", "fixture.js"),
+        `const material = ${serialized};\n`,
+      )
+      const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-scan-"))
+      try {
+        const captured = await capture(() =>
+          installEdger({
+            artifactDir: fixture,
+            build: false,
+            env: { ...installEnv(), [name]: value },
+            host: "cinzel.app",
+            rootKey,
+            staged: false,
+            tempParent: scratch,
+            url: admin.baseUrl,
+            version: "1.2.3",
+          }),
+        )
+        expect(captured.error).toBeDefined()
+        const message = `${captured.error}`
+        expect(message).toContain(join("client", "fixture.js"))
+        expect(message).not.toContain(value)
+        expect(message).not.toContain(serialized)
+        // Refusal before upload: the Admin never saw a request, and no
+        // packaging directory was left behind.
+        expect(admin.requests()).toHaveLength(0)
+        expect(readdirSync(scratch)).toEqual([])
+      } finally {
+        await admin.stop()
+        rmSync(fixture, { recursive: true, force: true })
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    },
+    20_000,
+  )
+
   test("creates the temporary directory 0700 and restores the umask", () => {
     const fixture = writeFixture()
     const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-umask-"))
