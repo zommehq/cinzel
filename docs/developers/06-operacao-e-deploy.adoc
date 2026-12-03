@@ -82,6 +82,35 @@ Opcionais:
 Valores nunca vão para o repositório: `.env` local, shell ou ambiente do
 container mantêm os valores; o manifesto EdgeR versionado lista só os nomes.
 
+==== Notificações pelo Telegram
+
+Registre um bot dedicado em https://core.telegram.org/bots/tutorial#obtain-your-bot-token[BotFather].
+Configure `TELEGRAM_BOT_USERNAME` com o nome público sem `@` e mantenha
+`TELEGRAM_BOT_TOKEN` no cofre do ambiente. Configure `APP_URL` com a URL
+que os destinatários usam para abrir os links.
+
+No EdgeR, o instalador inclui o nome `TELEGRAM_BOT_TOKEN` no manifesto
+preenchido e autoriza a saída para `api.telegram.org:443` quando o nome
+público do bot está configurado. Grave o valor do token no cofre do worker.
+Em Node, injete as duas variáveis no processo que executa `bun run start`.
+Use um bot por instância ativa e deixe o webhook do bot desconfigurado.
+O Cinzel usa `getUpdates` para confirmar os vínculos e drena a fila de
+entrega a cada 15 segundos nos dois runtimes.
+
+===== Verificação
+
+. Em *Configurações → Notificações → Telegram*, gere o link da conta,
+  abra a conversa privada com o bot, toque em *Iniciar* e aguarde
+  *Conta conectada*.
+. Ative *Comentários* no Telegram. De outra conta, comente um cartão que
+  a conta vinculada acompanha e verifique a chegada e o link da mensagem.
+. Desative *Comentários* no Telegram e repita com um novo comentário.
+  Se o evento estiver ativo na Caixa de entrada, ele deve aparecer ali.
+  A conversa com o bot deve permanecer sem a segunda mensagem.
+. Ative *Pedido de informação em intake* no Telegram. Use uma segunda
+  conta para pedir esclarecimento em um intake da conta vinculada.
+  Abra o link recebido e verifique que o autor do intake pode responder.
+
 ==== Migrations
 
 `bun run db:migrate:libsql` aplica `drizzle/*.sql` em ordem do journal

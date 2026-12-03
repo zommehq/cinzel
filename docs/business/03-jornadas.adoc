@@ -164,6 +164,21 @@ pública é `https://cinzel.app`.
 . *Atividade*: feed do workspace em `/activity`; timeline do issue no
   detalhe; feed próprio do projeto em `/projects/:id`.
 
+==== Notificações pelo Telegram
+
+. Abra *Configurações → Notificações → Telegram* e selecione
+  *Conectar ao Telegram*.
+. Abra o link gerado, toque em *Iniciar* na conversa privada com o bot
+  e volte ao Cinzel. Aguarde *Conta conectada*. Se o link expirar,
+  selecione *Gerar novo link*.
+. Ative os eventos que deseja receber no Telegram. As preferências da
+  Caixa de entrada e do Telegram são independentes.
+. Use o link da mensagem para abrir o cartão ou a decisão no Cinzel.
+  O aviso de esclarecimento de intake traz o link para consultar
+  a pergunta e responder no Cinzel.
+  Para parar os avisos de um evento, desative-o. Para parar todos,
+  selecione *Desconectar*.
+
 ==== Assistente de IA (run → draft → apply/reject)
 
 . Abrir `/assistant`, escolher o contexto (nenhum, project, issue, artifact
