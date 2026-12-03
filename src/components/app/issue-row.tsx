@@ -16,6 +16,8 @@ import FolderIcon from "~icons/tabler/folder"
 import GitBranchIcon from "~icons/tabler/git-branch"
 import ListTreeIcon from "~icons/tabler/list-tree"
 import CircleUserIcon from "~icons/tabler/user-circle"
+import type { IssueReleaseSummaryData } from "./issue-row-release"
+import { IssueReleaseSummary } from "./issue-row-release"
 import { isLabelColor, LabelBadge, labelDotClass } from "./label-badge"
 import { PriorityIcon } from "./priority-icon"
 import { StatusIcon } from "./status-icon"
@@ -72,6 +74,12 @@ export interface IssueItemProps {
    * The list row always renders the rich trail and ignores this flag.
    */
   parity?: boolean
+  /**
+   * Release readiness of this issue (CIN-141): the GitHub projection and the
+   * authorized decisions, filled by the view loader. The row presents them
+   * as they arrive and never requests anything of its own.
+   */
+  release?: IssueReleaseSummaryData
   /** Renders the selection box; the batch behaviour itself is the caller's. */
   selectable?: boolean
   selected?: boolean
@@ -662,6 +670,7 @@ function RowLayout(props: IssueItemProps) {
         <ParentCrumb issue={issue} />
         <span className="min-w-0 truncate">{issue.title}</span>
       </Link>
+      {props.release ? <IssueReleaseSummary release={props.release} /> : null}
       <IssueRowTrail issue={issue} />
     </div>
   )

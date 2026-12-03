@@ -12,6 +12,7 @@ import {
   sql,
 } from "drizzle-orm"
 import { alias } from "drizzle-orm/sqlite-core"
+import { issueListLimitMax } from "@/lib/issue-query"
 import { notificationPreferenceOn } from "@/lib/notification-fields"
 import {
   closedProjectStatuses,
@@ -156,8 +157,8 @@ function afterCursor(
  * the kind is constant inside a source.
  */
 function comparePendingDecisions(
-  a: PendingDecision,
-  b: PendingDecision,
+  a: Pick<PendingDecision, "createdAt" | "id" | "kind">,
+  b: Pick<PendingDecision, "createdAt" | "id" | "kind">,
 ): number {
   const byAge = a.createdAt.getTime() - b.createdAt.getTime()
   if (byAge !== 0) return byAge
@@ -195,6 +196,218 @@ export function pendingDraftTargetGuard(workspaceId: SQLWrapper): SQL {
       select 1 from ${team} where ${team.id} = ${agentDraft.targetId}
         and ${team.workspaceId} = ${workspaceId}))
   )`
+}
+
+/**
+ * The body for `in (${idList(…)})`: a whole id list as one JSON array
+ * bound once, so the statement keeps a constant bind count whatever the
+ * page holds — the same pattern `team-workspace-move.ts` and `progress.ts`
+ * use, and what keeps the projection inside `issueQueryBindsMax` on a full
+ * 500-row page. `json_each('[]')` selects nothing, so an empty list needs
+ * no special case. The parentheses are the call site's.
+ */
+function idList(ids: string[]): SQL {
+  return sql`select value from json_each(${JSON.stringify(ids)})`
+}
+
+/**
+ * The draft source's actor clauses (CIN-141): the queue's own authorization
+ * for a draft item — a pending draft of a run the actor requested, in the
+ * actor's workspace, whose record the target guard still finds. The queue
+ * and the view projection (CIN-141) compose their where from these clauses
+ * and their own page condition, so one authorization path feeds both
+ * surfaces: a reader who may not open the decision here does not see it
+ * there either.
+ */
+function pendingDraftActorClauses(actor: WorkspaceActor): SQL[] {
+  return [
+    eq(agentDraft.workspaceId, actor.workspaceId),
+    eq(agentDraft.status, "pending"),
+    eq(agentRun.actorUserId, actor.userId),
+    pendingDraftTargetGuard(sql`${actor.workspaceId}`),
+  ]
+}
+
+/**
+ * The overdue source's actor clauses (CIN-141): projects the actor leads,
+ * live and past the cadence — `overdueProjectCondition` is the queue's only
+ * statement of the rule, shared verbatim with the view projection.
+ */
+function pendingOverdueActorClauses(
+  actor: WorkspaceActor,
+  dueBefore: number,
+): SQL[] {
+  return [
+    eq(project.workspaceId, actor.workspaceId),
+    eq(project.leadUserId, actor.userId),
+    // The condition's parts are all present; `and` only widens the type.
+    overdueProjectCondition(dueBefore) as SQL,
+  ]
+}
+
+/** One decision projected onto one view row (CIN-141): the queue's own
+ * destination, enough to navigate to it independently of the row's own
+ * route. Nothing else travels: no draft body, no run prompt, no provider
+ * data, no badge counts. */
+export interface IssuePendingDecision {
+  /** The queue's item id (the draft id, or the project id). */
+  id: string
+  /** The view row carrying the destination. */
+  issueId: string
+  /** Queue kind; `intake_clarification` never projects (no issue link). */
+  kind: Exclude<PendingDecision["kind"], "intake_clarification">
+  /** The detail route the queue opens: the run id, or the project id. */
+  targetId: string
+}
+
+/**
+ * The actor's pending decisions projected onto one authorized view page
+ * (CIN-141): for each issue row, the queue destinations that reach it, so a
+ * card can offer the decision where the reader already is. The caller owns
+ * authorization of the page and passes its ids, up to one list page
+ * (`issueListLimitMax`): ids are deduplicated here, an over-long page keeps
+ * its first page-worth, and an empty page runs no query.
+ *
+ * Two of the queue's three sources reach a row, under the queue's own
+ * clauses (`pendingDraftActorClauses`, `pendingOverdueActorClauses`) plus a
+ * page condition each, so permission parity with the Inbox is structural:
+ *
+ * 1. An agent draft reaches a row only on an explicit link: its target is
+ *    exactly that issue (`targetType = 'issue'`). A draft another member
+ *    requested, a decided one, or one whose issue left the workspace (or
+ *    stands in another one) stays out exactly as it stays out of the queue
+ *    — view visibility never substitutes for the permission to open the
+ *    decision. A draft targeting the project (the weekly update draft) is
+ *    not an issue link; a targetless or other-target draft is not either.
+ * 2. The project-update pending reaches every row whose issue belongs to
+ *    the waiting project, under the queue's lead, live-state and cadence
+ *    condition. The issue→project association is read from the issue rows
+ *    in the actor's workspace (a trashed row, or a page id the actor's
+ *    workspace does not hold, associates nothing).
+ * 3. Intake clarifications carry no explicit issue link, so they stay in
+ *    the Inbox.
+ *
+ * The page bounds the work: three queries whatever the page size
+ * (association, drafts, waiting projects), each carrying the whole page id
+ * list as one JSON bind (`idList`) and no source cap — the queue's page cap
+ * must not silently drop one row's decision while another row's is on the
+ * page, and the statement count and the bind count stay inside the view's
+ * own budget (`issueQueryBindsMax`) on a full 500-row page. The result
+ * carries only `issueId`, `id`, `kind` and `targetId`, ordered by
+ * `issueId`; inside a row, by the queue's total order (the ages read for
+ * the sort are not returned).
+ */
+export async function listPendingDecisionsForIssues(
+  db: AppDatabase,
+  actor: WorkspaceActor,
+  input: { issueIds: string[]; now?: Date },
+): Promise<IssuePendingDecision[]> {
+  const now = input.now ?? new Date()
+  const dueBefore = now.getTime() - updateCadenceDays * dayMs
+  const issueIds = [...new Set(input.issueIds)].slice(0, issueListLimitMax)
+  if (issueIds.length === 0) return []
+
+  // The page's live issues, in the actor's read context: an id the actor's
+  // workspace does not hold (or holds trashed) associates nothing.
+  const links = await db
+    .select({ issueId: issue.id, projectId: issue.projectId })
+    .from(issue)
+    .where(
+      and(
+        sql`${issue.id} in (${idList(issueIds)})`,
+        eq(issue.workspaceId, actor.workspaceId),
+        isNull(issue.deletedAt),
+      ),
+    )
+
+  // Drafts explicitly targeting a page issue, under the queue's clauses.
+  // `createdAt` only orders the result and is not returned.
+  const draftRows = await db
+    .select({
+      createdAt: agentDraft.createdAt,
+      id: agentDraft.id,
+      issueId: agentDraft.targetId,
+      targetId: agentDraft.runId,
+    })
+    .from(agentDraft)
+    .innerJoin(
+      agentRun,
+      and(
+        eq(agentRun.id, agentDraft.runId),
+        eq(agentRun.workspaceId, actor.workspaceId),
+      ),
+    )
+    .where(
+      and(
+        ...pendingDraftActorClauses(actor),
+        eq(agentDraft.targetType, "issue"),
+        sql`${agentDraft.targetId} in (${idList(issueIds)})`,
+      ),
+    )
+
+  // The page's projects waiting on the actor's update, deduplicated.
+  const projectIds = [
+    ...new Set(
+      links
+        .map((link) => link.projectId)
+        .filter((id): id is string => id !== null),
+    ),
+  ]
+  const waitingRows =
+    projectIds.length === 0
+      ? []
+      : await db
+          .select({ createdAt: project.lastUpdateAt, id: project.id })
+          .from(project)
+          .where(
+            and(
+              ...pendingOverdueActorClauses(actor, dueBefore),
+              sql`${project.id} in (${idList(projectIds)})`,
+            ),
+          )
+
+  const projected: (IssuePendingDecision & { createdAt: Date })[] = []
+  for (const row of draftRows) {
+    // The page condition pins the target to an issue row; the check only
+    // narrows the nullable column.
+    if (row.issueId === null) continue
+    projected.push({
+      createdAt: row.createdAt,
+      id: row.id,
+      issueId: row.issueId,
+      kind: "agent_draft",
+      targetId: row.targetId,
+    })
+  }
+  const issuesByProject = new Map<string, string[]>()
+  for (const link of links) {
+    if (!link.projectId) continue
+    const rows = issuesByProject.get(link.projectId)
+    if (rows) rows.push(link.issueId)
+    else issuesByProject.set(link.projectId, [link.issueId])
+  }
+  for (const waiting of waitingRows) {
+    // The same waiting project projects onto every page row that belongs
+    // to it, once each (the project ids come from the deduplicated links).
+    for (const issueId of issuesByProject.get(waiting.id) ?? []) {
+      projected.push({
+        // The queue's own condition keeps `lastUpdateAt` non-null.
+        createdAt: waiting.createdAt as Date,
+        id: waiting.id,
+        issueId,
+        kind: "project_update",
+        targetId: waiting.id,
+      })
+    }
+  }
+  // Stable per row: rows by id, inside a row the queue's own total order
+  // (overdue rows always carry a `lastUpdateAt` — the queue's condition).
+  projected.sort(
+    (a, b) =>
+      (a.issueId < b.issueId ? -1 : a.issueId > b.issueId ? 1 : 0) ||
+      comparePendingDecisions(a, b),
+  )
+  return projected.map(({ createdAt: _createdAt, ...item }) => item)
 }
 
 /**
@@ -244,8 +457,6 @@ export async function listPendingDecisions(
   // One row past the page, per source: the continuation proof.
   const probeLimit = limit + 1
 
-  const targetStillHere = pendingDraftTargetGuard(sql`${actor.workspaceId}`)
-
   const draftRows = (
     await db
       .select({
@@ -276,8 +487,9 @@ export async function listPendingDecisions(
           eq(agentRun.workspaceId, actor.workspaceId),
         ),
       )
-      // The weekly draft's project name (the target guard below already keeps
-      // the row live and in this workspace; the join adds nothing by itself).
+      // The weekly draft's project name (the target guard in the actor clauses
+      // already keeps the row live and in this workspace; the join adds nothing
+      // by itself).
       .leftJoin(
         project,
         and(
@@ -288,10 +500,7 @@ export async function listPendingDecisions(
       )
       .where(
         and(
-          eq(agentDraft.workspaceId, actor.workspaceId),
-          eq(agentDraft.status, "pending"),
-          eq(agentRun.actorUserId, actor.userId),
-          targetStillHere,
+          ...pendingDraftActorClauses(actor),
           cursor
             ? afterCursor(
                 agentDraft.createdAt,
@@ -369,9 +578,7 @@ export async function listPendingDecisions(
       .leftJoin(user, eq(user.id, project.leadUserId))
       .where(
         and(
-          eq(project.workspaceId, actor.workspaceId),
-          eq(project.leadUserId, actor.userId),
-          overdueProjectCondition(dueBefore),
+          ...pendingOverdueActorClauses(actor, dueBefore),
           cursor
             ? afterCursor(
                 project.lastUpdateAt,

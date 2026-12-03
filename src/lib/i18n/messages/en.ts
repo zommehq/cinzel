@@ -1402,6 +1402,11 @@ export const en: Dictionary = {
     tabsAria: "Quick filters",
     visibility: "Visibility",
   },
+  issueRelease: {
+    decisionsAria: "{{ count }} decisions to open",
+    detailsAria: "Pull request #{{ number }} details",
+    noPr: "No PR",
+  },
   kind: {
     bug: "Bug",
     chore: "Chore",

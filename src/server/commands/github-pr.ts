@@ -24,13 +24,23 @@
 // DELETE beside issue and workspace — a B that replaced the observed A turns
 // the removal into a conflict instead of destroying B.
 
-import { and, eq, exists, isNull, lt, not, type SQL } from "drizzle-orm"
+import {
+  and,
+  eq,
+  exists,
+  inArray,
+  isNull,
+  lt,
+  not,
+  type SQL,
+} from "drizzle-orm"
 import {
   type GithubCiState,
   type GithubPrRef,
   type GithubPrState,
   parseGithubPrUrl,
 } from "@/lib/github-pr"
+import { issueListLimitMax, issueQueryBindsMax } from "@/lib/issue-query"
 import { generateId } from "@/server/db/id"
 import {
   activityEvent,
@@ -154,10 +164,12 @@ export type GithubPrLinkView = {
  * an actor who can edit the issue can still remove the stale link, which is
  * the point of keeping the row.
  */
-export type GithubPrProjection =
+/** The projection of an issue that has a link row (detail or batch read). */
+export type GithubPrRowProjection =
   | GithubPrLinkView
   | { availability: "unavailable"; linkId: string }
-  | null
+
+export type GithubPrProjection = GithubPrRowProjection | null
 
 /**
  * The write-time membership check: the actor's own membership row, repeated
@@ -304,6 +316,33 @@ function linkView(
  * failure means a row written outside these commands and reads as hidden. */
 function refOfStoredUrl(prUrl: string): GithubPrRef | null {
   return parseGithubPrUrl(prUrl)
+}
+
+/**
+ * The projection of one link row, judged against the grant the caller read
+ * for its URL and the injected instant: a grant gone, diverged or persisted
+ * as revoked, an unparsable url, or a failed-read streak at the limit hides
+ * everything behind the opaque `unavailable` form; otherwise the cache
+ * survives with its derived quality. The detail and the batched read share
+ * this decision so the view can never diverge from the card.
+ */
+function projectLinkRow(
+  row: typeof issueGithubPr.$inferSelect,
+  ref: GithubPrRef | null,
+  grant: GithubRepoGrant | null,
+  nowMs: number,
+): GithubPrRowProjection {
+  if (
+    !ref ||
+    row.availability !== "available" ||
+    !grant ||
+    grant.installationId !== row.installationId ||
+    grant.repositoryId !== row.repositoryId ||
+    row.failStreak >= GITHUB_PR_FAIL_LIMIT
+  ) {
+    return { availability: "unavailable", linkId: row.id }
+  }
+  return linkView(row, nowMs)
 }
 
 /**
@@ -609,15 +648,170 @@ export async function loadGithubPrLink(
   // while the read was in flight returns neither the link, nor its cache,
   // nor the opaque id.
   await requireCurrentReadAccess(db, input.actor, current.id)
-  if (
-    !ref ||
-    row.availability !== "available" ||
-    !grant ||
-    grant.installationId !== row.installationId ||
-    grant.repositoryId !== row.repositoryId ||
-    row.failStreak >= GITHUB_PR_FAIL_LIMIT
-  ) {
-    return { availability: "unavailable", linkId: row.id }
+  return projectLinkRow(row, ref, grant, (input.now ?? new Date()).getTime())
+}
+
+/**
+ * Bound parameters one batched statement carries outside the issue ids: the
+ * workspace predicate twice — scoping the issue rows and double-keying the
+ * joined link rows (the same degenerate-row rule the detail read enforces).
+ * The id list is then capped so a statement never exceeds the same
+ * `issueQueryBindsMax` the issue query honors.
+ */
+const batchLinkExtraBinds = 2
+const batchLinkIdsMax = issueQueryBindsMax - batchLinkExtraBinds
+
+/**
+ * One authorized issue of a batched read: its id beside the projection the
+ * card would answer. Issues with no link row (and issues the actor cannot
+ * see) carry no entry — for the view, no link is the absence of data, and
+ * the adapter serializes this list directly.
+ */
+export type GithubPrBatchEntry = {
+  issueId: string
+  projection: GithubPrRowProjection
+}
+
+/**
+ * The projection of many issues at once, for a page a saved view renders
+ * (CIN-141). Same access rule and same projection as `loadGithubPrLink`,
+ * answered per page instead of per issue:
+ *
+ * - the caller passes the ids of a page the server already authorized; the
+ *   deduplicated list fits `issueListLimitMax` (the list limit a view page
+ *   clamps to), and the rows are read in id batches capped by
+ *   `issueQueryBindsMax`, all inside the actor's workspace;
+ * - an issue missing from the workspace simply carries no entry, as does an
+ *   authorized issue with no link: the page shows no PR for it;
+ * - `readGrant` is consulted at most once per distinct repository of the
+ *   stored urls, never per row, and the batch never calls the provider;
+ * - membership is affirmed before the first read and again after every
+ *   grant await: a pulled membership forbids the whole page, exactly as the
+ *   detail command forbids its one link, revealing no projection and no id;
+ * - the same closure extends to the issues: once any grant was awaited, the
+ *   linked ids are re-read in id batches, so an issue deleted or moved out
+ *   of the workspace during a grant await loses its entry (absent data, the
+ *   view's own rule) instead of projecting from a row the page can no
+ *   longer authorize — the re-read `loadGithubPrLink` does for its one
+ *   issue, taken per page instead of per line.
+ *
+ * Nothing here serializes a credential or a configuration value: the
+ * projection carries only what the card's own projection carries.
+ */
+export async function loadGithubPrLinksBatch(
+  db: AppDatabase,
+  input: {
+    actor: WorkspaceActor
+    /** The issue ids of one authorized page; duplicates collapse. */
+    issueIds: string[]
+    /** Injected instant the cache quality is judged at. */
+    now?: Date
+    readGrant: GithubPrGrantReader
+  },
+): Promise<GithubPrBatchEntry[]> {
+  const actor = input.actor
+  const ids = [...new Set(input.issueIds)]
+  // The cap protects the statement budget before any read, like the issue
+  // query's own size rule; a view page is clamped to this limit upstream.
+  if (ids.length > issueListLimitMax) {
+    throw new ValidationError("errors.issue.queryTooLarge")
   }
-  return linkView(row, (input.now ?? new Date()).getTime())
+  // An empty page exposes nothing, so it answers empty even without a
+  // membership read.
+  if (ids.length === 0) return []
+  if (!(await isMember(db, actor))) {
+    throw new ForbiddenError("errors.workspace.forbidden")
+  }
+  const nowMs = (input.now ?? new Date()).getTime()
+
+  // One join per id batch: issue rows scoped to the session's workspace,
+  // and their link rows double-keyed on the same workspace (a degenerate row
+  // naming another one is as invisible here as in the detail read). Only
+  // issues that actually carry a link are kept — for the view an authorized
+  // issue with no link is the absence of data, not an entry.
+  const links = new Map<string, typeof issueGithubPr.$inferSelect>()
+  for (let offset = 0; offset < ids.length; offset += batchLinkIdsMax) {
+    const chunk = ids.slice(offset, offset + batchLinkIdsMax)
+    const rows = await db
+      .select({ issueId: issue.id, link: issueGithubPr })
+      .from(issue)
+      .leftJoin(
+        issueGithubPr,
+        and(
+          eq(issueGithubPr.issueId, issue.id),
+          eq(issueGithubPr.workspaceId, actor.workspaceId),
+        ),
+      )
+      .where(
+        and(inArray(issue.id, chunk), eq(issue.workspaceId, actor.workspaceId)),
+      )
+    for (const row of rows) {
+      // An issue with no link answers the joined side as nothing: better-
+      // sqlite3 hands back an all-null column set, libsql a null object.
+      // Either shape means "no row" and must not project.
+      const link = row.link as typeof issueGithubPr.$inferSelect | null
+      if (link && link.id !== null) links.set(row.issueId, link)
+    }
+  }
+
+  // The grant of each distinct repository, read once; urls that do not parse
+  // get no call (their row projects as unavailable without one).
+  const grants = new Map<string, GithubRepoGrant | null>()
+  let granted = false
+  for (const row of links.values()) {
+    const ref = refOfStoredUrl(row.prUrl)
+    if (!ref) continue
+    const key = `${ref.owner}/${ref.repo}`
+    if (grants.has(key)) continue
+    grants.set(
+      key,
+      await input.readGrant({
+        owner: ref.owner,
+        repo: ref.repo,
+        workspaceId: actor.workspaceId,
+      }),
+    )
+    granted = true
+  }
+  // After the grant awaits, before any answer: the same closure the detail
+  // read repeats after its own grant call — membership first (a pulled
+  // membership forbids the page), then one batched re-read of the linked
+  // ids, so an issue deleted or moved out of the workspace during a grant
+  // await simply loses its entry instead of projecting from stale scope.
+  let visible: Set<string> | null = null
+  if (granted) {
+    if (!(await isMember(db, actor))) {
+      throw new ForbiddenError("errors.workspace.forbidden")
+    }
+    visible = new Set<string>()
+    const linked = [...links.keys()]
+    for (let offset = 0; offset < linked.length; offset += batchLinkIdsMax) {
+      const rows = await db
+        .select({ id: issue.id })
+        .from(issue)
+        .where(
+          and(
+            inArray(issue.id, linked.slice(offset, offset + batchLinkIdsMax)),
+            eq(issue.workspaceId, actor.workspaceId),
+          ),
+        )
+      for (const row of rows) visible.add(row.id)
+    }
+  }
+
+  const entries: GithubPrBatchEntry[] = []
+  for (const issueId of ids) {
+    const row = links.get(issueId)
+    if (!row) continue
+    // Removed or moved during a grant await: the row is no longer the
+    // page's to show, and its absence carries no detail.
+    if (visible && !visible.has(issueId)) continue
+    const ref = refOfStoredUrl(row.prUrl)
+    const grant = ref ? (grants.get(`${ref.owner}/${ref.repo}`) ?? null) : null
+    entries.push({
+      issueId,
+      projection: projectLinkRow(row, ref, grant, nowMs),
+    })
+  }
+  return entries
 }
