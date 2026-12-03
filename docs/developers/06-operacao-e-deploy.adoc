@@ -102,9 +102,12 @@ entrega a cada 15 segundos nos dois runtimes.
 . Em *Configurações → Notificações → Telegram*, gere o link da conta,
   abra a conversa privada com o bot, toque em *Iniciar* e aguarde
   *Conta conectada*.
-. Ative *Comentários* no Telegram. De outra conta, comente um cartão que
-  a conta vinculada acompanha e verifique a chegada e o link da mensagem.
-. Desative *Comentários* no Telegram e repita com um novo comentário.
+. Ative *Comentários* no Telegram. De outra conta, escreva um comentário
+  sem menções em um cartão que a conta vinculada acompanha. Confira se a
+  mensagem chegou e se o link abre esse cartão.
+. Desative *Comentários* no Telegram e envie outro comentário sem menções
+  pela mesma conta, no mesmo cartão. Uma menção pode gerar um aviso próprio
+  quando *Menções* está ativo.
   Se o evento estiver ativo na Caixa de entrada, ele deve aparecer ali.
   A conversa com o bot deve permanecer sem a segunda mensagem.
 . Ative *Pedido de informação em intake* no Telegram. Use uma segunda
