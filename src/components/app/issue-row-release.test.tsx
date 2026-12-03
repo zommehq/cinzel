@@ -1,13 +1,22 @@
 // CIN-141: the release-readiness cluster of the issue row. The SSR half
-// proves the state contract (`release-pr`/`data-state`), the absence of raw
-// projection fields and both locales. The browser half (esbuild + Chromium,
-// the pattern of `issue-github-pr-panel.test.tsx`) proves the behavior the
-// markup cannot: the decision popover opens every destination, the condensed
-// 390px read opens the full CI state and the PR link, keyboard and focus
-// survive, a replaced prop replaces the data, and the row issues no fetch.
-// The router is a shim (both halves) that renders an <a> with the route and
+// proves the state contract (`release-pr`/`data-state`), the list transport
+// built by the server mapper (`releaseGithubView`: the six allowed keys,
+// nothing of the card) and both locales. The browser half (esbuild +
+// Chromium, the pattern of `issue-github-pr-panel.test.tsx`) proves the
+// behavior the markup cannot: the decision popover opens every destination,
+// the condensed 390px read opens the full CI state and the PR link,
+// keyboard and focus survive, a replaced prop replaces the data, and the
+// row issues no fetch. The page's stylesheet is compiled here by the
+// product's own Tailwind engine (same `@tailwindcss/node` and oxide scanner
+// the Vite plugin drives) over the row's sources — not a hand-written
+// mirror — because the emitted rule order is part of the F2 proof. The
+// router is a shim (both halves) that renders an <a> with the route and
 // params it received, so the Inbox route grammar is asserted as passed.
 
+import { readFile } from "node:fs/promises"
+import { createRequire } from "node:module"
+import { join } from "node:path"
+import { compile } from "@tailwindcss/node"
 import { build, type Plugin } from "esbuild"
 import { chromium, type Page } from "playwright"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -17,6 +26,11 @@ import type {
   IssueReleaseDecision,
   IssueReleaseSummaryData,
 } from "@/components/app/issue-row-release"
+import {
+  type GithubCiState,
+  type IssueReleaseGithubView,
+  releaseGithubView,
+} from "@/lib/github-pr"
 import { I18nProvider } from "@/lib/i18n/context"
 import type { GithubPrLinkView } from "@/server/commands/github-pr"
 
@@ -46,10 +60,26 @@ vi.mock("@tanstack/react-router", async () => {
 
 const NOW = new Date("2026-12-03T00:00:00Z")
 
-/** An available projection with the fields the row must never render. */
-function linkFixture(
-  overrides: Partial<GithubPrLinkView> & { quality?: string } = {},
-): GithubPrLinkView {
+type AvailableRow = Extract<
+  Exclude<IssueReleaseGithubView, null>,
+  { availability: "available" }
+>
+
+/** The list transport of a live link: the six allowed fields, nothing more. */
+function rowFixture(overrides: Partial<AvailableRow> = {}): AvailableRow {
+  return {
+    availability: "available",
+    canonicalUrl: "https://github.com/zommehq/cinzel/pull/42",
+    checkState: "succeeded",
+    prNumber: 42,
+    prState: "open",
+    quality: "fresh",
+    ...overrides,
+  }
+}
+
+/** The full card projection, with the fields the list must never carry. */
+function cardFixture(): GithubPrLinkView {
   return {
     availability: "available",
     canonicalUrl: "https://github.com/zommehq/cinzel/pull/42",
@@ -61,16 +91,20 @@ function linkFixture(
     prNumber: 42,
     prState: "open",
     quality: "fresh",
-    ...overrides,
-  } as unknown as GithubPrLinkView
+  }
 }
 
+// A trail-bearing row: with a release present the row condenses this
+// metadata below `sm`, which the 390px proof reads.
 const issue = {
-  assigneeName: null,
+  assigneeName: "Ana Beltrão",
+  createdAt: "2026-12-01T10:00:00Z",
+  dueDate: "2026-12-30",
   id: "iss-1",
   key: "CIN-141",
   priority: "medium",
   status: "in_progress",
+  subIssueCount: 2,
   title: "Publicar a versão 1.7.0",
 } as const
 
@@ -87,7 +121,7 @@ const update: IssueReleaseDecision = {
 
 function renderRow(
   locale: "en" | "pt-BR",
-  release: IssueReleaseSummaryData,
+  release?: IssueReleaseSummaryData,
 ): string {
   return renderToStaticMarkup(
     <I18nProvider locale={locale}>
@@ -111,7 +145,7 @@ test("os cinco estados aparecem em release-pr com data-state, e a URL só existe
 
   const awaiting = renderRow("pt-BR", {
     decisions: [],
-    github: linkFixture({ quality: "awaiting" }),
+    github: rowFixture({ quality: "awaiting" }),
   })
   expect(awaiting).toContain('data-state="awaiting"')
   // Parity with the card: an awaiting link is authorized and opens the PR.
@@ -120,7 +154,7 @@ test("os cinco estados aparecem em release-pr com data-state, e a URL só existe
 
   const fresh = renderRow("pt-BR", {
     decisions: [],
-    github: linkFixture({ quality: "fresh" }),
+    github: rowFixture({ quality: "fresh" }),
   })
   expect(fresh).toContain('data-state="fresh"')
   expect(fresh).toContain('target="_blank"')
@@ -128,7 +162,7 @@ test("os cinco estados aparecem em release-pr com data-state, e a URL só existe
 
   const stale = renderRow("pt-BR", {
     decisions: [],
-    github: linkFixture({ checkState: "failed", quality: "stale" }),
+    github: rowFixture({ checkState: "failed", quality: "stale" }),
   })
   expect(stale).toContain('data-state="stale"')
   expect(stale).toContain("Verificações com falha")
@@ -136,45 +170,53 @@ test("os cinco estados aparecem em release-pr com data-state, e a URL só existe
 
   const unavailable = renderRow("pt-BR", {
     decisions: [],
-    github: { availability: "unavailable", linkId: "lk-7" },
+    github: { availability: "unavailable" },
   })
   expect(unavailable).toContain('data-state="unavailable"')
   expect(unavailable).toContain("Vínculo indisponível")
   expect(unavailable).not.toContain("github.com")
-  // `linkId` is presentation-invisible: the row cannot use it anyway.
-  expect(unavailable).not.toContain("lk-7")
+  // The transport itself carries no identity for the hidden row (the card's
+  // `linkId` never crosses the mapper — pinned in the next test).
 })
 
-test("linkId, SHA e timestamp não vazam; a regra de qualidade sem campo é a do painel", () => {
-  // Invariant (negative): the fixture carries headSha/id/linkId/lastReadAt
-  // and none may reach the markup; (control) the same fixture renders the
-  // PR number. Without the server `quality`, the absence of `lastReadAt`
-  // waits and its presence reads fresh — never a timestamp estimate.
+test("o transporte da lista fixa as chaves: id, SHA e datas do cartão não cruzam", () => {
+  // Invariant (F1, negative): the card projection carries headSha/id/
+  // lastReadAt/nextReadAt and none may reach the list DTO — the mapper
+  // answers the six allowed keys exactly, so any spread of the card (or a
+  // new card field flowing through) breaks the equality or the key list.
+  const projected = releaseGithubView(cardFixture())
+  expect(projected).toEqual({
+    availability: "available",
+    canonicalUrl: "https://github.com/zommehq/cinzel/pull/42",
+    checkState: "succeeded",
+    prNumber: 42,
+    prState: "open",
+    quality: "fresh",
+  })
+  expect(Object.keys(projected ?? {}).sort()).toEqual([
+    "availability",
+    "canonicalUrl",
+    "checkState",
+    "prNumber",
+    "prState",
+    "quality",
+  ])
+  // The hidden row keeps no identity on the transport either, and no link
+  // projects to null.
+  expect(
+    releaseGithubView({ availability: "unavailable", linkId: "lk-7" }),
+  ).toEqual({ availability: "unavailable" })
+  expect(releaseGithubView(null)).toBeNull()
+  // Control: the DTO still renders the PR number, and none of the card
+  // fields the row never received shows up in the markup.
   const markup = renderRow("pt-BR", {
     decisions: [],
-    github: linkFixture(),
+    github: releaseGithubView(cardFixture()),
   })
   expect(markup).toContain("#42")
   expect(markup).not.toContain("abc1234deaffbbcc")
   expect(markup).not.toContain("link-1")
   expect(markup).not.toContain("2026-12-03T00")
-
-  const { quality: _q, ...noQuality } = linkFixture()
-  const freshFallback = renderRow("pt-BR", {
-    decisions: [],
-    github: noQuality as GithubPrLinkView,
-  })
-  expect(freshFallback).toContain('data-state="fresh"')
-  const { lastReadAt: _r, quality: _q2, ...awaitingFallback } = linkFixture()
-  expect(
-    renderRow("pt-BR", {
-      decisions: [],
-      github: {
-        ...(awaitingFallback as GithubPrLinkView),
-        lastReadAt: null,
-      },
-    }),
-  ).toContain('data-state="awaiting"')
 })
 
 test("estados de CI distintos, inclusive unknown e none, sem afirmar sucesso", () => {
@@ -190,9 +232,7 @@ test("estados de CI distintos, inclusive unknown e none, sem afirmar sucesso", (
   for (const [state, label] of Object.entries(ciLabels)) {
     const markup = renderRow("pt-BR", {
       decisions: [],
-      github: linkFixture({
-        checkState: state as GithubPrLinkView["checkState"],
-      }),
+      github: rowFixture({ checkState: state as GithubCiState }),
     })
     expect(markup).toContain(label)
     if (state !== "succeeded")
@@ -217,12 +257,19 @@ test("decisões: um gatilho com contagem, um link por destino na rota do Inbox; 
   expect(zero).not.toContain('data-testid="release-decisions"')
   // The main issue link survives the cluster.
   expect(zero).toContain('data-route="/issues/$issueId"')
+  // Condensação abaixo de sm só quando o release existe (o release nulo
+  // conta como presente: o cluster é o dono do lado direito da linha);
+  // sem release a trilha não ganha a classe. Prova de comportamento em
+  // 390px no half do navegador.
+  expect(two).toContain("max-sm:hidden")
+  expect(zero).toContain("max-sm:hidden")
+  expect(renderRow("pt-BR")).not.toContain("max-sm:hidden")
 })
 
 test("en: os rótulos novos e reaproveitados saem traduzidos", () => {
   const markup = renderRow("en", {
     decisions: [draft],
-    github: { availability: "unavailable", linkId: "lk-7" },
+    github: { availability: "unavailable" },
   })
   expect(markup).toContain("Link unavailable")
   expect(markup).toContain('aria-label="1 decisions to open"')
@@ -234,9 +281,51 @@ test("en: os rótulos novos e reaproveitados saem traduzidos", () => {
 // Behavior in a real browser (esbuild IIFE + Chromium). `@tanstack/react-router`
 // and `~icons/*` are in-bundle shims: the Link shim renders the route and
 // params it was handed (navigation recorded), the icon stub is a 16px svg.
-// The page ships a CSS mirror of the utilities that take part in the
-// visibility proof, with the md rules after `.hidden` as Tailwind orders them.
+// The stylesheet is the real product Tailwind output: the same `@tailwindcss/
+// node` compiler and oxide scanner the Vite plugin drives, fed with the row's
+// own sources. The emitted order of `.hidden` against `.inline-flex` is part
+// of what the F2 proof stands on, so no hand-written mirror may stand in.
 // ─────────────────────────────────────────────────────────────────────
+
+/** The sources whose classes the visibility proof may depend on. */
+const PROOF_SOURCES = [
+  "src/components/app/icon-button.tsx",
+  "src/components/app/issue-row-release.tsx",
+  "src/components/app/issue-row.tsx",
+  "src/components/ui/button.tsx",
+  "src/components/ui/popover.tsx",
+  "src/components/ui/tooltip.tsx",
+]
+
+/**
+ * Compile the row's utilities with the product's Tailwind engine. The entry
+ * is the bare framework stylesheet — the utilities and their emission order
+ * are the product's; the theme CSS variables only affect color, which no
+ * assertion here reads. Candidates are every word-shaped token of the row's
+ * own sources: the compiler keeps the ones that are utilities and drops the
+ * rest, so a class added to a source ships without the list drifting.
+ */
+async function productTailwindCss(): Promise<string> {
+  const require = createRequire(import.meta.url)
+  const entry = require.resolve("tailwindcss/index.css")
+  const [css, ...sources] = await Promise.all([
+    readFile(entry, "utf8"),
+    ...PROOF_SOURCES.map((rel) => readFile(join(process.cwd(), rel), "utf8")),
+  ])
+  const candidates = [
+    ...new Set(
+      sources
+        .join("\n")
+        .split(/[^A-Za-z0-9!/:.[\]%#()-]+/)
+        .filter((token) => /[a-z]/.test(token)),
+    ),
+  ]
+  const compiler = await compile(css, {
+    base: process.cwd(),
+    onDependency: () => {},
+  })
+  return compiler.build(candidates)
+}
 
 interface MountOptions {
   decisions?: IssueReleaseDecision[]
@@ -328,16 +417,12 @@ beforeAll(async () => {
         }
 
         window.__linkFixture = function (overrides) {
-          const read = new Date("2026-12-03T00:00:00Z")
+          // The list transport: the six allowed fields only (F1).
           return Object.assign(
             {
               availability: "available",
               canonicalUrl: "https://github.com/zommehq/cinzel/pull/42",
               checkState: "succeeded",
-              headSha: "abc1234deaffbbcc",
-              id: "link-1",
-              lastReadAt: read,
-              nextReadAt: read,
               prNumber: 42,
               prState: "open",
               quality: "fresh",
@@ -350,11 +435,14 @@ beforeAll(async () => {
         window.__mountRow = function (options) {
           if (!root) root = createRoot(document.getElementById("root"))
           const issue = {
-            assigneeName: null,
+            assigneeName: "Ana Beltrão",
+            createdAt: "2026-12-01T10:00:00Z",
+            dueDate: "2026-12-30",
             id: "iss-1",
             key: "CIN-141",
             priority: "medium",
             status: "in_progress",
+            subIssueCount: 2,
             title: "Publicar a versão 1.7.0",
           }
           const release =
@@ -384,32 +472,19 @@ beforeAll(async () => {
     write: false,
   })
   rowScript = bundle.outputFiles[0]?.text ?? ""
+  harnessCss = await productTailwindCss()
+  // F2 stands on the emission order of the real engine: `.hidden` comes
+  // before `.inline-flex`, so a base display utility on the anchor would
+  // beat the hiding rule below `md` (the regression this file pins).
+  expect(harnessCss.indexOf(".hidden")).toBeLessThan(
+    harnessCss.indexOf(".inline-flex"),
+  )
+  expect(harnessCss).toContain(".md\\:inline-flex")
+  expect(harnessCss).toContain(".md\\:hidden")
 })
 
-/** The visibility-relevant utilities, in the order Tailwind emits them. */
-const harnessCss = `
-  * { box-sizing: border-box; }
-  body { margin: 0; }
-  .contents { display: contents; }
-  .flex { display: flex; }
-  .inline-flex { display: inline-flex; }
-  .items-center { align-items: center; }
-  .gap-1 { gap: 4px; }
-  .gap-1\\.5 { gap: 6px; }
-  .h-7 { height: 28px; }
-  .min-w-0 { min-width: 0px; }
-  .size-4 { width: 16px; height: 16px; }
-  .size-7 { width: 28px; height: 28px; }
-  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-  .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .text-xs\\/relaxed { font-size: 12px; line-height: 1.625; }
-  .hidden { display: none; }
-  @media (min-width: 768px) {
-    .md\\:hidden { display: none; }
-    .md\\:inline { display: inline; }
-    .md\\:inline-flex { display: inline-flex; }
-  }
-`
+/** The product-compiled stylesheet the browser page is given. */
+let harnessCss = ""
 
 async function withRow(
   options: MountOptions & { viewport?: { height: number; width: number } },
@@ -449,10 +524,6 @@ test("desktop: o resumo é âncora do PR e o gatilho abre cada destino pela rota
         availability: "available",
         canonicalUrl: "https://github.com/zommehq/cinzel/pull/42",
         checkState: "failed",
-        headSha: "abc1234deaffbbcc",
-        id: "link-1",
-        lastReadAt: "2026-12-03T00:00:00Z",
-        nextReadAt: "2026-12-03T00:00:00Z",
         prNumber: 42,
         prState: "open",
         quality: "fresh",
@@ -510,10 +581,6 @@ test("390px: o resumo condensado abre a leitura completa e o link do PR; foco po
         availability: "available",
         canonicalUrl: "https://github.com/zommehq/cinzel/pull/42",
         checkState: "failed",
-        headSha: "abc1234deaffbbcc",
-        id: "link-1",
-        lastReadAt: "2026-12-03T00:00:00Z",
-        nextReadAt: "2026-12-03T00:00:00Z",
         prNumber: 42,
         prState: "open",
         quality: "stale",
@@ -537,6 +604,44 @@ test("390px: o resumo condensado abre a leitura completa e o link do PR; foco po
       expect(box).not.toBeNull()
       expect(box?.height).toBeGreaterThanOrEqual(28)
       expect(box?.width).toBeGreaterThanOrEqual(28)
+      // The amendment's layout proof: with a release the secondary trail
+      // (labels, due, assignee, created) retires below `sm`, so every
+      // control keeps its own width, overlaps nothing and stays on the line.
+      expect(await page.locator('[data-slot="issue-meta"]').isVisible()).toBe(
+        false,
+      )
+      const rowBox = await page.locator('[data-slot="issue-row"]').boundingBox()
+      if (!rowBox) throw new Error("The issue row has no layout box")
+      const boxes = (
+        await Promise.all(
+          [
+            page.locator('a[data-route="/issues/$issueId"]'),
+            trigger,
+            page.getByTestId("release-decisions"),
+          ].map(async (locator) => locator.boundingBox()),
+        )
+      ).filter((candidate) => candidate !== null)
+      expect(boxes).toHaveLength(3)
+      for (const candidate of boxes) {
+        expect(candidate.x).toBeGreaterThanOrEqual(rowBox.x - 0.5)
+        expect(candidate.x + candidate.width).toBeLessThanOrEqual(
+          rowBox.x + rowBox.width + 0.5,
+        )
+      }
+      // No overlap: ordered by x, each control ends where the next starts.
+      const ordered = boxes.sort((left, right) => left.x - right.x)
+      for (let index = 1; index < ordered.length; index += 1) {
+        expect(ordered[index].x).toBeGreaterThanOrEqual(
+          ordered[index - 1].x + ordered[index - 1].width,
+        )
+      }
+      // The number-carrying controls own their width: the PR trigger holds
+      // icon + number + chevron, the decision button its 28px box.
+      expect(box?.width).toBeGreaterThanOrEqual(40)
+      const decisionsBox = await page
+        .getByTestId("release-decisions")
+        .boundingBox()
+      expect(decisionsBox?.width).toBeGreaterThanOrEqual(28)
       // Keyboard: Enter opens, Escape returns focus to the trigger.
       await trigger.focus()
       await page.keyboard.press("Enter")
@@ -580,10 +685,6 @@ test("a nova prop substitui a antiga; sem ações o popover se retira e o foco s
         availability: "available",
         canonicalUrl: "https://github.com/zommehq/cinzel/pull/42",
         checkState: "succeeded",
-        headSha: "abc1234deaffbbcc",
-        id: "link-1",
-        lastReadAt: "2026-12-03T00:00:00Z",
-        nextReadAt: "2026-12-03T00:00:00Z",
         prNumber: 42,
         prState: "open",
         quality: "fresh",

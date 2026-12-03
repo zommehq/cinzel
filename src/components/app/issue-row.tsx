@@ -510,7 +510,13 @@ function MoreLabelsChip({
  * the title. The cluster may shrink; the due date, the avatar and the
  * created date do not, and the title is the only truncated text.
  */
-function IssueRowTrail({ issue }: { issue: IssueRowModel }) {
+function IssueRowTrail({
+  className,
+  issue,
+}: {
+  className?: string
+  issue: IssueRowModel
+}) {
   const { t, formatDateTime, formatNumber } = useI18n()
   // "Today" is the browser's: until hydration the due date keeps a neutral
   // tone, or the server's day would stick (React keeps a mismatched class).
@@ -543,7 +549,10 @@ function IssueRowTrail({ issue }: { issue: IssueRowModel }) {
     : ""
   const third = labels[2]
   return (
-    <div className="flex min-w-0 items-center gap-1.5" data-slot="issue-meta">
+    <div
+      className={cn("flex min-w-0 items-center gap-1.5", className)}
+      data-slot="issue-meta"
+    >
       <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
         {blocked > 0 ? <BlockedMark count={blocked} /> : null}
         {labels.length > 0 ? (
@@ -671,7 +680,14 @@ function RowLayout(props: IssueItemProps) {
         <span className="min-w-0 truncate">{issue.title}</span>
       </Link>
       {props.release ? <IssueReleaseSummary release={props.release} /> : null}
-      <IssueRowTrail issue={issue} />
+      {/* The release cluster owns the right side below `sm`: with it
+          present the secondary metadata (labels, assignee, created and due
+          dates) retires at phone widths, so the PR and decision controls
+          keep their own width and nothing leaves the line. */}
+      <IssueRowTrail
+        className={props.release ? "max-sm:hidden" : undefined}
+        issue={issue}
+      />
     </div>
   )
 }

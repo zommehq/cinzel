@@ -16,11 +16,8 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
+import type { IssueReleaseGithubView } from "@/lib/github-pr"
 import { useI18n } from "@/lib/i18n/context"
-import type {
-  GithubPrLinkView,
-  GithubPrProjection,
-} from "@/server/commands/github-pr"
 import AlertTriangleIcon from "~icons/tabler/alert-triangle"
 import ChecklistIcon from "~icons/tabler/checklist"
 import ChevronDownIcon from "~icons/tabler/chevron-down"
@@ -36,19 +33,24 @@ export interface IssueReleaseDecision {
   targetId: string
 }
 
-/** What the consumer delivers for one issue: the PR projection and the decisions. */
+/**
+ * What the consumer delivers for one issue: the PR projection and the
+ * decisions. `github` is the list transport (F1): `null`, the identity-less
+ * `unavailable` form, or the six presentation fields — the domain's derived
+ * `quality` included, so the row never estimates freshness from timestamps.
+ */
 export interface IssueReleaseSummaryData {
   decisions: readonly IssueReleaseDecision[]
-  github: GithubPrProjection
+  github: IssueReleaseGithubView
 }
 
 /**
- * The five presentation states. The mapping is the panel's (CIN-139): the
- * server's `quality` decides on a live link; without one, the absence of
- * `lastReadAt` waits and its presence reads fresh — never a timestamp
- * estimate. `none` and `unavailable` reveal nothing of the row and open no
- * URL; every available link — `awaiting` included — carries the authorized
- * canonical URL and opens the PR.
+ * The five presentation states. On a live link the server's `quality` (the
+ * panel's own derivation, CIN-139) decides — the list transport always
+ * carries it, so no timestamp is ever estimated here. `none` and
+ * `unavailable` reveal nothing of the row and open no URL; every available
+ * link — `awaiting` included — carries the authorized canonical URL and
+ * opens the PR.
  */
 export type IssueReleasePrState =
   | "awaiting"
@@ -58,18 +60,11 @@ export type IssueReleasePrState =
   | "unavailable"
 
 export function releasePrState(
-  github: GithubPrProjection,
+  github: IssueReleaseGithubView,
 ): IssueReleasePrState {
   if (github === null) return "none"
   if (github.availability === "unavailable") return "unavailable"
-  const quality = (
-    github as GithubPrLinkView & {
-      quality?: "awaiting" | "fresh" | "stale"
-    }
-  ).quality
-  if (quality === "awaiting") return "awaiting"
-  if (quality === "fresh" || quality === "stale") return quality
-  return github.lastReadAt === null ? "awaiting" : "fresh"
+  return github.quality
 }
 
 /** The decision links carry the Inbox routes verbatim (pending-decision-row). */
@@ -131,7 +126,11 @@ const decisionItemClass =
  * state. The states with no authorized URL (`none`, `unavailable`) render
  * text only. Decisions, when any, open through one trigger and one link per
  * destination; zero decisions render no control. State shows by icon and
- * text, never by color alone.
+ * text, never by color alone. Both narrow-width controls carry their own
+ * width (`shrink-0`): one shows the PR number and one the decision count,
+ * and neither may collapse into its neighbor when the row runs out of room
+ * (below `sm` with a release the row itself retires the secondary trail —
+ * see `issue-row`).
  */
 export function IssueReleaseSummary({
   release,
@@ -183,8 +182,12 @@ export function IssueReleaseSummary({
     >
       {link ? (
         <span className="contents" data-state={state} data-testid="release-pr">
+          {/* F2: `hidden md:inline-flex` alone owns the anchor's display —
+              a base `inline-flex` would collide with `.hidden` in the order
+              Tailwind emits them and leave two reachable PR controls at
+              phone widths. */}
           <a
-            className={`inline-flex h-7 ${prChipClass} hidden md:inline-flex hover:underline`}
+            className={`h-7 ${prChipClass} hidden md:inline-flex hover:underline`}
             href={link.canonicalUrl}
             rel="noopener noreferrer"
             target="_blank"
@@ -199,7 +202,7 @@ export function IssueReleaseSummary({
                   aria-label={t("issueRelease.detailsAria", {
                     number: formatNumber(link.prNumber),
                   })}
-                  className={`md:hidden ${prChipClass}`}
+                  className={`md:hidden shrink-0 ${prChipClass}`}
                   variant="ghost"
                 />
               }
@@ -262,6 +265,7 @@ export function IssueReleaseSummary({
         <Popover>
           <IconButton
             asPopoverTrigger
+            className="shrink-0"
             data-testid="release-decisions"
             label={countLabel}
             side="bottom"

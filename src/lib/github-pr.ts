@@ -4,6 +4,11 @@
 // sent to a fetch. The original user input never travels further than the
 // parser.
 
+import type {
+  GithubPrCacheQuality,
+  GithubPrProjection,
+} from "@/server/commands/github-pr"
+
 /**
  * The stable PR lifecycle states Cinzel mirrors. Anything else the provider
  * reports collapses into `githubPrStateUnknownReason`-free staleness on the
@@ -140,4 +145,47 @@ export function parseGithubPrUrl(input: string): GithubPrRef | null {
   const canonicalUrl = `https://github.com/${owner}/${repo}/pull/${number}`
   if (canonicalUrl.length > githubPrCanonicalUrlMax) return null
   return { number, owner, repo, url: canonicalUrl }
+}
+
+/**
+ * The list transport for one PR row (CIN-141 F1): what an issue row in a
+ * saved view renders, nothing else. An available link carries exactly the
+ * six presentation fields; the opaque occurrence id, the head SHA and the
+ * read timestamps stay on the card — the row has no action that needs them,
+ * and the hydrating HTML of a team view must not leak them. The
+ * unavailable form carries no identity at all, mirroring the card's rule
+ * that nothing of the hidden row is revealed.
+ */
+export type IssueReleaseGithubView =
+  | {
+      availability: "available"
+      canonicalUrl: string
+      checkState: GithubCiState | null
+      prNumber: number
+      prState: GithubPrState | null
+      quality: GithubPrCacheQuality
+    }
+  | { availability: "unavailable" }
+  | null
+
+/**
+ * The card projection as the list may carry it (the DTO above, by case).
+ * Built with explicit properties, never a spread of the card projection:
+ * a field added to the card does not reach the list by default.
+ */
+export function releaseGithubView(
+  projection: GithubPrProjection,
+): IssueReleaseGithubView {
+  if (projection === null) return null
+  if (projection.availability === "unavailable") {
+    return { availability: "unavailable" }
+  }
+  return {
+    availability: "available",
+    canonicalUrl: projection.canonicalUrl,
+    checkState: projection.checkState,
+    prNumber: projection.prNumber,
+    prState: projection.prState,
+    quality: projection.quality,
+  }
 }

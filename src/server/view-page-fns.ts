@@ -1,10 +1,8 @@
 import { createServerFn } from "@tanstack/react-start"
 import { z } from "zod"
+import { type IssueReleaseGithubView, releaseGithubView } from "@/lib/github-pr"
 import { issueQuerySchema } from "@/lib/issue-query"
-import {
-  type GithubPrProjection,
-  loadGithubPrLinksBatch,
-} from "@/server/commands/github-pr"
+import { loadGithubPrLinksBatch } from "@/server/commands/github-pr"
 import { listIssues } from "@/server/commands/issue"
 import {
   type IssuePendingDecision,
@@ -18,7 +16,7 @@ import { requireWorkspaceMember } from "@/server/session"
 
 type ReleaseRow = {
   decisions: Omit<IssuePendingDecision, "issueId">[]
-  github: GithubPrProjection
+  github: IssueReleaseGithubView
 }
 
 export const getViewPageFn = createServerFn({ method: "GET" })
@@ -50,7 +48,7 @@ export const getViewPageFn = createServerFn({ method: "GET" })
     const release = new Map<string, ReleaseRow>(
       links.map(({ issueId, projection }) => [
         issueId,
-        { decisions: [], github: projection },
+        { decisions: [], github: releaseGithubView(projection) },
       ]),
     )
     for (const { issueId, ...decision } of decisions) {
