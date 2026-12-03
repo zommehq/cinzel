@@ -13,7 +13,12 @@ import {
   telegramDelivery,
   workspaceMembership,
 } from "@/server/db/schema"
-import { createMemoryDb, seedMember, seedOwner } from "@/server/test/memory-db"
+import {
+  beforeFirstBatch,
+  createMemoryDb,
+  seedMember,
+  seedOwner,
+} from "@/server/test/memory-db"
 import type { WorkspaceActor } from "./actor"
 import { proposeDraft, rejectDraft } from "./agent-draft"
 import { startAgentRun } from "./agent-run"
@@ -46,6 +51,7 @@ import {
 } from "./team-workspace-move"
 import {
   confirmTelegramConnection,
+  disconnectTelegramConnection,
   startTelegramConnection,
 } from "./telegram-connection"
 import { telegramDecisionSuspended } from "./telegram-delivery"
@@ -539,8 +545,11 @@ describe("emitOverdueUpdateReminders", () => {
       targetType: "project",
       workspaceId: owner.workspaceId,
     })
+    // `queue` is the internal Telegram eligibility marker (CIN-140): null
+    // here, the lead never took the channel into; never publicly projected.
     expect(JSON.parse(events[0]?.payload ?? "{}")).toEqual({
       cycleKey: String(ago(9).getTime()),
+      queue: null,
       recipientUserId: owner.userId,
     })
 
@@ -702,11 +711,13 @@ describe("emitOverdueUpdateReminders", () => {
   })
 
   test("an occurrence refused by the queue cap keeps one event and gets its row when a slot opens", async () => {
-    // F1 durable admission: with the link's parked quota full, the pass
-    // writes the event (and the inbox row) but no queue row; the next
-    // pass re-offers the Telegram admission against the SAME event — no
-    // second event, no second notice, one row, no duplicate — and once the
-    // row exists the occurrence stops being a candidate.
+    // F1 durable admission: with the link at its total ceiling (twice the
+    // per-kind cap, parks included — the actionable quota itself is wide
+    // open here), the pass writes the event (and the inbox row) but no
+    // queue row; the next pass re-offers the Telegram admission against
+    // the SAME event — no second event, no second notice, one row, no
+    // duplicate — and once the row exists the occurrence stops being a
+    // candidate.
     const db = createMemoryDb()
     const owner = await seedOwner(db)
     await seedOverdueProject(db, owner, "Refused once", owner.userId, ago(9))
@@ -728,9 +739,10 @@ describe("emitOverdueUpdateReminders", () => {
       .select({ authVersion: telegramConnection.authVersion })
       .from(telegramConnection)
       .where(eq(telegramConnection.id, confirmed.connectionId))
-    // A parked wall fills the link's parked quota exactly.
+    // A parked wall at the total ceiling: parks alone close the total
+    // without holding the actionable quota.
     const wall = Array.from(
-      { length: telegramPendingCap },
+      { length: telegramPendingCap * 2 },
       (_, index) => `requeue-wall-${index}`,
     )
     await db.insert(activityEvent).values(
@@ -797,8 +809,542 @@ describe("emitOverdueUpdateReminders", () => {
       examined: 0,
     })
     expect(await queuedRows()).toBe(1)
+    // The announce was channel-eligible, so the event was born with the
+    // owed marker pointing at that authorization generation (F1).
+    const [marked] = await eventsOfType(db, "project.update_overdue")
+    expect(JSON.parse(marked?.payload ?? "{}")).toMatchObject({
+      queue: { authVersion: linkRow?.authVersion },
+    })
+  })
+
+  test("an occurrence announced while the channel is off never returns to Telegram", async () => {
+    // Eligibility is an announce-time fact, not a standing offer: the
+    // lead linked but never took the category in, so the event carries no
+    // marker; switching the preference on later must not resurrect the
+    // reminder (the occurrence was never owed to the channel).
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    await seedOverdueProject(db, owner, "Off at announce", owner.userId, ago(9))
+    const { code } = await startTelegramConnection(db, owner.actor, {
+      now: NOW,
+    })
+    await confirmTelegramConnection(db, {
+      authSecret,
+      chatId: "6123456789",
+      code,
+      now: NOW,
+    })
+
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 1,
+      examined: 1,
+    })
+    const events = await eventsOfType(db, "project.update_overdue")
+    expect(JSON.parse(events[0]?.payload ?? "{}").queue).toBeNull()
+    expect(await rowsOf(db, events[0]?.id as string)).toBe(0)
+
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 0,
+    })
+    expect(await rowsOf(db, events[0]?.id as string)).toBe(0)
+    expect(await eventsOfType(db, "project.update_overdue")).toHaveLength(1)
+  })
+
+  test("a rotated authorization never inherits the owed reminder", async () => {
+    // The debt is to the generation it was owed to: a re-confirmation (the
+    // same chat, a new authVersion) is a new authorization, and the owed
+    // re-offer must stop even with a free slot waiting.
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    await seedOverdueProject(db, owner, "Rotated link", owner.userId, ago(9))
+    const { confirmed, linkRow } = await linkTelegram(db, owner)
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    await fillParkedQuota(
+      db,
+      owner,
+      confirmed.connectionId,
+      linkRow,
+      "rotate-wall",
+    )
+
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 1,
+      examined: 1,
+    })
+    const [event] = await eventsOfType(db, "project.update_overdue")
+    const eventId = event?.id as string
+    expect(JSON.parse(event?.payload ?? "{}")).toMatchObject({
+      queue: { authVersion: linkRow.authVersion },
+    })
+    expect(await rowsOf(db, eventId)).toBe(0)
+
+    // A slot opens, then the authorization rotates (re-confirmation).
+    await closeParked(db, "rotate-wall-0")
+    const again = await startTelegramConnection(db, owner.actor, { now: NOW })
+    await confirmTelegramConnection(db, {
+      authSecret,
+      chatId: "6123456789",
+      code: again.code,
+      now: NOW,
+    })
+    const [after] = await db
+      .select({ authVersion: telegramConnection.authVersion })
+      .from(telegramConnection)
+      .where(eq(telegramConnection.id, confirmed.connectionId))
+    expect(after?.authVersion).not.toBe(linkRow.authVersion)
+
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 0,
+    })
+    expect(await rowsOf(db, eventId)).toBe(0)
+  })
+
+  test("an opt-out stops the re-offer and taking the category back in resumes it", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    await seedOverdueProject(db, owner, "Opt-out gap", owner.userId, ago(9))
+    const { confirmed, linkRow } = await linkTelegram(db, owner)
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    await fillParkedQuota(
+      db,
+      owner,
+      confirmed.connectionId,
+      linkRow,
+      "optout-wall",
+    )
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 1,
+      examined: 1,
+    })
+    const [event] = await eventsOfType(db, "project.update_overdue")
+    const eventId = event?.id as string
+    await closeParked(db, "optout-wall-0")
+
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: false,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 0,
+    })
+    expect(await rowsOf(db, eventId)).toBe(0)
+
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 1,
+    })
+    expect(await rowsOf(db, eventId)).toBe(1)
+  })
+
+  test("a superseded cycle retires the owed reminder inside the insert", async () => {
+    // The re-offer re-checks cycle and lead on a fresh project row inside
+    // the queue insert itself: an update landing between the candidate
+    // read and the fan-out batch (the project's race seam slips it there)
+    // retires the debt exactly as it retires the first pass.
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const projectId = (
+      await seedOverdueProject(
+        db,
+        owner,
+        "Moved mid-pass",
+        owner.userId,
+        ago(9),
+      )
+    ).id
+    const { confirmed, linkRow } = await linkTelegram(db, owner)
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    await fillParkedQuota(
+      db,
+      owner,
+      confirmed.connectionId,
+      linkRow,
+      "move-wall",
+    )
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 1,
+      examined: 1,
+    })
+    const [event] = await eventsOfType(db, "project.update_overdue")
+    const eventId = event?.id as string
+    await closeParked(db, "move-wall-0")
+
+    const raced = beforeFirstBatch(db, async () => {
+      await db
+        .update(project)
+        .set({ lastUpdateAt: NOW })
+        .where(eq(project.id, projectId))
+    })
+    expect(await emitOverdueUpdateReminders(raced, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 1,
+    })
+    expect(await rowsOf(db, eventId)).toBe(0)
+  })
+
+  test("a rotated authorization between the read and the insert never queues onto the new link", async () => {
+    // Same seam, other arm: the candidate read sees the owed marker on the
+    // current generation, then the link is disconnected and re-confirmed
+    // (a new authorization with a new generation) before the fan-out
+    // batch. The insert re-checks the generation against the live link,
+    // so the old occurrence is never enqueued for the new one.
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    await seedOverdueProject(
+      db,
+      owner,
+      "Rotated mid-pass",
+      owner.userId,
+      ago(9),
+    )
+    const { confirmed, linkRow } = await linkTelegram(db, owner)
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    await fillParkedQuota(
+      db,
+      owner,
+      confirmed.connectionId,
+      linkRow,
+      "gen-wall",
+    )
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 1,
+      examined: 1,
+    })
+    const [event] = await eventsOfType(db, "project.update_overdue")
+    const eventId = event?.id as string
+    await closeParked(db, "gen-wall-0")
+
+    const raced = beforeFirstBatch(db, async () => {
+      await disconnectTelegramConnection(db, owner.actor)
+      const again = await startTelegramConnection(db, owner.actor, { now: NOW })
+      await confirmTelegramConnection(db, {
+        authSecret,
+        chatId: "6123456789",
+        code: again.code,
+        now: NOW,
+      })
+    })
+    expect(await emitOverdueUpdateReminders(raced, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 1,
+    })
+    expect(await rowsOf(db, eventId)).toBe(0)
+    // The new authorization stands, un-inherited: a fresh link, a fresh
+    // generation, no queue row anywhere for the old event.
+    const [after] = await db
+      .select({
+        authVersion: telegramConnection.authVersion,
+        connectionId: telegramConnection.id,
+      })
+      .from(telegramConnection)
+      .where(eq(telegramConnection.userId, owner.userId))
+    expect(after?.connectionId).not.toBe(confirmed.connectionId)
+    expect(after?.authVersion).not.toBe(linkRow.authVersion)
+  })
+
+  test("a wall of owed reminders without a free slot does not starve a newer project", async () => {
+    // The candidate set must leave room: 50 announced-and-refused
+    // occurrences (the oldest, one per project) fill the batch bound on
+    // the first pass; while no quota slot is open they are not candidates
+    // at all, so the next pass examines the newer project another lead is
+    // waiting on instead of re-fanning refusals.
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const peer = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    const { confirmed, linkRow } = await linkTelegram(db, owner)
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    await fillParkedQuota(
+      db,
+      owner,
+      confirmed.connectionId,
+      linkRow,
+      "starve-wall",
+    )
+    for (let index = 0; index < pendingDecisionsBatchMax; index += 1) {
+      await seedOverdueProject(
+        db,
+        owner,
+        `Starved ${index}`,
+        owner.userId,
+        ago(30 - index / 10),
+      )
+    }
+    const newer = (
+      await seedOverdueProject(db, owner, "Newer lead", peer.userId, ago(8))
+    ).id
+
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: pendingDecisionsBatchMax,
+      examined: pendingDecisionsBatchMax,
+    })
+    // The wall stays full: none of the fifty got a row.
+    expect(await rowsOfType(db, owner.userId)).toBe(0)
+
+    // The owed fifty leave the candidate set (no slot), so the newer
+    // project is examined and announced on the very next pass.
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 1,
+      examined: 1,
+    })
+    expect(
+      await eventsForTarget(db, "project.update_overdue", newer),
+    ).toHaveLength(1)
+
+    // One parked row leaves the queue: exactly one total-ceiling slot is
+    // free, so exactly one owed row comes back (the actionable quota was
+    // never the wall), and the batch bound still holds the pass.
+    await closeParked(db, "starve-wall-0")
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: pendingDecisionsBatchMax,
+    })
+    expect(await rowsOfType(db, owner.userId)).toBe(1)
+  })
+
+  test("a full actionable quota starves the pre-selection the same way, below the total ceiling", async () => {
+    // Mirror wall: rows the due scan can act on, at the per-kind cap and
+    // no parks — the total sits under the ceiling, yet the actionable
+    // quota alone refuses admissions, so the owed fifty must still leave
+    // the candidate window (the pre-selection must not disagree with the
+    // fan-out about what a slot is).
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const peer = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    const { confirmed, linkRow } = await linkTelegram(db, owner)
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    await fillActionableQuota(db, owner, confirmed.connectionId, linkRow)
+    for (let index = 0; index < pendingDecisionsBatchMax; index += 1) {
+      await seedOverdueProject(
+        db,
+        owner,
+        `Act-starved ${index}`,
+        owner.userId,
+        ago(30 - index / 10),
+      )
+    }
+    const newer = (
+      await seedOverdueProject(db, owner, "Act newer lead", peer.userId, ago(8))
+    ).id
+
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: pendingDecisionsBatchMax,
+      examined: pendingDecisionsBatchMax,
+    })
+    expect(await rowsOfType(db, owner.userId)).toBe(0)
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 1,
+      examined: 1,
+    })
+    expect(
+      await eventsForTarget(db, "project.update_overdue", newer),
+    ).toHaveLength(1)
   })
 })
+
+/** Links the owner to Telegram (no preference set) and reads the link row. */
+async function linkTelegram(
+  db: ReturnType<typeof createMemoryDb>,
+  owner: { actor: WorkspaceActor; userId: string; workspaceId: string },
+) {
+  const { code } = await startTelegramConnection(db, owner.actor, { now: NOW })
+  const confirmed = await confirmTelegramConnection(db, {
+    authSecret,
+    chatId: "6123456789",
+    code,
+    now: NOW,
+  })
+  const [linkRow] = await db
+    .select({ authVersion: telegramConnection.authVersion })
+    .from(telegramConnection)
+    .where(eq(telegramConnection.id, confirmed.connectionId))
+  return {
+    confirmed,
+    linkRow: { authVersion: linkRow?.authVersion ?? "" },
+  }
+}
+
+/**
+ * Fills the link's TOTAL ceiling (twice the per-kind cap) with `wall-<i>`
+ * parked rows on hand-written events of another category: parks never hold
+ * the actionable quota, so the overdue fan-out below is refused by the
+ * total ceiling alone — the only refusal that opens the durable re-offer.
+ */
+async function fillParkedQuota(
+  db: ReturnType<typeof createMemoryDb>,
+  owner: { userId: string; workspaceId: string },
+  connectionId: string,
+  linkRow: { authVersion: string },
+  prefix = "requeue-wall",
+) {
+  const wall = Array.from(
+    { length: telegramPendingCap * 2 },
+    (_, index) => `${prefix}-${index}`,
+  )
+  await db.insert(activityEvent).values(
+    wall.map((id) => ({
+      createdAt: ago(1),
+      id,
+      issueId: null,
+      payload: "{}",
+      targetId: owner.workspaceId,
+      targetType: "workspace",
+      type: "issue.commented",
+      workspaceId: owner.workspaceId,
+    })),
+  )
+  await db.insert(telegramDelivery).values(
+    wall.map((eventId) => ({
+      authVersion: linkRow.authVersion,
+      connectionId,
+      createdAt: ago(1),
+      eventId,
+      id: generateId(),
+      lastError: telegramDecisionSuspended,
+      nextAttemptAt: NOW,
+      userId: owner.userId,
+      workspaceId: owner.workspaceId,
+    })),
+  )
+}
+
+/**
+ * Fills the link's ACTIONABLE quota (rows the due scan can act on) at the
+ * per-kind cap, with no parks: the total sits at the cap, below the total
+ * ceiling, and only the actionable quota refuses admissions.
+ */
+async function fillActionableQuota(
+  db: ReturnType<typeof createMemoryDb>,
+  owner: { userId: string; workspaceId: string },
+  connectionId: string,
+  linkRow: { authVersion: string },
+  prefix = "act-wall",
+) {
+  const wall = Array.from(
+    { length: telegramPendingCap },
+    (_, index) => `${prefix}-${index}`,
+  )
+  await db.insert(activityEvent).values(
+    wall.map((id) => ({
+      createdAt: ago(1),
+      id,
+      issueId: null,
+      payload: "{}",
+      targetId: owner.workspaceId,
+      targetType: "workspace",
+      type: "issue.commented",
+      workspaceId: owner.workspaceId,
+    })),
+  )
+  await db.insert(telegramDelivery).values(
+    wall.map((eventId) => ({
+      authVersion: linkRow.authVersion,
+      connectionId,
+      createdAt: ago(1),
+      eventId,
+      id: generateId(),
+      lastError: null,
+      nextAttemptAt: NOW,
+      userId: owner.userId,
+      workspaceId: owner.workspaceId,
+    })),
+  )
+}
+
+/** One parked row closes: its quota slot is free again. */
+async function closeParked(
+  db: ReturnType<typeof createMemoryDb>,
+  eventId: string,
+) {
+  await db
+    .update(telegramDelivery)
+    .set({ lastError: "link_ineligible", status: "failed" })
+    .where(eq(telegramDelivery.eventId, eventId))
+}
+
+async function rowsOf(
+  db: ReturnType<typeof createMemoryDb>,
+  eventId: string,
+): Promise<number> {
+  return (
+    await db
+      .select({ id: telegramDelivery.id })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.eventId, eventId))
+  ).length
+}
+
+/** Queue rows this recipient holds for an overdue event of any project. */
+async function rowsOfType(
+  db: ReturnType<typeof createMemoryDb>,
+  userId: string,
+): Promise<number> {
+  return (
+    await db
+      .select({ id: telegramDelivery.id })
+      .from(telegramDelivery)
+      .innerJoin(activityEvent, eq(activityEvent.id, telegramDelivery.eventId))
+      .where(
+        sql`${telegramDelivery.userId} = ${userId} and ${activityEvent.type} = 'project.update_overdue'`,
+      )
+  ).length
+}
+
+async function eventsForTarget(
+  db: ReturnType<typeof createMemoryDb>,
+  type: string,
+  targetId: string,
+) {
+  return db
+    .select({ id: activityEvent.id, payload: activityEvent.payload })
+    .from(activityEvent)
+    .where(
+      sql`${activityEvent.type} = ${type} and ${activityEvent.targetId} = ${targetId}`,
+    )
+}
 
 describe("notices are pointers, not the decision", () => {
   test("reading or discarding the notice leaves the queue item standing", async () => {
@@ -1225,6 +1771,7 @@ describe("overdue reminders on reassignment (CIN-133)", () => {
     expect(events).toHaveLength(3)
     expect(JSON.parse(events[2]?.payload ?? "{}")).toEqual({
       cycleKey: String(ago(8).getTime()),
+      queue: null,
       recipientUserId: peer.userId,
     })
   })

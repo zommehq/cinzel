@@ -2264,7 +2264,7 @@ describe("decision notices through the real resolver (CIN-140)", () => {
   /** The `project.update_overdue` event of one target project. */
   async function overdueEventFor(db: AppDatabase, projectId: string) {
     const rows = await db
-      .select({ id: activityEvent.id })
+      .select({ id: activityEvent.id, payload: activityEvent.payload })
       .from(activityEvent)
       .where(
         and(
@@ -2288,20 +2288,21 @@ describe("decision notices through the real resolver (CIN-140)", () => {
     await interruptProject(db, base, wallProject, "complete", NOW)
     expect((await runDeliver(db, bot, { now: NOW })).suspended).toBe(1)
 
-    // The wall: the same pinned cycle parked once per (link, event), past
-    // the parked quota by one. Hand-written events carry exactly the
-    // payload the cron writes, so the sweep sees them as real suspensions
-    // of the same interrupted project. One row over the cap matters for
-    // the re-admission below: with actionable work back in the queue the
-    // TOTAL pending is over the ceiling, and only the split quotas let
-    // the owed alert in (F1's whole point).
+    // The wall: the same pinned cycle parked once per (link, event),
+    // filling the link's TOTAL ceiling (twice the per-kind cap, parks
+    // included — the actionable quota is wide open under this wall, which
+    // is exactly why the alert owes). Hand-written events carry exactly
+    // the payload the cron writes, so the sweep sees them as real
+    // suspensions of the same interrupted project. The send below matters
+    // for the re-admission: a row leaving `pending` frees one total slot,
+    // and only that lets the owed alert in (F1's whole point).
     const [wallRow] = await db
       .select({ lastUpdateAt: projectTable.lastUpdateAt })
       .from(projectTable)
       .where(eq(projectTable.id, wallProject))
     const wallCycleKey = String(wallRow?.lastUpdateAt?.getTime())
     const wall = Array.from(
-      { length: telegramPendingCap },
+      { length: telegramPendingCap * 2 - 1 },
       (_, index) => `wall-${index}`,
     )
     await db.insert(activityEvent).values(
@@ -2339,11 +2340,11 @@ describe("decision notices through the real resolver (CIN-140)", () => {
           .from(telegramDelivery)
           .where(eq(telegramDelivery.lastError, telegramDecisionSuspended))
       ).length
-    expect(await parkedCount()).toBe(telegramPendingCap + 1)
+    expect(await parkedCount()).toBe(telegramPendingCap * 2)
 
     // A new project past the cadence: the event (and its inbox row)
-    // stands, the queue admits nothing — admission takes only what fits
-    // both quotas, and the parked quota is full.
+    // stands, the queue admits nothing — the actionable quota is wide
+    // open under this wall, the total ceiling is what refuses.
     const owed = (
       await createProject(db, {
         actor: base.owner.actor,
@@ -2417,6 +2418,173 @@ describe("decision notices through the real resolver (CIN-140)", () => {
     })
     expect(quiet).toMatchObject({ outcome: "idle", succeeded: 0 })
     expect(calls.filter((call) => call.text.includes(owedLink))).toHaveLength(1)
+  })
+
+  test("a sent occurrence does not come back on a new authorization after a reconnect", async () => {
+    // Reproduction (real commands end to end): announce, deliver once,
+    // disconnect (the cascade deletes every queue row, sent included),
+    // confirm a fresh link, run the cron on the same cycle. The event
+    // stands and its delivery happened; the new authorization is a new
+    // generation and must not inherit the old occurrence — no second row,
+    // no second send.
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    await queueOverdueNotice(db, base, "Delivered once")
+    const { bot, calls } = makeBot()
+    const sent = await runDeliver(db, bot, { now: NOW })
+    expect(sent.succeeded).toBe(1)
+    const rowsForBruno = async () =>
+      (
+        await db
+          .select({ id: telegramDelivery.id })
+          .from(telegramDelivery)
+          .where(eq(telegramDelivery.userId, base.bruno.userId))
+      ).length
+    expect(await rowsForBruno()).toBe(1)
+
+    await disconnectTelegramConnection(db, base.bruno.actor)
+    const { code } = await startTelegramConnection(db, base.bruno.actor, {
+      now: NOW2,
+    })
+    await confirmTelegramConnection(db, {
+      authSecret,
+      chatId: CHAT_A,
+      code,
+      now: NOW2,
+    })
+    expect(await rowsForBruno()).toBe(0)
+
+    expect(await emitOverdueUpdateReminders(db, { now: NOW2 })).toEqual({
+      emitted: 0,
+      examined: 0,
+    })
+    expect(await rowsForBruno()).toBe(0)
+    const tick = await runDeliver(db, bot, { now: NOW2 })
+    expect(tick.outcome).toBe("idle")
+    expect(calls).toHaveLength(1)
+  })
+
+  test("the cap boundary holds on the full path: admitted up to the total, owed at it", async () => {
+    // One real park plus a hand-written suspension wall stops one row
+    // short of the TOTAL ceiling (twice the per-kind cap): a new alert is
+    // admitted there and goes out, landing the total exactly on the
+    // ceiling. The next occurrence is owed even though the actionable
+    // quota is barely touched — the total is the gate: event stands, no
+    // row, marker names the current generation; one closed park re-admits
+    // it and the notice goes out exactly once.
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const { bot, calls } = makeBot()
+    const wallProject = await queueOverdueNotice(db, base, "Boundary wall")
+    await interruptProject(db, base, wallProject, "complete", NOW)
+    expect((await runDeliver(db, bot, { now: NOW })).suspended).toBe(1)
+
+    const [wallRow] = await db
+      .select({ lastUpdateAt: projectTable.lastUpdateAt })
+      .from(projectTable)
+      .where(eq(projectTable.id, wallProject))
+    const wallCycleKey = String(wallRow?.lastUpdateAt?.getTime())
+    const writeParked = async (count: number, prefix: string) => {
+      const ids = Array.from({ length: count }, (_, i) => `${prefix}-${i}`)
+      await db.insert(activityEvent).values(
+        ids.map((id) => ({
+          createdAt: NOW,
+          id,
+          issueId: null,
+          payload: JSON.stringify({
+            cycleKey: wallCycleKey,
+            recipientUserId: base.bruno.userId,
+          }),
+          targetId: wallProject,
+          targetType: "project",
+          type: "project.update_overdue",
+          workspaceId: base.owner.workspaceId,
+        })),
+      )
+      await db.insert(telegramDelivery).values(
+        ids.map((eventId) => ({
+          authVersion: base.bruno.authVersion,
+          connectionId: base.bruno.connectionId,
+          createdAt: NOW,
+          eventId,
+          id: generateId(),
+          lastError: telegramDecisionSuspended,
+          nextAttemptAt: NOW,
+          userId: base.bruno.userId,
+          workspaceId: base.owner.workspaceId,
+        })),
+      )
+    }
+    const parkedCount = async () =>
+      (
+        await db
+          .select({ id: telegramDelivery.id })
+          .from(telegramDelivery)
+          .where(eq(telegramDelivery.lastError, telegramDecisionSuspended))
+      ).length
+    await writeParked(telegramPendingCap * 2 - 2, "bound")
+    expect(await parkedCount()).toBe(telegramPendingCap * 2 - 1)
+
+    // One row short of the total: the new alert is admitted by the emit
+    // itself, landing the pending total exactly on the ceiling.
+    const first = await queueOverdueNotice(db, base, "Admitted at minus one")
+    const firstEvent = (await overdueEventFor(db, first))[0] as {
+      id: string
+    }
+    expect(
+      await db
+        .select({ id: telegramDelivery.id })
+        .from(telegramDelivery)
+        .where(eq(telegramDelivery.eventId, firstEvent.id)),
+    ).toHaveLength(1)
+
+    // The total sits exactly on the ceiling (parks plus the one admitted
+    // row); the next occurrence is owed, not refused silently, even with
+    // the actionable quota barely touched.
+    expect(await parkedCount()).toBe(telegramPendingCap * 2 - 1)
+    const second = await queueOverdueNotice(db, base, "Owed at the cap")
+    const secondEvent = (await overdueEventFor(db, second))[0] as {
+      id: string
+      payload: string
+    }
+    expect(
+      await db
+        .select({ id: telegramDelivery.id })
+        .from(telegramDelivery)
+        .where(eq(telegramDelivery.eventId, secondEvent.id)),
+    ).toHaveLength(0)
+    expect(JSON.parse(secondEvent.payload)).toMatchObject({
+      queue: { authVersion: base.bruno.authVersion },
+    })
+
+    // One slot opens: the same event gets its row, and both notices go
+    // out exactly once (the chat's single slot defers one to the next
+    // tick).
+    await db
+      .update(telegramDelivery)
+      .set({ lastError: "link_ineligible", status: "failed" })
+      .where(eq(telegramDelivery.eventId, "bound-0"))
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 1,
+    })
+    const secondLink = `(${APP_URL}/${WORKSPACE_SLUG}/projects/${second})`
+    const firstLink = `(${APP_URL}/${WORKSPACE_SLUG}/projects/${first})`
+    const firstTick = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 130_000),
+    })
+    expect(firstTick.succeeded).toBe(1)
+    expect(firstTick.deferred).toBeGreaterThanOrEqual(1)
+    const laterTick = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 200_000),
+    })
+    expect(laterTick.succeeded).toBeGreaterThanOrEqual(1)
+    expect(calls.filter((call) => call.text.includes(firstLink))).toHaveLength(
+      1,
+    )
+    expect(calls.filter((call) => call.text.includes(secondLink))).toHaveLength(
+      1,
+    )
   })
 
   test("a sweep that only closes reports ran, not idle", async () => {

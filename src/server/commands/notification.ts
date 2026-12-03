@@ -58,15 +58,15 @@ export const notificationsPerUserMax = 500
  * that deep stops taking new rows, in-batch rows included, so a fan-out can
  * never grow a queue a consumer is not draining.
  *
- * The ceiling is two quotas over the same value (F1): one over pending rows
- * the worker can act on, one over rows parked under a reversible
- * interruption (`decision_suspended`). A parked suspension is not backlog
- * the consumer is failing to drain — the sweep, not the due scan, owns it —
- * so suspensions must never hold the actionable quota (an eligible link
- * whose parked rows alone reached the ceiling would otherwise starve every
- * later alert). The separate suspension quota keeps
- * that retention reversible but bounded: at most this many parked rows per
- * link, so the total pending backlog stays under twice the ceiling.
+ * Admission uses two limits (F1): pending rows the worker can act on — those
+ * without a reversible `decision_suspended` park — count toward this
+ * limit, and every pending row counts toward a hard total ceiling of twice
+ * it. A parked suspension is not backlog the consumer is failing to drain
+ * (the sweep, not the due scan, owns it), so suspensions never hold the
+ * actionable quota: a link whose parks alone reached the per-kind ceiling
+ * still admits new alerts of any category, and retention stays reversible
+ * but bounded because the parks count toward the total. Admission requires
+ * room under both limits, as does the overdue re-offer's candidate query.
  */
 export const telegramPendingCap = 1000
 
@@ -506,14 +506,14 @@ function telegramDeliveryInsert(
   // The per-link cap holds for a whole batch: the inner select numbers each
   // link's new rows (rows already queued for the same event excluded, so a
   // replay takes no room) and the outer one keeps only what fits under the
-  // cap; the counts read the pending partial index, at most
-  // `telegramPendingCap` entries per link. Two quotas over that one ceiling
-  // (F1): `pending` counts only rows the due scan can act on — a row parked
-  // under `decision_suspended` waits for the sweep, not for the consumer,
-  // and may not hold the actionable quota — and `parked` bounds the
-  // reversible retention by the same value, so a link's whole pending
-  // backlog stays under twice the cap while suspensions never starve new
-  // alerts.
+  // cap; the counts read the pending partial index, at most `cap` entries
+  // for the actionable count and `2 × cap` for the total. The split (F1):
+  // `pending` counts only rows the due scan can act on — a row parked under
+  // `decision_suspended` waits for the sweep, not for the consumer, and may
+  // not hold the actionable quota, so a wall of parks never blocks another
+  // category's alert — while every pending row counts toward `total`, whose
+  // hard ceiling (twice the cap) bounds the reversible retention. The
+  // overdue re-offer's pre-selection applies the same criterion.
   return db
     .insert(telegramDelivery)
     .select(
@@ -526,7 +526,7 @@ function telegramDeliveryInsert(
             ${fanOutEvent.workspaceId} as workspaceId,
             row_number() over (partition by tc.id order by ${fanOutEvent.createdAt}, ${fanOutEvent.id}) as rank,
             (select count(*) from (select 1 from ${telegramDelivery} as q where q.connectionId = tc.id and q.status = 'pending' and (q.lastError is null or q.lastError != ${telegramDecisionSuspended}) limit ${telegramPendingCap})) as pending,
-            (select count(*) from (select 1 from ${telegramDelivery} as q where q.connectionId = tc.id and q.status = 'pending' and q.lastError = ${telegramDecisionSuspended} limit ${telegramPendingCap})) as parked
+            (select count(*) from (select 1 from ${telegramDelivery} as q where q.connectionId = tc.id and q.status = 'pending' limit ${telegramPendingCap} * 2)) as total
           from ${activityEvent} as ${fanOutEvent}
           join ${workspaceMembership} on ${workspaceMembership.workspaceId} = ${fanOutEvent.workspaceId}
           join ${telegramConnection} as tc on tc.userId = ${workspaceMembership.userId} and tc.workspaceId = ${fanOutEvent.workspaceId} and tc.chatIdCipher is not null and tc.authVersion is not null
@@ -542,7 +542,7 @@ function telegramDeliveryInsert(
             )
         ) as c
         where c.rank <= ${telegramPendingCap} - c.pending
-          and c.rank <= ${telegramPendingCap} - c.parked`,
+          and c.rank <= ${telegramPendingCap} * 2 - c.total`,
     )
     .onConflictDoNothing()
 }
