@@ -47,6 +47,11 @@ export const CONFIGURED_SECRET_NAMES = [
   "OPENCODE_CINZEL_API_KEY",
   "AI_API_KEY",
   "AI_GATEWAY_API_KEY",
+  // CIN-139: the vault carries the GitHub App material to the worker. When
+  // the operator's environment holds a value (the PKCS#8 key, or bindings
+  // naming private repositories), an asset that inlined it is a leak.
+  "GITHUB_APP_PRIVATE_KEY",
+  "GITHUB_APP_BINDINGS",
 ] as const
 
 /** Patterns that flag a client asset even with no configured value. */
@@ -62,8 +67,8 @@ function configuredValue(
 
 /**
  * The needles a scan must carry: the literal configuration name plus the
- * exact configured value of each gateway key (never printed). A key echoed
- * into a client asset is the leak the OpenAI SDK itself names
+ * exact configured value of each secret name above (never printed). A key
+ * echoed into a client asset is the leak the OpenAI SDK itself names
  * `OPENAI_API_KEY` for, and the generic `AI_API_KEY` is what the Cinzel
  * stack reads.
  */

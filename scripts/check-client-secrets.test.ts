@@ -123,6 +123,45 @@ test("does not flag the SDK OPENAI_API_KEY name, and does flag a bare AI_API_KEY
   }
 })
 
+// CIN-139: vault-shaped App material the operator environment carries must be
+// flagged in a client asset by its configured value, reported by path only,
+// and a control without the configured name stays clean.
+test.each([
+  [
+    "GITHUB_APP_PRIVATE_KEY",
+    "-----BEGIN PRIVATE KEY-----\nZm9yZ2VkLXN5bnRoZXRpYy1wa2NzOC1rZXk=\n-----END PRIVATE KEY-----",
+  ],
+  [
+    "GITHUB_APP_BINDINGS",
+    '[{"workspaceId":"0f5f6c9e-2c9b-4d4e-9b7a-1f0e2d3c4b5a","installationId":"42","repositories":[{"id":"84","fullName":"zommehq/private-repo-fixture"}]}]',
+  ],
+])(
+  "detects the configured %s value in a client asset and never prints it",
+  (name, value) => {
+    const dir = mkdtempSync(join(tmpdir(), "cinzel-github-client-secret-"))
+    const assetPath = join(dir, "chunk.js")
+    try {
+      // Raw embedding: the scan matches the configured bytes, and a PEM
+      // value carries real line breaks, not a JSON-escaped spelling.
+      writeFileSync(assetPath, `/* ${value} */\n`)
+      const result = runChecker(dir, baseEnv({ [name]: value }))
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain("chunk.js")
+      expect(result.stderr).not.toContain(value)
+      expect(result.stderr).not.toContain("PRIVATE KEY")
+      expect(result.stderr).not.toContain("private-repo-fixture")
+
+      // Control: the same asset without the configured value stays clean —
+      // the refusal comes from the configured value, not from the text.
+      const control = runChecker(dir, baseEnv({}))
+      expect(control.stderr, name).toBe("")
+      expect(control.status, name).toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+)
+
 test.each(["AI_GATEWAY_API_KEY", "fixture-vercel-in-client-credential"])(
   "detects the Gateway credential name or value in a client asset",
   (content) => {

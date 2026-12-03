@@ -40,6 +40,8 @@ import {
   assertManifestSecrets,
   assertNoSecretEnvCollision,
   BridgeSecretName,
+  GithubBindingsSecretName,
+  GithubPrivateKeySecretName,
   manifestSecretNames,
   TelegramSecretName,
 } from "./lib/edger-manifest"
@@ -68,6 +70,7 @@ const ENV_KEYS = [
   "COLLAB_ENABLED",
   "COLLAB_LIVE_RPC_URL",
   "TELEGRAM_BOT_USERNAME",
+  "GITHUB_APP_ID",
   "OPENCODE_CINZEL_API_KEY",
   "AI_API_KEY",
   "AI_GATEWAY_API_KEY",
@@ -103,6 +106,7 @@ const OPTIONAL_ENV = [
   "COLLAB_ENABLED",
   "COLLAB_LIVE_RPC_URL",
   "TELEGRAM_BOT_USERNAME",
+  "GITHUB_APP_ID",
   "AI_BASE_URL",
   "AI_CHAT_BASE_URL",
   "AI_CHAT_MODELS",
@@ -297,6 +301,28 @@ function botUsername(value: string): string {
   return name
 }
 
+/**
+ * CIN-139: the operator-configured public App id — the only configuration
+ * signal for the GitHub integration. The rule mirrors the runtime parser's
+ * `normalizeDecimalId` (`src/server/github/config.ts`) boundary for the
+ * string form: a positive safe-integer decimal without leading zeros, which
+ * is already its canonical form. Surrounding blanks are tolerated and
+ * dropped, whatever spelling the fill reaches. The private key and the
+ * bindings are vault material and never read here: their raw presence in the
+ * environment configures nothing. The error names the option, never the
+ * value.
+ */
+const GITHUB_APP_ID = /^[1-9][0-9]{0,15}$/
+function githubAppId(value: string): string {
+  const id = value.trim()
+  if (!GITHUB_APP_ID.test(id) || !Number.isSafeInteger(Number(id))) {
+    throw new Error(
+      "GITHUB_APP_ID must be a positive decimal App id without leading zeros",
+    )
+  }
+  return id
+}
+
 /** The one `allowNet:` item spelling that grants `destination`, or null. */
 function manifestGrantDestination(
   template: string,
@@ -392,6 +418,13 @@ export function collectInstallEnv(env: RedactEnv): Map<EnvKey, string> {
   const botName = values.get("TELEGRAM_BOT_USERNAME")
   if (botName !== undefined) {
     values.set("TELEGRAM_BOT_USERNAME", botUsername(botName))
+  }
+  // CIN-139: the public App id only; the private key and the bindings are
+  // vault names and never reach the installer, so their raw presence in the
+  // environment configures nothing here.
+  const appId = values.get("GITHUB_APP_ID")
+  if (appId !== undefined) {
+    values.set("GITHUB_APP_ID", githubAppId(appId))
   }
   if (values.get("ENV") === "production") {
     const databaseUrl = values.get("DATABASE_URL") ?? ""
@@ -566,11 +599,20 @@ export function fillManifest(
   if (botNameValue !== undefined && botNameValue !== "") {
     bot = botUsername(botNameValue)
   }
+  // CIN-139: the map may come from a direct caller, so the fill re-validates
+  // the App id and refuses any other shape: an invalid string never reaches
+  // the manifest, so it grants nothing. The vault values are never read here.
+  const appIdValue = envValues.get("GITHUB_APP_ID")
+  let github: string | undefined
+  if (appIdValue !== undefined && appIdValue !== "") {
+    github = githubAppId(appIdValue)
+  }
   assertNoSecretEnvCollision(template)
   assertManifestSecrets(
     template,
     bridge ? "allowed" : "forbidden",
     bot ? "allowed" : "forbidden",
+    github ? "allowed" : "forbidden",
   )
   const secretNames = new Set(manifestSecretNames(template))
   const lines = template.replaceAll("\r\n", "\n").split("\n")
@@ -605,14 +647,16 @@ export function fillManifest(
       out.push("env:")
       for (const key of ENV_KEYS) {
         if (secretNames.has(key)) continue
-        // The hub origin and the bot name are emitted canonical, whatever
-        // spelling the map holds.
+        // The hub origin, the bot name and the App id are emitted
+        // canonical, whatever spelling the map holds.
         const value =
           key === "COLLAB_LIVE_RPC_URL"
             ? bridge?.origin
             : key === "TELEGRAM_BOT_USERNAME"
               ? bot
-              : envValues.get(key)
+              : key === "GITHUB_APP_ID"
+                ? github
+                : envValues.get(key)
         if (!value) continue
         out.push(`  ${key}: ${yamlQuote(value)}`)
       }
@@ -639,11 +683,20 @@ export function fillManifest(
     filled = manifestGrantDestination(filled, "api.telegram.org:443")
     filled = manifestGrantSecret(filled, TelegramSecretName)
   }
+  if (github) {
+    // CIN-139: same mechanism — one exact grant for the GitHub API (the one
+    // public destination, never a host from provider input or return) and
+    // the two vault names once each. Neither value comes from the installer.
+    filled = manifestGrantDestination(filled, "api.github.com:443")
+    filled = manifestGrantSecret(filled, GithubPrivateKeySecretName)
+    filled = manifestGrantSecret(filled, GithubBindingsSecretName)
+  }
   assertNoSecretEnvCollision(filled)
   assertManifestSecrets(
     filled,
     bridge ? "required" : "forbidden",
     bot ? "required" : "forbidden",
+    github ? "required" : "forbidden",
   )
   return filled
 }

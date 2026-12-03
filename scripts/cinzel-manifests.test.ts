@@ -197,6 +197,18 @@ test("the Telegram tick runs every 15 s as a POST on the internal route", () => 
   )
 })
 
+// CIN-139: the canonical template ships GitHub off. The public App id is the
+// only configuration signal and reaches `env:` through the installer; the
+// private key and the bindings join `secrets:` only when the id is set. The
+// template therefore declares no GITHUB_APP_* key, no vault name and no
+// api.github.com grant — a template edit that pre-grants any of them ships
+// the egress even on installs without a GitHub App.
+test("the worker manifest ships GitHub off: no id, no vault name, no grant", () => {
+  const worker = read("edger/manifest.yaml")
+  expect(worker).not.toContain("GITHUB_APP")
+  expect(worker).not.toContain("api.github.com")
+})
+
 // Mutation captured: the versioned allowNet carries the maintainers' own database
 // and attachment hosts, and edger:install never rewrites allowNet. A self-hosting
 // guide that stops telling the hoster to replace them leaves the hoster's worker
