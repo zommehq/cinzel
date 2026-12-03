@@ -204,6 +204,18 @@ export const en: Dictionary = {
   artifacts: {
     aiBadge: "AI",
     cancelTrash: "Cancel",
+    collabChangesNotSaved:
+      "The latest changes were not saved. Live editing has restarted.",
+    collabDenied:
+      "Live editing has ended. Check your access before opening this document again.",
+    collabFinish: "Done editing",
+    collabSaveFailed:
+      "We couldn't save the latest changes. They're still here, and we'll try again.",
+    collabSending: "Sending changes…",
+    collabSynchronized: "Synced",
+    collabSynchronizing: "Syncing…",
+    collabUnavailable:
+      "Live editing is unavailable for this text. Use the normal save action.",
     compare: "Compare",
     create: "Create",
     createTitle: "New document",
@@ -1157,8 +1169,7 @@ export const en: Dictionary = {
     cancel: "Cancel",
     collabChangesNotSaved:
       "The latest changes were not saved. Live editing has restarted.",
-    collabDenied:
-      "Live editing has ended. Check your access before opening this issue again.",
+    collabDenied: "Live editing has ended. Check your access before reopening.",
     collabSaveFailed:
       "We couldn't save the latest changes. They're still here, and we'll try again.",
     collabSynchronized: "Synced",

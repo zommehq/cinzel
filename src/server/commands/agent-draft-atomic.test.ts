@@ -1,7 +1,9 @@
+import { Buffer } from "node:buffer"
 import { eq, sql } from "drizzle-orm"
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core"
 import { describe, expect, test } from "vitest"
 import { formatMention } from "@/lib/mentions"
+import { contentHash } from "@/server/content-hash"
 import { generateId } from "@/server/db/id"
 import * as schema from "@/server/db/schema"
 import { createLocalLibsqlDb } from "@/server/test/local-libsql-db"
@@ -14,6 +16,7 @@ import {
 import { applyDraft, proposeDraft } from "./agent-draft"
 import { startAgentRun } from "./agent-run"
 import { createArtifact, updateArtifact } from "./artifact"
+import { checkpointArtifactCollab } from "./collab-artifact"
 import { createIssue } from "./issue"
 import { notificationsPerUserMax } from "./notification"
 import { createProject } from "./project"
@@ -786,3 +789,216 @@ for (const adapter of adapters) {
     })
   }
 }
+
+describe("artifact.update body base (CIN-89)", () => {
+  async function seeded() {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const member = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    const artifact = await createArtifact(db, owner.actor, {
+      bodyMarkdown: "base body",
+      kind: "spec",
+      title: "Original",
+    })
+    const run = await startAgentRun(db, owner.actor, {
+      contextId: artifact.id,
+      contextType: "artifact",
+      model: "synthetic",
+      prompt: "Update",
+      provider: "fake",
+      skillVersionIds: [],
+    })
+    return { artifact, db, member, owner, run }
+  }
+
+  /** One silent room step: the body moves while the version stays put. */
+  function roomEdit(f: Awaited<ReturnType<typeof seeded>>, body: string) {
+    return checkpointArtifactCollab(f.db, f.member.actor, {
+      artifactId: f.artifact.id,
+      bodyMarkdown: body,
+      contributorUserIds: [f.member.userId],
+      generation: "generation-1",
+      now: new Date(Date.now() + 60_000),
+      observedBodyMarkdown: "base body",
+      state: Buffer.from("room-state"),
+    })
+  }
+
+  async function storedPayload(
+    db: ReturnType<typeof createMemoryDb>,
+    id: string,
+  ) {
+    const [row] = await db
+      .select()
+      .from(schema.agentDraft)
+      .where(eq(schema.agentDraft.id, id))
+    return JSON.parse(row.payload) as Record<string, unknown>
+  }
+
+  async function dropBaseRow(
+    db: ReturnType<typeof createMemoryDb>,
+    id: string,
+    payload: Record<string, unknown>,
+  ) {
+    await db
+      .update(schema.agentDraft)
+      .set({ payload: JSON.stringify(payload) })
+      .where(eq(schema.agentDraft.id, id))
+  }
+
+  test("the proposal keeps the server-read base, never the model's", async () => {
+    const f = await seeded()
+    const draft = await proposeDraft(f.db, {
+      kind: "artifact.update",
+      payload: {
+        artifactId: f.artifact.id,
+        baseMarkdownHash: "f".repeat(64),
+        bodyMarkdown: "agent body",
+      },
+      run: f.run,
+    })
+    expect(await storedPayload(f.db, draft.id)).toMatchObject({
+      baseMarkdownHash: await contentHash("base body"),
+    })
+  })
+
+  test("acceptance after a silent room edit answers the stale draft and keeps the text", async () => {
+    const f = await seeded()
+    const draft = await proposeDraft(f.db, {
+      kind: "artifact.update",
+      payload: { artifactId: f.artifact.id, bodyMarkdown: "agent body" },
+      run: f.run,
+    })
+    await roomEdit(f, "hub edit")
+    await expect(
+      applyDraft(f.db, f.owner.actor, { draftId: draft.id }),
+    ).rejects.toMatchObject({ key: "errors.draft.stale", status: 409 })
+    await expect(
+      applyDraft(f.db, f.owner.actor, { draftId: draft.id }),
+    ).rejects.toMatchObject({ key: "errors.draft.stale", status: 409 })
+    const [row] = await f.db
+      .select()
+      .from(schema.artifact)
+      .where(eq(schema.artifact.id, f.artifact.id))
+    expect(row).toMatchObject({ bodyMarkdown: "hub edit", currentVersion: 1 })
+    const [pending] = await f.db
+      .select()
+      .from(schema.agentDraft)
+      .where(eq(schema.agentDraft.id, draft.id))
+    expect(pending.status).toBe("pending")
+  })
+
+  test("acceptance with the base still matching applies normally", async () => {
+    const f = await seeded()
+    const draft = await proposeDraft(f.db, {
+      kind: "artifact.update",
+      payload: { artifactId: f.artifact.id, bodyMarkdown: "agent body" },
+      run: f.run,
+    })
+    const applied = await applyDraft(f.db, f.owner.actor, { draftId: draft.id })
+    expect(applied).toMatchObject({ status: "applied" })
+    const [row] = await f.db
+      .select()
+      .from(schema.artifact)
+      .where(eq(schema.artifact.id, f.artifact.id))
+    expect(row).toMatchObject({ bodyMarkdown: "agent body", currentVersion: 2 })
+  })
+
+  test("a legacy draft without a base still applies against the version it names", async () => {
+    const f = await seeded()
+    const draft = await proposeDraft(f.db, {
+      kind: "artifact.update",
+      payload: { artifactId: f.artifact.id, bodyMarkdown: "agent body" },
+      run: f.run,
+    })
+    await dropBaseRow(f.db, draft.id, {
+      artifactId: f.artifact.id,
+      bodyMarkdown: "agent body",
+    })
+    const applied = await applyDraft(f.db, f.owner.actor, { draftId: draft.id })
+    expect(applied).toMatchObject({ status: "applied" })
+  })
+
+  test("a legacy draft conflicts once the body left its version", async () => {
+    const f = await seeded()
+    const draft = await proposeDraft(f.db, {
+      kind: "artifact.update",
+      payload: { artifactId: f.artifact.id, bodyMarkdown: "agent body" },
+      run: f.run,
+    })
+    await dropBaseRow(f.db, draft.id, {
+      artifactId: f.artifact.id,
+      bodyMarkdown: "agent body",
+    })
+    await roomEdit(f, "hub edit")
+    await expect(
+      applyDraft(f.db, f.owner.actor, { draftId: draft.id }),
+    ).rejects.toMatchObject({ key: "errors.draft.stale", status: 409 })
+    const [row] = await f.db
+      .select()
+      .from(schema.artifact)
+      .where(eq(schema.artifact.id, f.artifact.id))
+    expect(row.bodyMarkdown).toBe("hub edit")
+  })
+
+  test("the stored base carries the check when the version row is missing", async () => {
+    // With no version row to compare against, only the server-read base can
+    // prove the body still matches — the legacy fallback alone would refuse.
+    const f = await seeded()
+    const draft = await proposeDraft(f.db, {
+      kind: "artifact.update",
+      payload: { artifactId: f.artifact.id, bodyMarkdown: "agent body" },
+      run: f.run,
+    })
+    await f.db
+      .delete(schema.artifactVersion)
+      .where(eq(schema.artifactVersion.artifactId, f.artifact.id))
+    const applied = await applyDraft(f.db, f.owner.actor, { draftId: draft.id })
+    expect(applied).toMatchObject({ status: "applied" })
+  })
+
+  test("an approval edit cannot choose the body base", async () => {
+    const f = await seeded()
+    const draft = await proposeDraft(f.db, {
+      kind: "artifact.update",
+      payload: { artifactId: f.artifact.id, bodyMarkdown: "agent body" },
+      run: f.run,
+    })
+    await expect(
+      applyDraft(f.db, f.owner.actor, {
+        draftId: draft.id,
+        edits: {
+          baseMarkdownHash: "0".repeat(64),
+          bodyMarkdown: "reviewed body",
+        },
+      }),
+    ).rejects.toMatchObject({ key: "errors.draft.invalidPayload" })
+    await roomEdit(f, "hub edit")
+    await expect(
+      applyDraft(f.db, f.owner.actor, {
+        draftId: draft.id,
+        edits: { title: "Rescued title" },
+      }),
+    ).rejects.toMatchObject({ key: "errors.draft.stale", status: 409 })
+  })
+
+  test("a title-only draft lands over a diverged body", async () => {
+    const f = await seeded()
+    const draft = await proposeDraft(f.db, {
+      kind: "artifact.update",
+      payload: { artifactId: f.artifact.id, title: "Renamed" },
+      run: f.run,
+    })
+    await roomEdit(f, "hub edit")
+    const applied = await applyDraft(f.db, f.owner.actor, { draftId: draft.id })
+    expect(applied).toMatchObject({ status: "applied" })
+    const [row] = await f.db
+      .select()
+      .from(schema.artifact)
+      .where(eq(schema.artifact.id, f.artifact.id))
+    expect(row).toMatchObject({ bodyMarkdown: "hub edit", title: "Renamed" })
+  })
+})

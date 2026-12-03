@@ -22,10 +22,12 @@ import {
   readRootKey,
 } from "./edger-install"
 
+import { buildChildEnv } from "./lib/child-env"
 import { fillLocalManifest } from "./lib/edger-local-manifest"
 import {
   ApprovedSecretNames,
   assertNoSecretEnvCollision,
+  BridgeSecretName,
   manifestSecretNames,
 } from "./lib/edger-manifest"
 import { redactSecrets } from "./lib/redact"
@@ -1240,6 +1242,287 @@ describe("edger-install", () => {
         rmSync(fixture, { recursive: true, force: true })
         rmSync(scratch, { recursive: true, force: true })
       }
+    }
+  })
+
+  // CIN-89: an explicitly configured bridge ships the canonical origin, one
+  // exact egress grant and the vault name — the value never leaves the vault.
+  function allowNetBlock(text: string): string {
+    return text.split("allowNet:\n")[1]?.split(/^\S/m)[0] ?? ""
+  }
+
+  function bridgeEnvValues(url: string): Map<string, string> {
+    return collectInstallEnv({
+      ...installEnv(),
+      COLLAB_ENABLED: "true",
+      COLLAB_LIVE_RPC_URL: url,
+    })
+  }
+
+  test.each([
+    ["https://hub.test:8443", "https://hub.test:8443", "hub.test:8443"],
+    ["https://hub.test", "https://hub.test", "hub.test:443"],
+    ["https://hub.test/", "https://hub.test", "hub.test:443"],
+    [" https://hub.test:8443 ", "https://hub.test:8443", "hub.test:8443"],
+    ["HTTPS://Hub.Test:8443", "https://hub.test:8443", "hub.test:8443"],
+    ["http://hub.test", "http://hub.test", "hub.test:80"],
+    ["http://hub.test:8080", "http://hub.test:8080", "hub.test:8080"],
+    ["http://127.0.0.1:8080", "http://127.0.0.1:8080", "127.0.0.1:8080"],
+    ["https://[::1]:8443", "https://[::1]:8443", "[::1]:8443"],
+    [
+      "https://xn--bcher-kva.test",
+      "https://xn--bcher-kva.test",
+      "xn--bcher-kva.test:443",
+    ],
+  ])(
+    "packs the hub origin %s as the canonical env value with the grant %s",
+    (url, origin, destination) => {
+      const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+      const filled = fillManifest(template, null, "1.2.3", bridgeEnvValues(url))
+      expect(filled).toContain(`COLLAB_LIVE_RPC_URL: "${origin}"`)
+      const block = allowNetBlock(filled)
+      expect(block.split(destination).length - 1).toBe(1)
+      expect(block).toContain("cinzel.edger.svc.cluster.local:8080")
+      expect(block).toContain("api.cloudflare.com:443")
+      expect(block).toContain("ai-gateway.vercel.sh:443")
+      expect(block).toContain(
+        "1427e570ac9806fcc2626c20e0d38b3d.r2.cloudflarestorage.com:443",
+      )
+      expect(manifestSecretNames(filled)).toEqual([
+        ...ApprovedSecretNames,
+        BridgeSecretName,
+      ])
+      expect(filled).not.toMatch(/^ {2}COLLAB_LIVE_RPC_SECRET:/m)
+    },
+  )
+
+  test.each([
+    "hub.test",
+    "ftp://hub.test",
+    "ws://hub.test:8443",
+    "http://user:pass@hub.test",
+    "http://user@hub.test:8443",
+    "https://hub.test/rpc",
+    "https://hub.test:8443/live-room",
+    "https://hub.test?token=fixture-token-value",
+    "https://hub.test#fragment",
+    "https://hub.test:8443/x?q=1#f",
+    "//hub.test",
+    "https://*,hub.test",
+    "https://*.hub.test",
+    "https://*",
+    "https://a,b.test",
+    "https://a%2Cb.test",
+    "https://hub.test:8443,evil.test",
+    "https://[fe80::1%25eth0]:8443",
+    "https://[::1]extra",
+  ])("refuses the hub URL %s naming the option without the value", (url) => {
+    let message = ""
+    try {
+      collectInstallEnv({
+        ...installEnv(),
+        COLLAB_ENABLED: "true",
+        COLLAB_LIVE_RPC_URL: url,
+      })
+    } catch (error) {
+      message = error instanceof Error ? error.message : ""
+    }
+    expect(message, url).toMatch(/COLLAB_LIVE_RPC_URL/)
+    expect(message, url).not.toContain(url)
+  })
+
+  test.each([
+    ["absent", undefined],
+    ["empty", ""],
+    ["blank", "   "],
+    ["false", "false"],
+    ["TRUE", "TRUE"],
+  ] as const)("refuses a hub URL with COLLAB_ENABLED %s", (_label, flag) => {
+    const env: Record<string, string> = {
+      ...installEnv(),
+      COLLAB_LIVE_RPC_URL: "https://hub.test:8443",
+    }
+    if (flag === undefined) delete env.COLLAB_ENABLED
+    else env.COLLAB_ENABLED = flag
+    let message = ""
+    try {
+      collectInstallEnv(env)
+    } catch (error) {
+      message = error instanceof Error ? error.message : ""
+    }
+    expect(message).toMatch(/COLLAB_LIVE_RPC_URL requires COLLAB_ENABLED/)
+    expect(message).not.toContain("hub.test")
+    // The same refusal holds on the fill path with a direct map.
+    expect(() =>
+      fillManifest(
+        readFileSync(join(root, "edger/manifest.yaml"), "utf8"),
+        null,
+        "1.2.3",
+        new Map(Object.entries(env)),
+      ),
+    ).toThrow(/COLLAB_LIVE_RPC_URL requires COLLAB_ENABLED/)
+  })
+
+  test.each([
+    "hub.test:443",
+    '"hub.test:443"',
+    "'hub.test:443' # existing",
+    "Hub.Test:443",
+    '"HUB.TEST:443"',
+  ])("does not duplicate an equivalent hub grant %s", (entry) => {
+    const template = readFileSync(
+      join(root, "edger/manifest.yaml"),
+      "utf8",
+    ).replace("allowNet:\n", `allowNet:\n  - ${entry}\n`)
+    const filled = fillManifest(
+      template,
+      null,
+      "1.2.3",
+      bridgeEnvValues("https://hub.test"),
+    )
+    const block = allowNetBlock(filled).toLowerCase()
+    expect(block.split("hub.test:443").length - 1).toBe(1)
+    expect(manifestSecretNames(filled)).toEqual([
+      ...ApprovedSecretNames,
+      BridgeSecretName,
+    ])
+  })
+
+  test("retains a bridge vault name already declared once", () => {
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const declaration = `  - ${BridgeSecretName}\n`
+    const configured = template.replace(
+      "secrets:\n",
+      `secrets:\n${declaration}`,
+    )
+    const values = bridgeEnvValues("https://hub.test")
+    const filled = fillManifest(configured, null, "1.2.3", values)
+
+    expect(manifestSecretNames(filled).sort()).toEqual(
+      [...ApprovedSecretNames, BridgeSecretName].sort(),
+    )
+    expect(() =>
+      fillManifest(
+        configured.replace(declaration, declaration + declaration),
+        null,
+        "1.2.3",
+        values,
+      ),
+    ).toThrow(/manifest secrets mismatch:.*repeated \[COLLAB_LIVE_RPC_SECRET\]/)
+  })
+
+  test("accepts the secrets header with trailing blanks when granting", () => {
+    const template = readFileSync(
+      join(root, "edger/manifest.yaml"),
+      "utf8",
+    ).replace("secrets:\n", "secrets: \n")
+    const filled = fillManifest(
+      template,
+      null,
+      "1.2.3",
+      bridgeEnvValues("https://hub.test"),
+    )
+    expect(manifestSecretNames(filled)).toEqual([
+      ...ApprovedSecretNames,
+      BridgeSecretName,
+    ])
+    expect(filled).toContain("secrets: \n")
+  })
+
+  test("keeps the default package free of bridge grants, names and values", () => {
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const env = {
+      ...installEnv(),
+      COLLAB_ENABLED: "true",
+      COLLAB_LIVE_RPC_SECRET: "vault-value-never-serialized",
+    }
+    const filled = fillManifest(template, null, "1.2.3", collectInstallEnv(env))
+    expect(filled).not.toContain("COLLAB_LIVE_RPC")
+    expect(filled).not.toContain("vault-value-never-serialized")
+    expect(manifestSecretNames(filled)).toEqual(ApprovedSecretNames)
+    expect(allowNetBlock(filled)).toBe(allowNetBlock(template))
+  })
+
+  test("refuses the bridge vault name in env, naming it without the value", () => {
+    expect(() =>
+      assertNoSecretEnvCollision(
+        'env:\n  "COLLAB_LIVE_RPC_SECRET": "fixture-bridge-value"\n',
+      ),
+    ).toThrow(
+      "manifest secret COLLAB_LIVE_RPC_SECRET must not also appear in env",
+    )
+    const template = readFileSync(join(root, "edger/manifest.yaml"), "utf8")
+    const forged = template.replace(
+      "env:\n",
+      'env:\n  "COLLAB_LIVE_RPC_SECRET": "fixture-bridge-value"\n',
+    )
+    let message = ""
+    try {
+      fillManifest(forged, null, "1.2.3", bridgeEnvValues("https://hub.test"))
+    } catch (error) {
+      message = error instanceof Error ? error.message : ""
+    }
+    expect(message).toMatch(/COLLAB_LIVE_RPC_SECRET must not also appear/)
+    expect(message).not.toContain("fixture-bridge-value")
+  })
+
+  test("redacts a bridge secret value the operator environment happens to carry", () => {
+    const value = "bridge-secret-value-32-bytes-fixture"
+    expect(
+      redactSecrets(`signature failed for ${value}`, {
+        COLLAB_LIVE_RPC_SECRET: value,
+      }),
+    ).toBe("signature failed for [redacted]")
+  })
+
+  test("never inherits the bridge secret into installer subprocesses", () => {
+    const child = buildChildEnv({
+      COLLAB_LIVE_RPC_SECRET: "vault-value-never-inherited",
+      PATH: "/bin",
+    })
+    expect("COLLAB_LIVE_RPC_SECRET" in child).toBe(false)
+  })
+
+  test("packs the configured bridge into the real zip", () => {
+    const fixture = writeFixture()
+    const scratch = mkdtempSync(join(tmpdir(), "cinzel-edger-bridge-zip-"))
+    try {
+      const env = {
+        ...installEnv(),
+        COLLAB_ENABLED: "true",
+        COLLAB_LIVE_RPC_URL: " https://hub.test:8443 ",
+        COLLAB_LIVE_RPC_SECRET: "vault-value-never-serialized",
+      }
+      const pkg = createInstallPackage({
+        artifactDir: fixture,
+        env,
+        envValues: collectInstallEnv(env),
+        host: null,
+        tempParent: scratch,
+        version: "1.2.3",
+      })
+      try {
+        const manifest = unzipEntry(pkg.zipPath, "manifest.yaml")
+        expect(manifest).toContain('COLLAB_ENABLED: "true"')
+        expect(manifest).toContain(
+          'COLLAB_LIVE_RPC_URL: "https://hub.test:8443"',
+        )
+        expect(allowNetBlock(manifest).split("hub.test:8443").length - 1).toBe(
+          1,
+        )
+        expect(manifest).toContain("  - cinzel.edger.svc.cluster.local:8080")
+        expect(manifestSecretNames(manifest)).toEqual([
+          ...ApprovedSecretNames,
+          BridgeSecretName,
+        ])
+        expect(manifest).not.toMatch(/^ {2}COLLAB_LIVE_RPC_SECRET:/m)
+        expect(manifest).not.toContain("vault-value-never-serialized")
+      } finally {
+        rmSync(pkg.parent, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(fixture, { recursive: true, force: true })
+      rmSync(scratch, { recursive: true, force: true })
     }
   })
 

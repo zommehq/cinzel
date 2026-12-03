@@ -1,5 +1,6 @@
 // Namespace import: under `bun --bun` the `{ z }` alias of zod 4 is `undefined`.
 import * as z from "zod"
+import type { LiveRoomArtifactMetadata } from "@/server/collab/live-room-rpc"
 import {
   createArtifact,
   findArtifactLinkByTarget,
@@ -8,14 +9,22 @@ import {
   linkArtifact,
   listArtifacts,
   listArtifactVersions,
+  normalizeArtifactBody,
+  normalizeTitle,
   restoreArtifact,
+  stableFieldsJson,
   trashArtifact,
   unlinkArtifact,
   updateArtifact,
 } from "@/server/commands/artifact"
 import { ARTIFACT_KINDS, ARTIFACT_STATUSES } from "@/server/db/schema"
 import { ValidationError } from "@/server/errors"
-import type { McpTool } from "../types"
+import {
+  liveRoomReadOverride,
+  liveRoomWriteBaseHash,
+  liveRoomWriteOverride,
+  type McpTool,
+} from "../types"
 import {
   artifactFieldFilterInput,
   artifactLinkInput,
@@ -128,7 +137,7 @@ export const ARTIFACT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Returns one document: title, bodyMarkdown, fields, kind, status, owner, currentVersion, app url, links (id, targetType, targetId, url, label, title, missing when the target is gone) and versions (version, title, actor, createdAt, newest first) without older bodies; read an older body with get_artifact_version. Send currentVersion as expectedVersion to update_artifact. Document ids come from list_artifacts. An unknown or trashed id fails with NOT_FOUND errors.artifact.notFound.",
+      "Returns one document: title, bodyMarkdown, bodyMarkdownHash (lowercase SHA-256 of bodyMarkdown, the base for a safe body write), fields, kind, status, owner, currentVersion, app url, links (id, targetType, targetId, url, label, title, missing when the target is gone) and versions (version, title, actor, createdAt, newest first) without older bodies; read an older body with get_artifact_version. While the document is open in a collaborative room and the server has the live read enabled, bodyMarkdown and bodyMarkdownHash carry the live room content and the hash of that exact content, not the stored checkpoint (which lags live edits and can sit under the same currentVersion); links, fields, currentVersion and versions still come from the database, and a live read that is refused or times out fails the call with FORBIDDEN errors.workspace.forbidden or TIMEOUT instead of silently answering with the stale checkpoint. Send currentVersion as expectedVersion and bodyMarkdownHash as expectedBodyMarkdownHash to update_artifact. Document ids come from list_artifacts. An unknown or trashed id fails with NOT_FOUND errors.artifact.notFound.",
     id: "get_artifact",
     input: z
       .object({
@@ -142,9 +151,19 @@ export const ARTIFACT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
         getArtifact(ctx.db, ctx.actor, input.artifactId),
         listArtifactVersions(ctx.db, ctx.actor, input.artifactId),
       ])
+      // The command reads authorized the document first; the live room
+      // replaces only the body text and its hash, keeping links, fields,
+      // currentVersion and the versions list from the database.
+      const live = await liveRoomReadOverride(ctx, "artifact", detail.id)
       return {
         ...detail,
         ...urlField(ctx.appUrl, "document", detail.id, ctx.workspaceSlug),
+        ...(live
+          ? {
+              bodyMarkdown: live.content,
+              bodyMarkdownHash: live.contentHash,
+            }
+          : {}),
         versions,
       }
     },
@@ -210,7 +229,7 @@ export const ARTIFACT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Changes a document's title, body, fields, kind, status or owner and returns its detail; omitted properties keep their value. A change to title, body, fields or kind stores a new version (currentVersion + 1); status or owner alone does not. Pass expectedVersion = the currentVersion from get_artifact: if another save landed first the call fails with CONFLICT errors.artifact.versionConflict; re-read with get_artifact, merge and retry with the new currentVersion. Nothing different from the stored values returns the detail unchanged. Same VALIDATION errors as create_artifact; an unknown or trashed id is NOT_FOUND errors.artifact.notFound.",
+      "Changes a document's title, body, fields, kind, status or owner and returns its detail; omitted properties keep their value. A change to title, body, fields or kind stores a new version (currentVersion + 1); status or owner alone does not. Pass expectedVersion = the currentVersion from get_artifact: if another save landed first the call fails with CONFLICT errors.artifact.versionConflict; re-read with get_artifact, merge and retry with the new currentVersion. A body change should also pass expectedBodyMarkdownHash = the bodyMarkdownHash from get_artifact: while a live session edits the document its body can move without a version bump, and a write without a still-current base fails with the same CONFLICT errors.artifact.versionConflict (re-read, merge, retry); omitted, the body write lands only while the stored body still is the one currentVersion records. While the document is open in a collaborative room and the server has the live write enabled, the new body, its base, expectedVersion and every other accepted field go to the room in one write and the room's applied response comes back: the base is then required (send the bodyMarkdownHash get_artifact reports, which carries the live text), an omitted or stale base is refused with the same CONFLICT errors.artifact.versionConflict, a refused room write fails the call with FORBIDDEN errors.workspace.forbidden and records no database change, and a TIMEOUT fails the call without any further write here but may still have applied in the room (the answer can be lost after the commit): re-read the document with get_artifact before retrying. The hub confirming no live room keeps the database behavior described here. Title, status, owner, kind or field saves never need a body base. Nothing different from the stored values returns the detail unchanged. Same VALIDATION errors as create_artifact; an unknown or trashed id is NOT_FOUND errors.artifact.notFound.",
     id: "update_artifact",
     input: z
       .object({
@@ -222,6 +241,13 @@ export const ARTIFACT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
           .optional()
           .describe(
             "New Markdown body replacing the whole body, at most 200,000 characters; omitted keeps it",
+          ),
+        expectedBodyMarkdownHash: z
+          .string()
+          .length(64)
+          .optional()
+          .describe(
+            "Lowercase SHA-256 bodyMarkdownHash read from get_artifact, naming the exact body this bodyMarkdown replaces; if the stored body no longer hashes to it the call fails with errors.artifact.versionConflict (a collaborative checkpoint can move the body without a version bump). Omitted keeps the legacy behavior: the body write lands only while the stored body still is the one currentVersion records. Consulted whenever bodyMarkdown is supplied, even if it equals the stored body. While a collaborative room holds the document this base is required: the write goes to the room, and an omitted or malformed hash reaches it as no base and conflicts",
           ),
         expectedVersion: z
           .number()
@@ -263,7 +289,54 @@ export const ARTIFACT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
           ),
       })
       .strict(),
-    run: ({ actor, db }, input) => updateArtifact(db, actor, input),
+    run: async (ctx, input) => {
+      const canonical = () => updateArtifact(ctx.db, ctx.actor, input)
+      // Only a body change takes the room path: a title, fields, kind,
+      // status or owner update follows the existing command, and without a
+      // configured writer (or with the hub confirming no room) the command
+      // runs as always.
+      if (input.bodyMarkdown === undefined || !ctx.writeLiveRoom)
+        return canonical()
+      // The title and the fields take the command's own validators before
+      // the request leaves: the room signer would reject what the command
+      // answers with its VALIDATION keys (an empty or over-long title, a
+      // non-JSON or oversized fields object), and the tool would answer
+      // INTERNAL. What rides is the validated value: the trimmed title, and
+      // the fields re-parsed from the canonical JSON the validator produced
+      // (the parse of a produced JSON is JSON — no cast of unvalidated
+      // input, and the wire's 16 KiB rule measures the same bytes).
+      let fields: LiveRoomArtifactMetadata["fields"] | undefined
+      if (input.fields !== undefined) {
+        fields = JSON.parse(
+          stableFieldsJson(input.fields),
+        ) as LiveRoomArtifactMetadata["fields"]
+      }
+      const metadata: LiveRoomArtifactMetadata = {
+        ...(input.expectedVersion !== undefined
+          ? { expectedVersion: input.expectedVersion }
+          : {}),
+        ...(fields === undefined ? {} : { fields }),
+        ...(input.kind !== undefined ? { kind: input.kind } : {}),
+        ...(input.ownerUserId !== undefined
+          ? { ownerUserId: input.ownerUserId }
+          : {}),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.title !== undefined
+          ? { title: normalizeTitle(input.title) }
+          : {}),
+      }
+      return liveRoomWriteOverride(
+        ctx,
+        "artifact",
+        input.artifactId,
+        {
+          baseHash: liveRoomWriteBaseHash(input.expectedBodyMarkdownHash),
+          content: normalizeArtifactBody(input.bodyMarkdown),
+          metadata,
+        },
+        canonical,
+      )
+    },
     scope: "artifacts:write",
     title: "Update document",
   }),

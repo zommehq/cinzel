@@ -1,4 +1,9 @@
-import { createFileRoute, Link, useRouter } from "@tanstack/react-router"
+import {
+  createFileRoute,
+  getRouteApi,
+  Link,
+  useRouter,
+} from "@tanstack/react-router"
 import * as React from "react"
 import { ArtifactCreateDialog } from "@/components/app/artifact-create-dialog"
 import {
@@ -6,6 +11,7 @@ import {
   type ArtifactSummary,
 } from "@/components/app/artifact-list"
 import { AttachmentPanel } from "@/components/app/attachment-panel"
+import { CollabDescription } from "@/components/app/collab-description"
 import { IconButton } from "@/components/app/icon-button"
 import { InitiativeUpdateComposer } from "@/components/app/initiative-update-composer"
 import {
@@ -41,6 +47,7 @@ import {
 } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
 import { RichEditor } from "@/components/ui/rich-editor"
+import { loadCollabEnabled } from "@/lib/collab-config"
 import { useI18n } from "@/lib/i18n/context"
 import { translateError } from "@/lib/i18n/errors"
 import {
@@ -78,10 +85,12 @@ import FileTextIcon from "~icons/tabler/file-text"
 import PlusIcon from "~icons/tabler/plus"
 import UnlinkIcon from "~icons/tabler/unlink"
 
+const appRoute = getRouteApi("/_app")
+
 export const Route = createFileRoute("/_app/initiatives/$initiativeId")({
   component: InitiativeDetailPage,
   loader: async ({ params }) => {
-    const [initiative, members, projects, updates, artifacts] =
+    const [initiative, members, projects, updates, artifacts, collabEnabled] =
       await Promise.all([
         getInitiativeFn({ data: { initiativeId: params.initiativeId } }),
         listMembersFn(),
@@ -92,8 +101,16 @@ export const Route = createFileRoute("/_app/initiatives/$initiativeId")({
         listArtifactsFn({
           data: { initiativeId: params.initiativeId, limit: 50 },
         }),
+        loadCollabEnabled(),
       ])
-    return { artifacts, initiative, members, projects, updates }
+    return {
+      artifacts,
+      collabEnabled,
+      initiative,
+      members,
+      projects,
+      updates,
+    }
   },
   remountDeps: ({ params }) => params.initiativeId,
 })
@@ -144,6 +161,7 @@ function EmptyBlock({
 
 function InitiativeDetailPage() {
   const data = Route.useLoaderData()
+  const context = appRoute.useRouteContext()
   const router = useRouter()
   const { t } = useI18n()
   const [error, setError] = React.useState<string | null>(null)
@@ -418,6 +436,89 @@ function InitiativeDetailPage() {
     ]
   })
 
+  // The normal description flow (S1b): the editor, the dirty-draft actions
+  // and the conflict alert. Under the flag it is the CollabDescription
+  // fallback, so save, cancel and conflict resolution exist only when
+  // collaborative mode is not live (CIN-89 S3); autosave is the hub's
+  // checkpoint there. Initiatives have no archive or trash states, so the
+  // collaborative room always opens read-write for a workspace member.
+  const normalDescription = (
+    <>
+      <div className="mt-1">
+        <RichEditor
+          aria-label={t("initiatives.description")}
+          disabled={pending || descriptionActionPending}
+          placeholder={t("initiatives.descriptionPlaceholder")}
+          testId="initiative-description"
+          value={description}
+          variant="document"
+          onChange={setDescription}
+        />
+      </div>
+      {descriptionDirty ? (
+        <div className="mt-2 flex gap-2">
+          <Button
+            disabled={pending || descriptionActionPending}
+            size="sm"
+            type="button"
+            onClick={() => {
+              void save({ description })
+            }}
+          >
+            {t("project.save")}
+          </Button>
+          <Button
+            disabled={pending || descriptionActionPending}
+            size="sm"
+            type="button"
+            variant="ghost"
+            onClick={() => {
+              setDescription(initiative.description ?? "")
+              serverDescription.current = initiative.description ?? ""
+              descriptionBaseHash.current = initiative.descriptionHash
+              freshDescription.current = null
+              setDescriptionRemoteChanged(false)
+              setDescriptionConflict(false)
+              setError(null)
+            }}
+          >
+            {t("project.cancel")}
+          </Button>
+        </div>
+      ) : null}
+      {descriptionRemoteChanged || descriptionConflict ? (
+        <Alert className="mt-2">
+          <AlertDescription>
+            {descriptionConflict
+              ? t("common.descriptionConflict")
+              : t("common.descriptionChangedWhileEditing")}
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button
+                disabled={pending || descriptionActionPending}
+                size="sm"
+                type="button"
+                variant="outline"
+                onClick={() => void reloadDescription()}
+              >
+                {t("common.reloadDescription")}
+              </Button>
+              {descriptionConflict ? (
+                <Button
+                  disabled={pending || descriptionActionPending}
+                  size="sm"
+                  type="button"
+                  onClick={() => void saveDescriptionAnyway()}
+                >
+                  {t("common.saveDescriptionAnyway")}
+                </Button>
+              ) : null}
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+    </>
+  )
+
   return (
     <div
       className="flex min-h-full min-w-0 flex-col"
@@ -448,78 +549,21 @@ function InitiativeDetailPage() {
               }}
               onChange={(event) => setName(event.currentTarget.value)}
             />
-            <div className="mt-1">
-              <RichEditor
-                aria-label={t("initiatives.description")}
-                disabled={pending || descriptionActionPending}
-                placeholder={t("initiatives.descriptionPlaceholder")}
-                testId="initiative-description"
+            {data.collabEnabled &&
+            context.shell.authenticated &&
+            !context.shell.needsWorkspace ? (
+              <CollabDescription
+                entity="initiative"
+                entityId={initiative.id}
+                fallback={normalDescription}
+                readonly={false}
+                user={context.shell.user}
                 value={description}
-                variant="document"
                 onChange={setDescription}
               />
-            </div>
-            {descriptionDirty ? (
-              <div className="mt-2 flex gap-2">
-                <Button
-                  disabled={pending || descriptionActionPending}
-                  size="sm"
-                  type="button"
-                  onClick={() => {
-                    void save({ description })
-                  }}
-                >
-                  {t("project.save")}
-                </Button>
-                <Button
-                  disabled={pending || descriptionActionPending}
-                  size="sm"
-                  type="button"
-                  variant="ghost"
-                  onClick={() => {
-                    setDescription(initiative.description ?? "")
-                    serverDescription.current = initiative.description ?? ""
-                    descriptionBaseHash.current = initiative.descriptionHash
-                    freshDescription.current = null
-                    setDescriptionRemoteChanged(false)
-                    setDescriptionConflict(false)
-                    setError(null)
-                  }}
-                >
-                  {t("project.cancel")}
-                </Button>
-              </div>
-            ) : null}
-            {descriptionRemoteChanged || descriptionConflict ? (
-              <Alert className="mt-2">
-                <AlertDescription>
-                  {descriptionConflict
-                    ? t("common.descriptionConflict")
-                    : t("common.descriptionChangedWhileEditing")}
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    <Button
-                      disabled={pending || descriptionActionPending}
-                      size="sm"
-                      type="button"
-                      variant="outline"
-                      onClick={() => void reloadDescription()}
-                    >
-                      {t("common.reloadDescription")}
-                    </Button>
-                    {descriptionConflict ? (
-                      <Button
-                        disabled={pending || descriptionActionPending}
-                        size="sm"
-                        type="button"
-                        onClick={() => void saveDescriptionAnyway()}
-                      >
-                        {t("common.saveDescriptionAnyway")}
-                      </Button>
-                    ) : null}
-                  </div>
-                </AlertDescription>
-              </Alert>
-            ) : null}
+            ) : (
+              normalDescription
+            )}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
