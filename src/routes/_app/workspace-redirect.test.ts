@@ -129,6 +129,7 @@ test("a non-member of the destination keeps today's not-found error", async () =
   expect(vi.mocked(locateRecordInOtherWorkspacesFn)).toHaveBeenCalledWith({
     data: { id: "hidden-id", recordType: "issue" },
   })
+  expect(getIssueGithubPrFn).not.toHaveBeenCalled()
 })
 
 test("any other read refusal is re-thrown without a lookup", async () => {
@@ -139,20 +140,26 @@ test("any other read refusal is re-thrown without a lookup", async () => {
   })
   expect(error).toBe(forbidden)
   expect(vi.mocked(locateRecordInOtherWorkspacesFn)).not.toHaveBeenCalled()
+  expect(getIssueGithubPrFn).not.toHaveBeenCalled()
 })
 
 test("a readable issue in the current workspace does not redirect", async () => {
+  const githubPr = {
+    enabled: true,
+    link: { availability: "unavailable" as const, linkId: "github-link" },
+  }
   vi.mocked(getIssueFn).mockResolvedValueOnce({
     issue: { id: "here-id", projectId: null },
   } as never)
+  vi.mocked(getIssueGithubPrFn).mockResolvedValueOnce(githubPr)
   const { value, error } = await load(issueLoader, {
-    issueId: "here-id",
+    issueId: "requested-id",
   })
   expect(error).toBeNull()
   expect((value as { issue: { id: string } }).issue.id).toBe("here-id")
   expect(getIssueGithubPrFn).toHaveBeenCalledExactlyOnceWith({
     data: { issueId: "here-id" },
   })
-  expect(value).toMatchObject({ githubPr: { enabled: false, link: null } })
+  expect(value).toHaveProperty("githubPr", githubPr)
   expect(vi.mocked(locateRecordInOtherWorkspacesFn)).not.toHaveBeenCalled()
 })
