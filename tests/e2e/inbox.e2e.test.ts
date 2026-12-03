@@ -2,6 +2,7 @@ import {
   type Browser,
   expect,
   type Page,
+  type Response,
   type Route,
   test,
 } from "@playwright/test"
@@ -620,6 +621,366 @@ test("responde pelo Inbox a um intake já aberto na sessão", async ({
     await bia.getByRole("link", { name: "Inbox", exact: true }).first().click()
     await decisionsTab.click()
     await expect(decision).toHaveCount(0)
+  } finally {
+    await biaContext.close()
+  }
+})
+
+/**
+ * CIN-136: the decisions queue pages like the notification list. 202
+ * intakes waiting on an answer: the first page holds 100, "load more"
+ * reaches the rest, and a decision answered in the meantime is gone from
+ * the next load — it does not come back on the page after it. The extra
+ * page also fails twice on purpose: a revalidation whose own refetch dies
+ * under an in-flight click (F2), and an interrupted request (F1) — both
+ * show the alert, keep the button actionable, and the retry lands.
+ */
+test("fila de decisões pagina; falha de página alerta e o clique seguinte recupera", async ({
+  browser,
+  page: ana,
+}) => {
+  test.setTimeout(180_000)
+  const { bia, biaContext } = await setupPair(browser, ana)
+  try {
+    // Bia creates the first intake through the form and the request and the
+    // reply of the real creation are captured to replay the rest.
+    await bia.getByTestId("sidebar-team-intakes").first().click()
+    await bia.getByRole("link", { name: "Novo intake" }).first().click()
+    await bia.getByRole("textbox", { name: "Título" }).fill("Intake 0000")
+    await bia
+      .getByRole("textbox", { name: "Contexto" })
+      .fill("Contexto do lote.")
+    await bia
+      .getByRole("textbox", { name: "Resultado esperado" })
+      .fill("Fila de decisões paginada.")
+    const [createRequest, createResponse] = await Promise.all([
+      bia.waitForRequest((request) =>
+        isServerFnCall("createIntakeFn")(new URL(request.url())),
+      ),
+      bia.waitForResponse((response) =>
+        isServerFnCall("createIntakeFn")(new URL(response.url())),
+      ),
+      bia.getByTestId("intake-submit").click(),
+    ])
+    await expect(bia).toHaveURL(/\/intakes\/[0-9a-f-]+\?team=/)
+    const firstId = new URL(bia.url()).pathname.split("/").at(-1) ?? ""
+    const template = createRequest.postData() ?? ""
+    const headers = {
+      "content-type": "application/json",
+      origin: new URL(createRequest.url()).origin,
+      referer: createRequest.headers().referer ?? bia.url(),
+      "x-server-function-format":
+        createRequest.headers()["x-server-function-format"],
+    }
+    // The server-function reply is a serialized envelope, so the ids are
+    // read from the quoted uuids it carries; the ones that repeat in every
+    // reply are the team and workspace the intake was created under.
+    const uuidsIn = (text: string) =>
+      text.match(
+        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g,
+      ) ?? []
+    const createText = await createResponse.text()
+    expect(uuidsIn(createText)).toContain(firstId)
+    const fixed = [...new Set(uuidsIn(createText))].filter(
+      (id) => id !== firstId,
+    )
+
+    // 201 more intakes through the same server function: the app's own
+    // write path, only the title changes. Their ids come from each reply.
+    const ids = [firstId]
+    const batch = 10
+    const titles = Array.from(
+      { length: 201 },
+      (_, index) => `Intake ${String(index + 1).padStart(4, "0")}`,
+    )
+    for (let start = 0; start < titles.length; start += batch) {
+      const responses = await Promise.all(
+        titles.slice(start, start + batch).map((title) =>
+          bia.request.post(createRequest.url(), {
+            data: template.split("Intake 0000").join(title),
+            headers,
+          }),
+        ),
+      )
+      for (const response of responses) {
+        expect(response.status()).toBe(200)
+        const created = uuidsIn(await response.text()).filter(
+          (id) => !fixed.includes(id),
+        )
+        if (created.length !== 1)
+          throw new Error(
+            `createIntake reply ids: ${created.join(",") || "none"}`,
+          )
+        ids.push(created[0])
+      }
+    }
+
+    // Ana asks on the first intake through the page, then the same question
+    // goes to every other intake: each one becomes a wait for Bia.
+    await gotoHydrated(ana, `/intakes/${firstId}`)
+    const [askRequest] = await Promise.all([
+      ana.waitForRequest((request) =>
+        isServerFnCall("requestIntakeClarificationFn")(new URL(request.url())),
+      ),
+      (async () => {
+        await ana
+          .getByRole("textbox", { name: "Pergunta" })
+          .fill("Qual resultado a equipe espera?")
+        await ana.getByRole("button", { name: "Pedir esclarecimento" }).click()
+      })(),
+    ])
+    const askTemplate = askRequest.postData() ?? ""
+    const askHeaders = {
+      "content-type": "application/json",
+      origin: new URL(askRequest.url()).origin,
+      referer: ana.url(),
+      "x-server-function-format":
+        askRequest.headers()["x-server-function-format"],
+    }
+    for (let start = 1; start < ids.length; start += batch) {
+      const responses = await Promise.all(
+        ids.slice(start, start + batch).map((id) =>
+          ana.request.post(askRequest.url(), {
+            data: askTemplate.split(firstId).join(id),
+            headers: askHeaders,
+          }),
+        ),
+      )
+      for (const response of responses) expect(response.status()).toBe(200)
+    }
+
+    // The queue: 100 first rows, then the rest through "load more".
+    await gotoHydrated(bia, "/inbox?tab=decisions")
+    const queue = bia.getByTestId("pending-decision-rows")
+    await expect(queue).toHaveAttribute("data-row-count", "100")
+    const loadMore = bia.getByTestId("pending-decisions-load-more")
+    await expect(loadMore).toBeVisible()
+    // Rows keep linking to the record where the decision happens.
+    await expect(
+      bia.getByTestId("pending-decision-row").first().getByRole("link"),
+    ).toHaveAttribute("href", /\/intakes\//)
+    // The answered wait is the first row; its address proves later that a
+    // resolved intake never re-enters a page.
+    const answeredHref = await bia
+      .getByTestId("pending-decision-row")
+      .first()
+      .getByRole("link")
+      .getAttribute("href")
+
+    // Review F2: a "load more" held in flight while the first page
+    // revalidates, and the refresh's own refetch of the extra page then
+    // fails. The click's page call is held at the network layer; the
+    // client router then revalidates the route loader in place — no
+    // remount, the section keeps its depth and epoch bookkeeping, and the
+    // proof it happened is the refresh itself re-issuing the page call for
+    // the new generation (a remounted section, at depth 0, never would).
+    // A still-pending old request is no reason to lock the button: the
+    // failed refresh hands it back while the old call is still held. The
+    // retry from the current cursor then holds its own answer, and only
+    // the current response advances the queue.
+    const decisionsCall = (url: URL) =>
+      isServerFnCall("listPendingDecisionsFn")(url) &&
+      url.searchParams.get("payload")?.includes("cursor") === true
+    let mode: "hold" | "reject" | "hold-retry" | "free" = "hold"
+    let cursorCalls = 0
+    const barrier = {
+      held: null as (() => void) | null,
+      release: null as (() => void) | null,
+    }
+    const retry = {
+      held: null as (() => void) | null,
+      release: null as (() => void) | null,
+    }
+    const held = new Promise<void>((resolve) => {
+      barrier.held = resolve
+    })
+    const released = new Promise<void>((resolve) => {
+      barrier.release = resolve
+    })
+    const retryHeld = new Promise<void>((resolve) => {
+      retry.held = resolve
+    })
+    const retryReleased = new Promise<void>((resolve) => {
+      retry.release = resolve
+    })
+    // Cursor calls carry the same payload, so the requests share one URL:
+    // they are told apart by the handler's own call count, and each held
+    // answer is captured from its route object.
+    let resolveHeldAnswer: (answer: Response | null) => void = () => {}
+    const heldAnswer = new Promise<Response | null>((resolve) => {
+      resolveHeldAnswer = resolve
+    })
+    let resolveRetryAnswer: (answer: Response | null) => void = () => {}
+    const retryAnswer = new Promise<Response | null>((resolve) => {
+      resolveRetryAnswer = resolve
+    })
+    const holdThenFail = async (route: Route) => {
+      cursorCalls += 1
+      if (mode === "hold") {
+        mode = "reject"
+        barrier.held?.()
+        barrier.held = null
+        void released
+          .then(async () => {
+            await route.continue()
+            return route.request().response()
+          })
+          .then(resolveHeldAnswer)
+        return
+      }
+      if (mode === "reject") {
+        mode = "hold-retry"
+        await route.abort()
+        return
+      }
+      if (mode === "hold-retry") {
+        mode = "free"
+        retry.held?.()
+        retry.held = null
+        void retryReleased
+          .then(async () => {
+            await route.continue()
+            return route.request().response()
+          })
+          .then(resolveRetryAnswer)
+        return
+      }
+      await route.continue()
+    }
+    await bia.route(decisionsCall, holdThenFail)
+    try {
+      await loadMore.click()
+      await held
+      const [refreshCall] = await Promise.all([
+        bia.waitForRequest((request) => decisionsCall(new URL(request.url()))),
+        bia.evaluate(() => {
+          const router = window.__TSR_ROUTER__
+          if (!router) throw new Error("TanStack client router not available")
+          return router.invalidate()
+        }),
+      ])
+      expect(decisionsCall(new URL(refreshCall.url()))).toBe(true)
+      // The revalidation re-issued the extra page on its own: a second
+      // cursor call, on top of the held one — the section kept its depth
+      // through the reload instead of remounting at zero.
+      await expect.poll(() => cursorCalls).toBe(2)
+      await expect(bia.getByRole("alert")).toHaveText("Algo deu errado")
+      await expect(queue).toHaveAttribute("data-row-count", "100")
+      // The alert, the reset queue and the actionable button all land
+      // while the old request is still pending: a red on the reviewed
+      // candidate, whose dead click holds the flag until that answer.
+      await expect(loadMore).toBeEnabled()
+      // The retry starts from the current first page's cursor and holds
+      // its own answer at the network layer.
+      const [retryCall] = await Promise.all([
+        bia.waitForRequest((request) => decisionsCall(new URL(request.url()))),
+        loadMore.click(),
+      ])
+      expect(decisionsCall(new URL(retryCall.url()))).toBe(true)
+      await retryHeld
+      await expect(loadMore).toBeDisabled()
+      // The superseded answer now arrives out of order. Dropped by the
+      // epoch, it neither re-adds rows nor frees the button: only the
+      // valid retry holds it, and the queue waits for the current answer.
+      if (!barrier.release) throw new Error("held call never armed")
+      barrier.release()
+      expect((await heldAnswer)?.status()).toBe(200)
+      await expect(queue).toHaveAttribute("data-row-count", "100")
+      await expect(loadMore).toBeDisabled()
+      // Only the current response advances the queue and clears the error.
+      if (!retry.release) throw new Error("retry call never armed")
+      retry.release()
+      expect((await retryAnswer)?.status()).toBe(200)
+      await expect(queue).toHaveAttribute("data-row-count", "200")
+      await expect(bia.getByRole("alert")).toHaveCount(0)
+      await expect(loadMore).toBeEnabled()
+    } finally {
+      barrier.release?.()
+      retry.release?.()
+      await bia.unrouteAll({ behavior: "wait" })
+    }
+
+    // Review F3: refresh both extra pages successfully after a decision on
+    // the third page is answered elsewhere. The updated count can only come
+    // from applying the refreshed pages and following the second cursor.
+    await loadMore.click()
+    await expect(queue).toHaveAttribute("data-row-count", "202")
+    await expect(loadMore).toHaveCount(0)
+    const thirdPageId = ids.at(-1)
+    if (!thirdPageId) throw new Error("Missing intake on the third page")
+    const resolver = await biaContext.newPage()
+    try {
+      await gotoHydrated(resolver, `/intakes/${thirdPageId}`)
+      const response = "Resposta da última página."
+      await resolver.getByRole("textbox", { name: "Resposta" }).fill(response)
+      await resolver.getByRole("button", { name: "Registrar resposta" }).click()
+      await expect(resolver.getByTestId("intake-clarification")).toContainText(
+        response,
+      )
+    } finally {
+      await resolver.close()
+    }
+    await expect(queue).toHaveAttribute("data-row-count", "202")
+    await bia.evaluate(() => {
+      const router = window.__TSR_ROUTER__
+      if (!router) throw new Error("TanStack client router not available")
+      return router.invalidate()
+    })
+    await expect(queue).toHaveAttribute("data-row-count", "201")
+    await expect(loadMore).toHaveCount(0)
+    await expect(bia.getByRole("alert")).toHaveCount(0)
+
+    // Answer the first visible wait from its own row: the decision happens
+    // on the intake page, and the queue only reads the result.
+    await bia
+      .getByTestId("pending-decision-row")
+      .first()
+      .getByRole("link")
+      .click()
+    await expect(bia.getByTestId("intake-status")).toHaveText(
+      "Precisa de informação",
+    )
+    await bia
+      .getByRole("textbox", { name: "Resposta" })
+      .fill("Resposta do lote.")
+    await bia.getByRole("button", { name: "Registrar resposta" }).click()
+
+    // Back to the queue by the sidebar link: the answered intake is gone
+    // for good and the remounted section re-reads the first page at 100.
+    await bia.getByRole("link", { name: "Inbox", exact: true }).first().click()
+    await bia.getByTestId("inbox-tab-decisions").click()
+    await expect(queue).toHaveAttribute("data-row-count", "100")
+    await expect(loadMore).toBeVisible()
+
+    // Review F1: a transport failure of the extra-page call, interrupted
+    // for real. The alert carries the catalog message, the count does not
+    // advance on the failure, and the button becomes clickable again; the
+    // next attempt loads the page and clears the error.
+    const failCursorCall = (route: Route) => route.abort()
+    await bia.route(decisionsCall, failCursorCall)
+    try {
+      await loadMore.click()
+      await expect(bia.getByRole("alert")).toHaveText("Algo deu errado")
+      await expect(queue).toHaveAttribute("data-row-count", "100")
+      await expect(loadMore).toBeEnabled()
+      await bia.unroute(decisionsCall, failCursorCall)
+      await loadMore.click()
+      await expect(queue).toHaveAttribute("data-row-count", "200")
+      await expect(bia.getByRole("alert")).toHaveCount(0)
+      await expect(loadMore).toHaveCount(0)
+      await expect(
+        bia
+          .getByTestId("pending-decision-row")
+          .filter({ has: bia.locator(`a[href="${answeredHref}"]`) }),
+      ).toHaveCount(0)
+    } finally {
+      await bia.unrouteAll({ behavior: "wait" })
+    }
+
+    // Leaving the tab and coming back re-reads the first page cleanly.
+    await bia.getByTestId("inbox-tab-all").click()
+    await bia.getByTestId("inbox-tab-decisions").click()
+    await expect(queue).toHaveAttribute("data-row-count", "100")
   } finally {
     await biaContext.close()
   }
