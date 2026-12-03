@@ -61,13 +61,17 @@ async function activateAccount(page: Page, name: string, email: string) {
 
 async function createWorkspace(page: Page, name: string) {
   await expect(page).toHaveURL(/\/onboarding$/)
+  const submit = page.getByRole("button", { name: "Continuar" })
+  await expect(submit).toBeEnabled()
   await page.getByRole("textbox", { name: "Nome do workspace" }).fill(name)
-  await page.getByRole("button", { name: "Continuar" }).click()
-  await expect(page).toHaveURL(/\/issues$/)
+  await submit.click()
+  await expect(page).toHaveURL(/\/[^/]+\/issues$/)
 }
 
 async function inviteMember(page: Page, email: string) {
-  await gotoHydrated(page, "/settings/members")
+  const settings = new URL(page.url())
+  settings.searchParams.set("settings", "members")
+  await gotoHydrated(page, settings.href)
   const panel = page.locator("section", {
     has: page.getByRole("heading", { name: "Membros" }),
   })
@@ -1070,14 +1074,19 @@ function fakeBotTransport() {
 async function createIntake(page: Page, title: string) {
   await page.getByTestId("sidebar-team-intakes").first().click()
   await page.getByRole("link", { name: "Novo intake" }).first().click()
-  await page.getByRole("textbox", { name: "Título" }).fill(title)
+  const titleField = page.getByRole("textbox", { name: "Título" })
+  const submit = page.getByTestId("intake-submit")
+  await expect(async () => {
+    await titleField.fill(title)
+    await expect(submit).toBeEnabled({ timeout: 2_000 })
+  }).toPass({ timeout: 20_000 })
   await page
     .getByRole("textbox", { name: "Contexto" })
     .fill("Contexto da prova do link.")
   await page
     .getByRole("textbox", { name: "Resultado esperado" })
     .fill("O link entregue abre a decisão.")
-  await page.getByTestId("intake-submit").click()
+  await submit.click()
   await expect(page).toHaveURL(/\/intakes\/[0-9a-f-]+/)
   const url = page.url()
   const id = new URL(url).pathname.split("/").at(-1) ?? ""
