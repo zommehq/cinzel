@@ -439,7 +439,6 @@ const announcedEvent = alias(activityEvent, "announced_event")
 const requeueLink = alias(telegramConnection, "requeue_link")
 const requeueMember = alias(workspaceMembership, "requeue_member")
 const requeueRow = alias(telegramDelivery, "requeue_row")
-const requeueSlot = alias(telegramDelivery, "requeue_slot")
 const requeueProject = alias(project, "requeue_project")
 const markerLink = alias(telegramConnection, "marker_link")
 const markerMember = alias(workspaceMembership, "marker_member")
@@ -505,55 +504,120 @@ const announcedOccurrence = sql`exists (
   where ${announcedOccurrenceMatch})`
 
 /**
- * An announced occurrence whose Telegram admission is still owed (F1), and
- * re-gradable on THIS pass: the event carries the announce-time marker (it
- * was eligible on the channel and its fan-out hit the quota), the live
- * link still carries the authorization generation the marker recorded (a
+ * The per-link re-offer budget and the owed occurrences ranked against it
+ * (review F1). The event carrying the admission debt (F1) is re-gradable on
+ * THIS pass only if: the event carries the announce-time marker (it was
+ * eligible on the channel and its fan-out hit the quota), the live link
+ * still carries the authorization generation the marker recorded (a
  * reconnect or a re-confirmation rotates `authVersion`: the reminder was
  * owed to the old authorization, and a fresh one must not inherit it —
  * least of all after a disconnect cascaded away rows that had already been
- * sent), the recipient is still a member with the category switch on, the
- * link carries no queue row for the event, and the link's capacity is
- * open under the same criterion the fan-out enforces (actionable rows
- * under the cap, total pending under twice it). The slot test belongs
- * here, not only in the fan-out: without it a wall of full-quota links
- * would keep the oldest owed occurrences in the candidate window every
- * hour, re-fanning refusals and starving newer projects out of the
- * `pendingDecisionsBatchMax` bound. An occurrence that cannot be admitted
- * now simply leaves the candidate set and comes back when a slot opens.
+ * sent), the recipient is still a member with the category switch on, and
+ * the link carries no queue row for the event. On top of that the
+ * occurrence must sit within its link's free budget: `requeue_budget`
+ * counts pending deliveries for each live link (bounded counts, under the same
+ * split the fan-out enforces on the insert — actionable rows under the cap,
+ * total pending under twice it) and keeps `min(cap − actionable, 2·cap −
+ * total)` free admissions; `requeue_ranked` numbers the owed occurrences of
+ * each link by their own cycle age, tie-broken by project id, and only the
+ * first `<budget>` rows are candidates. A boolean "a slot is open" is not
+ * enough here: with a wall of owed rows on one link, every row would pass
+ * the predicate, the insert would fill the single slot on the first one,
+ * and the refusals would still have spent the whole `pendingDecisionsBatchMax`
+ * window, starving every other link's re-offer and every first announcement
+ * out of the pass. The INSERT quotas stay authoritative — the backlog can
+ * move between this read and the write, and a row over budget then meets
+ * the same refusal. An occurrence outside the budget simply leaves the
+ * candidate set and comes back when a slot opens.
  */
-function pendingTelegramAdmission(): SQL {
-  return sql`exists (
-  select 1 from ${activityEvent} as ${announcedEvent}
-  join ${telegramConnection} as ${requeueLink} on ${requeueLink.userId} = json_extract(${announcedEvent.payload}, '$.recipientUserId')
-    and ${requeueLink.workspaceId} = ${announcedEvent.workspaceId}
-    and ${requeueLink.chatIdCipher} is not null
-    and ${requeueLink.authVersion} is not null
-    and ${requeueLink.authVersion} = json_extract(${announcedEvent.payload}, '$.queue.authVersion')
-  join ${workspaceMembership} as ${requeueMember} on ${requeueMember.userId} = ${requeueLink.userId}
-    and ${requeueMember.workspaceId} = ${requeueLink.workspaceId}
-  where ${announcedOccurrenceMatch}
-    and not exists (
-      select 1 from ${telegramDelivery} as ${requeueRow}
-      where ${requeueRow.connectionId} = ${requeueLink.id}
-        and ${requeueRow.eventId} = ${announcedEvent.id}
-    )
-    and exists (
-      select 1 from ${userPreference}
-      where ${userPreference.userId} = ${requeueLink.userId}
-        and ${userPreference.workspaceId} = ${requeueLink.workspaceId}
-        and ${userPreference.value} = ${notificationPreferenceOn}
-        and ${userPreference.key} = ${preferenceKeyCaseSql(announcedEvent.type, "telegram")}
-    )
-    and (select count(*) from (select 1 from ${telegramDelivery} as ${requeueSlot}
-      where ${requeueSlot.connectionId} = ${requeueLink.id}
-        and ${requeueSlot.status} = 'pending'
-        and (${requeueSlot.lastError} is null or ${requeueSlot.lastError} != ${telegramDecisionSuspended})
-      limit ${telegramPendingCap})) < ${telegramPendingCap}
-    and (select count(*) from (select 1 from ${telegramDelivery} as ${requeueSlot}
-      where ${requeueSlot.connectionId} = ${requeueLink.id}
-        and ${requeueSlot.status} = 'pending'
-      limit ${telegramPendingCap} * 2)) < ${telegramPendingCap} * 2)`
+function requeueBudgetCtes(db: AppDatabase, dueBefore: number) {
+  // The projection is one raw fragment with static alias qualifications:
+  // interpolated columns of a single-table CTE projection lose their table
+  // prefix, which would rebind the correlated `id` to the inner delivery
+  // row (same hand-written alias style as the fan-out's insert-select).
+  // The explicit aliases are read back by name below.
+  const linkBudget = db.$with("requeue_budget").as(
+    db
+      .select({
+        linkId: sql<string>`requeue_link.id`.as("linkId"),
+        slots: sql<number>`min(
+          ${telegramPendingCap} - (select count(*) from (select 1 from ${telegramDelivery} as requeue_slot
+            where requeue_slot.connectionId = requeue_link.id
+              and requeue_slot.status = 'pending'
+              and (requeue_slot.lastError is null or requeue_slot.lastError != ${telegramDecisionSuspended})
+            limit ${telegramPendingCap})),
+          ${telegramPendingCap} * 2 - (select count(*) from (select 1 from ${telegramDelivery} as requeue_slot
+            where requeue_slot.connectionId = requeue_link.id
+              and requeue_slot.status = 'pending'
+            limit ${telegramPendingCap} * 2)))`.as("slots"),
+      })
+      .from(requeueLink)
+      .where(
+        and(
+          isNotNull(requeueLink.chatIdCipher),
+          isNotNull(requeueLink.authVersion),
+        ),
+      ),
+  )
+  const ranked = db.$with("requeue_ranked").as(
+    db
+      .select({
+        projectId: sql`${project.id}`.as("projectId"),
+        rank: sql<number>`row_number() over (
+          partition by ${requeueLink.id}
+          order by ${project.lastUpdateAt}, ${project.id})`.as("rank"),
+        // The budget is read from the budget CTE by name: a subquery field
+        // of a preceding CTE is not usable as a join target or projection
+        // field on this builder path. The join on the live link already
+        // holds the same row `requeue_budget` emits (its filter is exactly
+        // the link predicate above), so the correlated lookup always hits;
+        // a miss would read NULL and fall out of every budget, failing
+        // closed.
+        slots: sql<number>`(select requeue_budget.slots
+          from requeue_budget
+          where requeue_budget.linkId = requeue_link.id)`.as("slots"),
+      })
+      .from(project)
+      .innerJoin(announcedEvent, announcedOccurrenceMatch)
+      .innerJoin(
+        requeueLink,
+        and(
+          sql`${requeueLink.userId} = json_extract(${announcedEvent.payload}, '$.recipientUserId')`,
+          eq(requeueLink.workspaceId, announcedEvent.workspaceId),
+          isNotNull(requeueLink.chatIdCipher),
+          isNotNull(requeueLink.authVersion),
+          sql`${requeueLink.authVersion} = json_extract(${announcedEvent.payload}, '$.queue.authVersion')`,
+        ),
+      )
+      .innerJoin(
+        requeueMember,
+        and(
+          eq(requeueMember.userId, requeueLink.userId),
+          eq(requeueMember.workspaceId, requeueLink.workspaceId),
+        ),
+      )
+      .where(
+        and(
+          overdueProjectCondition(dueBefore),
+          sql`not exists (
+          select 1 from ${telegramDelivery} as ${requeueRow}
+          where ${requeueRow.connectionId} = ${requeueLink.id}
+            and ${requeueRow.eventId} = ${announcedEvent.id})`,
+          sql`exists (
+          select 1 from ${userPreference}
+          where ${userPreference.userId} = ${requeueLink.userId}
+            and ${userPreference.workspaceId} = ${requeueLink.workspaceId}
+            and ${userPreference.value} = ${notificationPreferenceOn}
+            and ${userPreference.key} = ${preferenceKeyCaseSql(announcedEvent.type, "telegram")})`,
+        ),
+      ),
+  )
+  // This project's current occurrence ranks inside its link's budget.
+  const owedWithinBudget = sql`exists (
+  select 1 from requeue_ranked
+  where requeue_ranked.projectId = ${project.id}
+    and requeue_ranked.rank <= requeue_ranked.slots)`
+  return { ctes: [linkBudget, ranked], owedWithinBudget }
 }
 
 /**
@@ -575,8 +639,9 @@ function pendingTelegramAdmission(): SQL {
  * announce, marked by `overdueEventPayload` — stays a
  * candidate for the queue re-admission alone (F1): a later pass re-runs
  * the Telegram fan-out for the same event — no second event, no second
- * notice — while the same authorization generation stands and a quota
- * slot is open. A reconnected or re-confirmed authorization, a replaced
+ * notice — while the same authorization generation stands and the row
+ * ranks inside the link's free quota budget (see `requeueBudgetCtes`). A
+ * reconnected or re-confirmed authorization, a replaced
  * cycle, an opt-out or a filled quota keeps the occurrence out: the debt
  * is to the generation that was owed it, never to a successor, and never
  * at the cost of the batch bound.
@@ -594,12 +659,14 @@ export async function emitOverdueUpdateReminders(
     ),
   )
   const dueBefore = now.getTime() - updateCadenceDays * dayMs
+  const { ctes, owedWithinBudget } = requeueBudgetCtes(db, dueBefore)
   const candidates = await db
+    .with(...ctes)
     .select({
       lastUpdateAt: project.lastUpdateAt,
       leadUserId: project.leadUserId,
       projectId: project.id,
-      requeue: sql<number>`(${pendingTelegramAdmission()})`,
+      requeue: sql<number>`(${owedWithinBudget})`,
       workspaceId: project.workspaceId,
     })
     .from(project)
@@ -608,15 +675,21 @@ export async function emitOverdueUpdateReminders(
         overdueProjectCondition(dueBefore),
         // Cheap pre-filter of announced (cycle, recipient) occurrences: a
         // lead who was already told about this cycle is not re-candidate —
-        // unless the occurrence's Telegram admission is still owed (F1):
-        // the event was written but the per-link queue cap refused its
-        // row, and the pass must come back for it below, against the same
-        // event. The per-write guard below stays authoritative (two crons
-        // racing never double-write the same occurrence).
-        sql`(not ${announcedOccurrence} or ${pendingTelegramAdmission()})`,
+        // unless the occurrence's Telegram admission is still owed (F1) AND
+        // inside its link's free budget: the event was written but the
+        // per-link queue cap refused its row, and the pass comes back for
+        // it below, against the same event — but only for as many rows as
+        // the link can actually admit, so a wall of owed rows on one link
+        // cannot spend the batch window. The per-write guard below stays
+        // authoritative (two crons racing never double-write the same
+        // occurrence, and a quota that moved since this read still meets
+        // the insert's refusal).
+        sql`(not ${announcedOccurrence} or ${owedWithinBudget})`,
       ),
     )
-    .orderBy(asc(project.lastUpdateAt))
+    // Cycle age first; the id keeps the page deterministic when instants
+    // tie (the same order the per-link rank uses).
+    .orderBy(asc(project.lastUpdateAt), asc(project.id))
     .limit(limit)
 
   let emitted = 0

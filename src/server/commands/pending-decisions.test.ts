@@ -1128,12 +1128,14 @@ describe("emitOverdueUpdateReminders", () => {
     ).toHaveLength(1)
 
     // One parked row leaves the queue: exactly one total-ceiling slot is
-    // free, so exactly one owed row comes back (the actionable quota was
-    // never the wall), and the batch bound still holds the pass.
+    // free, so the per-link budget keeps exactly the OLDEST owed row in
+    // the window (the actionable quota was never the wall) — the other
+    // forty-nine owed rows leave the candidate set instead of spending
+    // the batch bound on refusals.
     await closeParked(db, "starve-wall-0")
     expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
       emitted: 0,
-      examined: pendingDecisionsBatchMax,
+      examined: 1,
     })
     expect(await rowsOfType(db, owner.userId)).toBe(1)
   })
@@ -1182,6 +1184,262 @@ describe("emitOverdueUpdateReminders", () => {
     expect(
       await eventsForTarget(db, "project.update_overdue", newer),
     ).toHaveLength(1)
+  })
+
+  test.each(["total", "actionable"] as const)(
+    "one free slot at the %s ceiling re-offers the oldest debt and announces a newer project on the same tick",
+    async (ceiling) => {
+      // Review F1: the owed wall of a jammed link may only enter the batch
+      // window up to that link's free budget (the smaller of the two
+      // quotas), oldest occurrence first. A flood of owed reminders on one
+      // link must not spend the whole page: the same tick that re-offers
+      // the debt must also carry the second link's owed re-offer and the
+      // first announcement of a newer project.
+      const db = createMemoryDb()
+      const owner = await seedOwner(db)
+      const peer = await seedMember(db, {
+        role: "member",
+        workspaceId: owner.workspaceId,
+      })
+      const { confirmed, linkRow } = await linkTelegram(db, owner)
+      const peerLink = await linkTelegram(db, {
+        ...peer,
+        workspaceId: owner.workspaceId,
+      })
+      for (const actor of [owner.actor, peer.actor]) {
+        await setTelegramNotificationPreference(db, actor, {
+          enabled: true,
+          event: "project_update_overdue",
+          now: NOW,
+        })
+      }
+      const fillOwnerWall =
+        ceiling === "total" ? fillParkedQuota : fillActionableQuota
+      await fillOwnerWall(
+        db,
+        owner,
+        confirmed.connectionId,
+        linkRow,
+        "owner-wall",
+      )
+      await fillParkedQuota(
+        db,
+        { userId: peer.userId, workspaceId: owner.workspaceId },
+        peerLink.confirmed.connectionId,
+        peerLink.linkRow,
+        "peer-wall",
+      )
+      let floodOldestId = ""
+      for (let index = 0; index < pendingDecisionsBatchMax + 10; index += 1) {
+        const seeded = await seedOverdueProject(
+          db,
+          owner,
+          `Flood ${index}`,
+          owner.userId,
+          ago(30 - index / 10),
+        )
+        if (index === 0) floodOldestId = seeded.id
+      }
+      const owed = await seedOverdueProject(
+        db,
+        owner,
+        "Peer owed",
+        peer.userId,
+        ago(9),
+      )
+
+      // Two passes announce all 61 occurrences (the page bound splits them
+      // 50 + 11); both walls refuse every Telegram row, so every one of
+      // them is now an owed debt on its link.
+      expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+        emitted: pendingDecisionsBatchMax,
+        examined: pendingDecisionsBatchMax,
+      })
+      expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+        emitted: 11,
+        examined: 11,
+      })
+      expect(await rowsOfType(db, owner.userId)).toBe(0)
+      expect(await rowsOfType(db, peer.userId)).toBe(0)
+
+      // The owner link gets one free slot, the peer link two. A project a
+      // third pass could announce for the peer is created now, unannounced.
+      await closeParked(db, "owner-wall-0")
+      await closeParked(db, "peer-wall-0")
+      await closeParked(db, "peer-wall-1")
+      const newer = (
+        await seedOverdueProject(
+          db,
+          owner,
+          "Newer eligible",
+          peer.userId,
+          ago(8),
+        )
+      ).id
+
+      // The discriminating tick: the flood's 60 owed rows would fill the
+      // page, but the owner link has budget for exactly its oldest debt,
+      // so the window holds three rows and all three admissions land on
+      // this single tick.
+      expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+        emitted: 1,
+        examined: 3,
+      })
+      expect(await rowsOfType(db, owner.userId)).toBe(1)
+      expect(await rowsOfType(db, peer.userId)).toBe(2)
+      // The owner row answers the OLDEST owed flood occurrence, the peer
+      // rows answer its owed debt and the new announcement — each on
+      // exactly one event (the re-offer never repeats the event).
+      const floodEvents = await eventsForTarget(
+        db,
+        "project.update_overdue",
+        floodOldestId,
+      )
+      expect(floodEvents).toHaveLength(1)
+      expect(await rowsOf(db, floodEvents[0]?.id as string)).toBe(1)
+      const owedEvents = await eventsForTarget(
+        db,
+        "project.update_overdue",
+        owed.id,
+      )
+      expect(owedEvents).toHaveLength(1)
+      expect(await rowsOf(db, owedEvents[0]?.id as string)).toBe(1)
+      const newerEvents = await eventsForTarget(
+        db,
+        "project.update_overdue",
+        newer,
+      )
+      expect(newerEvents).toHaveLength(1)
+      expect(await rowsOf(db, newerEvents[0]?.id as string)).toBe(1)
+      expect(
+        await noticesFor(db, peer.userId, "project.update_overdue"),
+      ).toHaveLength(2)
+
+      // Both links are back at their ceiling: the remaining flood debts
+      // left the window (no budget), so the next pass examines nothing.
+      expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+        emitted: 0,
+        examined: 0,
+      })
+    },
+  )
+
+  test("the per-link budget admits the oldest owed occurrences first, with ties ordered by project id", async () => {
+    // Several free slots, more owed rows than slots, and a tied instant:
+    // the budget cuts at the rank, the per-link order is (lastUpdateAt,
+    // id), so the admitted set is deterministic even when two occurrences
+    // carry the same instant.
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const { confirmed, linkRow } = await linkTelegram(db, owner)
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    await fillParkedQuota(
+      db,
+      owner,
+      confirmed.connectionId,
+      linkRow,
+      "tie-wall",
+    )
+    const oldest = await seedOverdueProject(
+      db,
+      owner,
+      "Tie oldest",
+      owner.userId,
+      ago(20),
+    )
+    const tieA = await seedOverdueProject(
+      db,
+      owner,
+      "Tie A",
+      owner.userId,
+      ago(15),
+    )
+    // Force the tied pair's id order to DISAGREE with the insertion
+    // order: A is inserted first but B carries a fixed id that sorts
+    // before A's ("!" precedes every id charset byte), so without the id
+    // tie-break the pass falls back to row order (A first) while with it
+    // the winner is B on every read. The id is set before the update row
+    // exists, so no FK child needs repointing.
+    const tieBId = "!tie-b"
+    const createdB = await createProject(db, {
+      actor: owner.actor,
+      leadUserId: owner.userId,
+      name: "Tie B",
+      now: ago(15),
+    })
+    await db
+      .update(project)
+      .set({ id: tieBId })
+      .where(eq(project.id, createdB.id))
+    await postProjectUpdate(db, {
+      actor: owner.actor,
+      body: "Kickoff is done.",
+      health: "on_track",
+      now: ago(15),
+      projectId: tieBId,
+    })
+    const newest = await seedOverdueProject(
+      db,
+      owner,
+      "Tie newest",
+      owner.userId,
+      ago(10),
+    )
+    // The page bound cuts four live projects whose instants partially
+    // tie: the global order is (lastUpdateAt, id), so a page of two
+    // announces the oldest and the smaller id of the tied pair — the
+    // page is deterministic even when the timestamps tie.
+    const firstTie = { id: tieBId }
+    const secondTie = tieA
+    expect(tieBId < tieA.id).toBe(true)
+    const announcedFor = async (projectId: string) =>
+      (await eventsForTarget(db, "project.update_overdue", projectId)).length
+    expect(
+      await emitOverdueUpdateReminders(db, { limit: 2, now: NOW }),
+    ).toEqual({ emitted: 2, examined: 2 })
+    expect(await announcedFor(oldest.id)).toBe(1)
+    expect(await announcedFor(firstTie.id)).toBe(1)
+    expect(await announcedFor(secondTie.id)).toBe(0)
+    expect(await announcedFor(newest.id)).toBe(0)
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 2,
+      examined: 2,
+    })
+
+    // Two slots free: exactly the two first-ranked debts stay in the
+    // window — the oldest, then the tied pair's smaller project id. The
+    // two other owed rows (the second tie and the newest) leave the set.
+    await closeParked(db, "tie-wall-0")
+    await closeParked(db, "tie-wall-1")
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 2,
+    })
+    const rowFor = async (projectId: string) => {
+      const events = await eventsForTarget(
+        db,
+        "project.update_overdue",
+        projectId,
+      )
+      expect(events).toHaveLength(1)
+      return rowsOf(db, events[0]?.id as string)
+    }
+    expect(await rowFor(oldest.id)).toBe(1)
+    expect(await rowFor(firstTie.id)).toBe(1)
+    expect(await rowFor(secondTie.id)).toBe(0)
+    expect(await rowFor(newest.id)).toBe(0)
+    expect(await rowsOfType(db, owner.userId)).toBe(2)
+
+    // Both slots are spent and the wall is whole again: the two remaining
+    // debts have no budget and are not candidates at all.
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 0,
+    })
   })
 })
 
