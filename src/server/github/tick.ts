@@ -193,13 +193,16 @@ function refreshWindowMs(prState: "closed" | "merged" | "open" | null): number {
 
 /**
  * The real adapter's transport under one inspection's abort signal: a call
- * after the deadline never reaches the wire (the promise rejects without a
- * socket), and a call still in flight is aborted, so the adapter's own
- * error path ends the chain — a deadline that only stopped waiting would
- * leave the adapter issuing its next request later. The adapter's per-call
- * signal is composed with the deadline signal: whichever aborts first wins.
+ * under an already-deadline-aborted signal never reaches the wire (the
+ * promise rejects without a socket), and a call still in flight stays tied
+ * to the deadline until the response body is fully consumed or cancelled —
+ * not just until the headers land. A body still streaming at the deadline
+ * is aborted, so the adapter's own error path ends the chain and no further
+ * request of that inspection reaches the wire. Native signal composition
+ * keeps the adapter's per-call signal and the deadline active for the
+ * lifetime of the fetch, including its response body.
  */
-function deadlineFetch(
+export function deadlineFetch(
   baseFetch: typeof fetch,
   deadlineSignal: AbortSignal,
 ): typeof fetch {
@@ -207,26 +210,10 @@ function deadlineFetch(
     if (deadlineSignal.aborted) {
       return Promise.reject(new DOMException("Aborted", "AbortError"))
     }
-    const own = init?.signal
-    let signal = deadlineSignal
-    let detach: (() => void) | undefined
-    if (own !== null && own !== undefined) {
-      const controller = new AbortController()
-      const onDeadline = (): void => controller.abort()
-      const onOwn = (): void => controller.abort()
-      deadlineSignal.addEventListener("abort", onDeadline, { once: true })
-      own.addEventListener("abort", onOwn, { once: true })
-      detach = () => {
-        deadlineSignal.removeEventListener("abort", onDeadline)
-        own.removeEventListener("abort", onOwn)
-      }
-      signal = controller.signal
-    }
-    const call = baseFetch(input, { ...init, signal })
-    if (detach !== undefined) {
-      call.then(detach, detach)
-    }
-    return call
+    const signal = init?.signal
+      ? AbortSignal.any([deadlineSignal, init.signal])
+      : deadlineSignal
+    return baseFetch(input, { ...init, signal })
   }) as typeof fetch
 }
 
@@ -330,13 +317,16 @@ export async function runGithubPrTick(
   const admissionDeadlineMs = startedMs + ADMISSION_BUDGET_MS
 
   // The due window is discriminated in SQL, before the LIMIT: an unbounded
-  // queue of links whose concession lapsed, or of installations already
-  // parked on a cooldown or a live lease, must never fill the scan and hide
-  // the one link this pass could actually work. The JSON pair list is the
-  // concession snapshot (one bind, not one per field); the installation
-  // predicate keeps a parked installation's rows out of the window too.
-  // Both are admission judgements only — every write stays behind its own
-  // CAS, and the guards re-run after selection.
+  // queue of links whose concession lapsed, whose issue sits in the trash
+  // (the trash command keeps the link rows and their due times), or of
+  // installations already parked on a cooldown or a live lease, must never
+  // fill the scan and hide the one link this pass could actually work. The
+  // JSON pair list is the concession snapshot (one bind, not one per field);
+  // the joins require the issue to still stand, live, in the workspace that
+  // owns the row; the installation predicate keeps a parked installation's
+  // rows out of the window too. All of it is admission judgement only —
+  // every write stays behind its own CAS, and the guards re-run after
+  // selection (the issue may have changed inside the window).
   const bindingsJson = JSON.stringify(
     config.bindings.map((binding) => ({
       i: binding.installationId,
@@ -373,6 +363,15 @@ export async function runGithubPrTick(
       workspaceId: issueGithubPr.workspaceId,
     })
     .from(issueGithubPr)
+    .innerJoin(
+      issue,
+      and(
+        eq(issue.id, issueGithubPr.issueId),
+        eq(issue.workspaceId, issueGithubPr.workspaceId),
+        isNull(issue.deletedAt),
+      ),
+    )
+    .innerJoin(workspace, eq(workspace.id, issueGithubPr.workspaceId))
     .where(
       and(
         eq(issueGithubPr.availability, "available"),

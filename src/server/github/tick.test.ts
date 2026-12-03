@@ -13,6 +13,7 @@ import {
   linkGithubPr,
   loadGithubPrLink,
 } from "@/server/commands/github-pr"
+import { deleteIssue, restoreIssue } from "@/server/commands/issue"
 import type { AppDatabase } from "@/server/commands/types"
 import {
   activityEvent,
@@ -32,7 +33,7 @@ import {
   type GithubInspection,
 } from "./api"
 import type { GithubAppConfig } from "./config"
-import { type GithubPrTickResult, runGithubPrTick } from "./tick"
+import { deadlineFetch, type GithubPrTickResult, runGithubPrTick } from "./tick"
 
 const NOW = new Date("2026-12-01T12:00:00.000Z")
 const OPEN_MS = 120_000
@@ -708,6 +709,86 @@ describe("runGithubPrTick", () => {
     })
   })
 
+  test("issues in the trash cannot fill the scan window; restoring works them again", async () => {
+    const ctx = await setup()
+    await makeIssue(ctx.db, {
+      id: "issue-b",
+      teamId: ctx.workspaceTwo.teamId,
+      workspaceId: ctx.workspaceTwo.workspaceId,
+    })
+    // 33 due links (one per issue) on the bound installation, all sent to
+    // the trash through the domain command — which keeps the link rows and
+    // their due times. Every one of them is due earlier than the live link.
+    for (let step = 0; step < 33; step += 1) {
+      const issueId = `issue-s-${step}`
+      await makeIssue(ctx.db, {
+        id: issueId,
+        teamId: ctx.teamId,
+        workspaceId: ctx.workspaceId,
+      })
+      await seedLink(ctx.db, {
+        id: `stale-${step}`,
+        installationId: INSTALL_A,
+        issueId,
+        nextReadAt: new Date(NOW.getTime() - 1_000),
+        prUrl: URL_A,
+        repositoryId: REPO_A,
+        workspaceId: ctx.workspaceId,
+      })
+      await deleteIssue(ctx.db, { actor: ctx.actor, issueId, now: NOW })
+    }
+    await seedLink(ctx.db, {
+      id: "link-b",
+      installationId: INSTALL_B,
+      issueId: "issue-b",
+      prNumber: 7,
+      prUrl: URL_B,
+      repositoryId: REPO_B,
+      workspaceId: ctx.workspaceTwo.workspaceId,
+    })
+    const { adapter, calls } = makeAdapter(async (input) =>
+      inspectionFor(input),
+    )
+    const first = ran(
+      await runGithubPrTick({
+        adapter,
+        config: ctx.config,
+        db: () => ctx.db,
+        now: ctx.now,
+      }),
+    )
+    // The trashed rows never consume the window (SQL discrimination): the
+    // live link on the later installation is seen and refreshed.
+    expect(first).toMatchObject({ inspected: 1, refreshed: 1 })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.repositoryId).toBe(REPO_B)
+    expect((await linkRow(ctx.db, "link-b"))?.lastReadAt).toEqual(NOW)
+    // Control: back from the trash, the links are worked again — the pass
+    // takes the four earliest, all restored ones.
+    for (let step = 0; step < 33; step += 1) {
+      await restoreIssue(ctx.db, {
+        actor: ctx.actor,
+        issueId: `issue-s-${step}`,
+        now: NOW,
+      })
+    }
+    ctx.setClock(new Date(NOW.getTime() + OPEN_MS))
+    const second = ran(
+      await runGithubPrTick({
+        adapter,
+        config: ctx.config,
+        db: () => ctx.db,
+        now: ctx.now,
+      }),
+    )
+    expect(second).toMatchObject({ inspected: 4, refreshed: 4 })
+    expect((await linkRow(ctx.db, "stale-0"))?.lastReadAt).toEqual(
+      new Date(NOW.getTime() + OPEN_MS),
+    )
+    // link-b was refreshed in the first pass and waits out its window here.
+    expect((await linkRow(ctx.db, "link-b"))?.lastReadAt).toEqual(NOW)
+  })
+
   test("one whole inspection cut at six seconds counts as one failed read", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
     try {
@@ -833,6 +914,103 @@ describe("runGithubPrTick", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  test("the real adapter: a body still streaming at the ceiling is aborted too", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    try {
+      vi.setSystemTime(NOW)
+      const ctx = await setup()
+      await makeIssue(ctx.db, {
+        id: "issue-1",
+        teamId: ctx.teamId,
+        workspaceId: ctx.workspaceId,
+      })
+      await seedStandardLink(ctx)
+      const config: GithubAppConfig = {
+        ...ctx.config,
+        privateKey: await testPem(),
+      }
+      const urls: string[] = []
+      let bodyAbortAt: number | undefined
+      const fetchImpl = ((
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ): Promise<Response> => {
+        const url = String(input)
+        urls.push(url)
+        if (url.includes("/access_tokens")) {
+          // The token only answers at virtual t = 5 s. The pull request
+          // then has its headers right away and a body that never lands —
+          // so only the transport signal can end that read.
+          return new Promise<Response>((resolve) => {
+            setTimeout(() => resolve(Response.json({ token: "tok" })), 5_000)
+          })
+        }
+        const signal = init?.signal
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                bodyAbortAt = Date.now()
+                controller.error(new Error("body aborted"))
+              },
+              { once: true },
+            )
+          },
+        })
+        return Promise.resolve(new Response(body))
+      }) as unknown as typeof fetch
+      const pass = runGithubPrTick({
+        config,
+        db: () => ctx.db,
+        fetchImpl,
+        now: () => new Date(),
+      })
+      // Real event-loop turns for the WebCrypto signing, then the token
+      // lands at the virtual five seconds and the PR request starts.
+      for (let round = 0; round < 400 && urls.length < 1; round += 1) {
+        await new Promise((resolve) => setImmediate(resolve))
+        await vi.advanceTimersByTimeAsync(0)
+      }
+      await vi.advanceTimersByTimeAsync(5_000)
+      for (let round = 0; round < 400 && urls.length < 2; round += 1) {
+        await new Promise((resolve) => setImmediate(resolve))
+        await vi.advanceTimersByTimeAsync(0)
+      }
+      expect(urls).toHaveLength(2)
+      expect(bodyAbortAt).toBeUndefined()
+      // Virtual six seconds: the whole-inspection ceiling.
+      await vi.advanceTimersByTimeAsync(1_000)
+      // The body reader observed the deadline through the transport signal
+      // at the cut itself — not later through the adapter's own per-request
+      // timer (which would only kill the read at 5 s + 6 s = 11 s).
+      expect(bodyAbortAt).toBe(NOW.getTime() + 6_000)
+      const summary = ran(await pass)
+      expect(summary).toMatchObject({ failed: 1, inspected: 1, refreshed: 0 })
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(urls).toHaveLength(2)
+      const row = await linkRow(ctx.db, "link-1")
+      expect(row?.failStreak).toBe(1)
+      expect(row?.nextReadAt).toEqual(new Date(NOW.getTime() + 6_000 + OPEN_MS))
+      expect((await installRow(ctx.db, INSTALL_A))?.leaseToken).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("deadlineFetch: an already-deadline-aborted call rejects without a socket", async () => {
+    let touched = 0
+    const base = (() => {
+      touched += 1
+      return Promise.resolve(new Response("x"))
+    }) as unknown as typeof fetch
+    const wrapped = deadlineFetch(base, AbortSignal.abort())
+    await expect(wrapped("https://example.invalid/x")).rejects.toMatchObject({
+      name: "AbortError",
+    })
+    expect(touched).toBe(0)
   })
 
   test("a fresh head with unknown checks replaces the cached CI, and the quality reads back fresh then stale", async () => {
@@ -1132,6 +1310,58 @@ describe("runGithubPrTick", () => {
       }),
     )
     expect(second.inspected).toBe(0)
+  })
+
+  test("a candidate due when admission hits its twenty seconds is read only in the next tick", async () => {
+    const ctx = await setup()
+    await makeIssue(ctx.db, {
+      id: "issue-1",
+      teamId: ctx.teamId,
+      workspaceId: ctx.workspaceId,
+    })
+    await makeIssue(ctx.db, {
+      id: "issue-2",
+      teamId: ctx.teamId,
+      workspaceId: ctx.workspaceId,
+    })
+    await seedStandardLink(ctx, { id: "link-1" })
+    await seedStandardLink(ctx, { id: "link-2", issueId: "issue-2" })
+    const { adapter, calls } = makeAdapter(async (input) => {
+      const answer = inspectionFor(input)
+      // This read runs out exactly at the admission boundary: the second
+      // candidate is still due when the budget is spent.
+      ctx.setClock(new Date(NOW.getTime() + 20_000))
+      return answer
+    })
+    const first = ran(
+      await runGithubPrTick({
+        adapter,
+        config: ctx.config,
+        db: () => ctx.db,
+        now: ctx.now,
+      }),
+    )
+    expect(first).toMatchObject({ inspected: 1, refreshed: 1 })
+    expect(calls).toHaveLength(1)
+    // The skipped candidate is untouched and still due — nothing consumed
+    // its slot or its time.
+    const untouched = await linkRow(ctx.db, "link-2")
+    expect(untouched?.lastReadAt).toBeNull()
+    expect(untouched?.nextReadAt).toEqual(NOW)
+    // The next pass, at exactly the boundary instant, works it.
+    const second = ran(
+      await runGithubPrTick({
+        adapter,
+        config: ctx.config,
+        db: () => ctx.db,
+        now: ctx.now,
+      }),
+    )
+    expect(second).toMatchObject({ inspected: 1, refreshed: 1 })
+    expect(calls).toHaveLength(2)
+    expect((await linkRow(ctx.db, "link-2"))?.lastReadAt).toEqual(
+      new Date(NOW.getTime() + 20_000),
+    )
   })
 
   test("a dead holder's expired lease is retaken by the next pass", async () => {
