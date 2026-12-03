@@ -94,6 +94,20 @@ function deriveFreshness(
   return projection.lastReadAt === null ? "waiting" : "fresh"
 }
 
+/**
+ * Identity equality of two projections: same absence, or the same
+ * occurrence (`id`/`linkId` are the opaque occurrence identities). Two
+ * answers describing the same occurrence agree on what the card shows, so
+ * adopting the newer object cannot change the presentation.
+ */
+function sameProjection(a: GithubPrProjection, b: GithubPrProjection): boolean {
+  if (a === null || b === null) return a === b
+  if (a.availability !== b.availability) return false
+  return a.availability === "available"
+    ? a.id === (b as GithubPrLinkView).id
+    : a.linkId === (b as { linkId: string }).linkId
+}
+
 function viewFromState(state: IssueGithubPrReadState): View {
   return {
     enabled: state.enabled,
@@ -135,6 +149,39 @@ export function IssueGithubPrPanel(
     }
   }, [])
 
+  // Settling window of a confirmed write: the projection that write
+  // confirmed, or `undefined` when no write awaits its loader echo. A
+  // re-render can hand over an `initialState` read before the write only
+  // after the write already settled; while the window is armed, any state
+  // that disagrees with the confirmed answer is such a stale read and is
+  // dropped. The window closes when a state agrees with the write (the
+  // route's own post-write revalidation does) or when an interval reload
+  // applies — a real change made by someone else is then carried by the
+  // next read.
+  const settledWrite = useRef<GithubPrProjection | undefined>(undefined)
+
+  // Loader reconciliation: the route re-renders this component with a newer
+  // `initialState` whenever the loader revalidates for the same issue (the
+  // key still isolates workspace and issue, so a new value is always about
+  // this card). Every change is adopted — first enablement, mid-session
+  // disablement, either direction of availability — and it supersedes a
+  // read started earlier, so the seq bumps with it. While a write is in
+  // flight the write is not over: the state is dropped without touching
+  // the window; after it, the window guards the confirmed answer.
+  const loaderRef = useRef(initialState)
+  useEffect(() => {
+    if (initialState === loaderRef.current) return
+    loaderRef.current = initialState
+    if (mutating.current) return
+    const next = viewFromState(initialState)
+    const expected = settledWrite.current
+    if (expected !== undefined && !sameProjection(next.projection, expected))
+      return
+    settledWrite.current = undefined
+    seq.current += 1
+    setView(next)
+  }, [initialState])
+
   const runRead = useCallback(async () => {
     const current = viewRef.current
     // Reloading runs only while the card has configuration or a link, never
@@ -146,6 +193,9 @@ export function IssueGithubPrPanel(
     try {
       const next = await reload()
       if (mounted.current && ticket === seq.current) {
+        // A read started after the write: the server's word now, and the
+        // settling window is no longer needed.
+        settledWrite.current = undefined
         setView(viewFromState(next))
       }
     } catch {
@@ -182,7 +232,9 @@ export function IssueGithubPrPanel(
       if (mounted.current) {
         // A confirmed write updates through the returned projection; the
         // presentation takes its quality (the idempotent answer may be
-        // stale) and nothing carries over from the replaced link.
+        // stale) and nothing carries over from the replaced link. The
+        // projection also arms the loader settling window.
+        settledWrite.current = projection
         setView((prev) => ({
           enabled: prev.enabled,
           freshness: deriveFreshness(projection),
@@ -220,6 +272,9 @@ export function IssueGithubPrPanel(
     try {
       const next = await unlinkPr(id)
       if (mounted.current) {
+        // Same settling window as a link: the removal is confirmed, and a
+        // loader snapshot taken before it must not resurrect the rows.
+        settledWrite.current = next
         setView((prev) => ({
           enabled: prev.enabled,
           freshness: deriveFreshness(next),
@@ -314,8 +369,11 @@ export function IssueGithubPrPanel(
             <Row
               label={t("githubPr.prNumber", { number: projection.prNumber })}
             >
+              {/* A block box inside the minmax(0,1fr) column: an inline
+                  anchor would overflow the column and clip at the viewport
+                  edge without an ellipsis. */}
               <a
-                className="min-w-0 truncate text-primary underline underline-offset-2"
+                className="block min-w-0 truncate text-primary underline underline-offset-2"
                 data-testid="github-pr-url"
                 href={projection.canonicalUrl}
                 rel="noopener noreferrer"
@@ -340,21 +398,26 @@ export function IssueGithubPrPanel(
               </span>
             </Row>
             <Row label={t("githubPr.lastReadLabel")}>
-              <span data-testid="github-pr-freshness">
-                {view.freshness === null
-                  ? t("githubPr.waiting")
-                  : t(`githubPr.${view.freshness}`)}
-              </span>
-              {projection.lastReadAt !== null ? (
-                <span
-                  className="text-muted-foreground"
-                  data-testid="github-pr-last-read"
-                >
-                  {/* The instant renders only after hydration; SSR and the
-                      first paint keep the same structure. */}
-                  {hydrated ? formatDateTime(projection.lastReadAt) : ""}
+              {/* Quality and instant are separate boxes with a real gap:
+                  bare inline siblings collide ("Leitura recente3 de dez.")
+                  and wrap apart on a narrow column. */}
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span data-testid="github-pr-freshness">
+                  {view.freshness === null
+                    ? t("githubPr.waiting")
+                    : t(`githubPr.${view.freshness}`)}
                 </span>
-              ) : null}
+                {projection.lastReadAt !== null ? (
+                  <span
+                    className="text-muted-foreground"
+                    data-testid="github-pr-last-read"
+                  >
+                    {/* The instant renders only after hydration; SSR and the
+                        first paint keep the same structure. */}
+                    {hydrated ? formatDateTime(projection.lastReadAt) : ""}
+                  </span>
+                ) : null}
+              </div>
             </Row>
           </dl>
         ) : null}
@@ -368,7 +431,12 @@ export function IssueGithubPrPanel(
         ) : null}
         {projection !== null && !readOnly ? (
           <div className="flex gap-2">
-            {available ? (
+            {/* An available link offers a replacement; an unavailable one
+                offers re-confirmation with a freshly pasted URL as long as
+                the integration is on (the domain accepts re-linking over an
+                unavailable occurrence without a prior removal). Without
+                configuration, removal stays the only action. */}
+            {available || view.enabled ? (
               <Button
                 data-testid="github-pr-relink"
                 disabled={busy !== null}
@@ -377,7 +445,7 @@ export function IssueGithubPrPanel(
                 type="button"
                 variant="outline"
               >
-                {t("githubPr.relink")}
+                {available ? t("githubPr.relink") : t("githubPr.linkAction")}
               </Button>
             ) : null}
             <Button

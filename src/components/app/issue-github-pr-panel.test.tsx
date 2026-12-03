@@ -139,9 +139,11 @@ test("read-only não oferece escrita", () => {
   expect(markup).not.toContain("Change pull request")
 })
 
-test("vínculo indisponível oculta a URL e mantém a remoção do editor", () => {
+test("vínculo indisponível oculta a URL, recolha com integração ligada e só remove sem ela", () => {
   // Mutation captured: revealing the projection's url/name/sha on an
-  // unavailable link, or hiding remove, breaks these two renders.
+  // unavailable link, hiding remove, gating the re-confirm affordance on
+  // `available` only (F5), or ignoring `enabled` for it, breaks one of
+  // these renders.
   const state: IssueGithubPrReadState = {
     enabled: true,
     link: { availability: "unavailable", linkId: "link-9" },
@@ -152,9 +154,21 @@ test("vínculo indisponível oculta a URL e mantém a remoção do editor", () =
   expect(editable).not.toContain("#42")
   expect(editable).toContain("Desvincular")
   expect(editable).not.toContain("Trocar pull request")
+  // With the integration on, pasting a fresh URL stays an available action.
+  expect(editable).toContain("Vincular pull request")
+  // Without the integration, removal is the only action.
+  const offline = renderPanel("pt-BR", {
+    enabled: false,
+    link: { availability: "unavailable", linkId: "link-9" },
+  })
+  expect(offline).toContain(">Vínculo indisponível<")
+  expect(offline).toContain("Desvincular")
+  expect(offline).not.toContain("Vincular pull request")
+  // Read mode never shows a write.
   const reader = renderPanel("pt-BR", state, true)
   expect(reader).toContain(">Vínculo indisponível<")
   expect(reader).not.toContain("Desvincular")
+  expect(reader).not.toContain("Vincular pull request")
 })
 
 test("en: os seis estados de CI e os estados do PR têm rótulos distintos", () => {
@@ -205,11 +219,14 @@ test("en: os seis estados de CI e os estados do PR têm rótulos distintos", () 
 // ─────────────────────────────────────────────────────────────────────
 
 interface MountOptions {
+  /** When set, the page gets this column width and a CSS mirror of the utilities the panel uses (F9 layout proof). */
+  columnWidthPx?: number
   enabled?: boolean
   intervalMs?: number
   key?: string
   projection?: Record<string, unknown> | null
   readOnly?: boolean
+  viewport?: { height: number; width: number }
 }
 
 declare global {
@@ -223,9 +240,13 @@ declare global {
       overrides?: Record<string, unknown>,
     ) => Record<string, unknown>
     __readDefs: Array<{
+      issue: string
       reject: (error: unknown) => void
       resolve: (value: unknown) => void
     }>
+    __readsFor: (
+      issue: string,
+    ) => Array<{ issue: string; resolve: (v: unknown) => void }>
     __staleRead: {
       reject: (error: unknown) => void
       resolve: (value: unknown) => void
@@ -287,10 +308,14 @@ beforeAll(async () => {
           return { promise, resolve, reject }
         }
 
-        async function fakeReload() {
+        async function fakeReload(issue) {
           const d = deferred()
+          d.issue = issue
           window.__readDefs.push(d)
           return d.promise
+        }
+        window.__readsFor = function (issue) {
+          return window.__readDefs.filter(function (d) { return d.issue === issue })
         }
         async function fakeLink(url) {
           window.__linkArgs.push(url)
@@ -308,10 +333,14 @@ beforeAll(async () => {
         let root = null
         window.__mountPanel = function (options) {
           // The route's own state form: { enabled, link } and nothing else.
+          // Each call passes a fresh object, like a loader revalidation does.
           const state = {
             enabled: options.enabled !== false,
             link: options.projection === undefined ? null : options.projection,
           }
+          // The label is bound per mount call so each mounted instance's
+          // reads carry its own issue key, even after a remount.
+          const issueKey = options.key ?? "panel"
           if (root === null) {
             root = createRoot(document.getElementById("root"))
           }
@@ -321,10 +350,12 @@ beforeAll(async () => {
               { locale: "pt-BR" },
               React.createElement(IssueGithubPrPanel, {
                 initialState: state,
-                key: options.key ?? "panel",
+                key: issueKey,
                 linkPr: fakeLink,
                 readOnly: options.readOnly === true,
-                reload: fakeReload,
+                reload: function () {
+                  return fakeReload(issueKey)
+                },
                 reloadIntervalMs: options.intervalMs ?? 100,
                 unlinkPr: fakeUnlink,
               }),
@@ -340,6 +371,39 @@ beforeAll(async () => {
   })
   panelScript = bundle.outputFiles[0]?.text ?? ""
 })
+
+/**
+ * A CSS mirror of the utilities the panel's rows use, so the layout proof
+ * measures the geometry the real Tailwind build produces (the standalone
+ * harness page ships no stylesheet). Only the layout utilities that take
+ * part in the F9 measurement.
+ */
+function layoutProofCss(columnWidthPx: number): string {
+  return `
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    #root { width: ${columnWidthPx}px; }
+    .mt-4 { margin-top: 16px; }
+    .pt-3 { padding-top: 12px; }
+    .mb-2 { margin-bottom: 8px; }
+    .flex { display: flex; }
+    .flex-col { flex-direction: column; }
+    .flex-wrap { flex-wrap: wrap; }
+    .gap-1 { gap: 4px; }
+    .gap-2 { gap: 8px; }
+    .gap-x-2 { column-gap: 8px; }
+    .gap-y-0\\.5 { row-gap: 2px; }
+    .grid { display: grid; }
+    .grid-cols-\\[104px_minmax\\(0\\,1fr\\)\\] { grid-template-columns: 104px minmax(0, 1fr); }
+    .items-center { align-items: center; }
+    .items-baseline { align-items: baseline; }
+    .min-w-0 { min-width: 0px; }
+    .block { display: block; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .text-xs\\/relaxed { font-size: 12px; line-height: 1.625; }
+    .underline { text-decoration-line: underline; }
+  `
+}
 
 async function withPanel(
   options: MountOptions,
@@ -358,13 +422,27 @@ async function withPanel(
       }),
     )
     await page.goto("http://panel.test/")
+    if (options.viewport !== undefined) {
+      await page.setViewportSize(options.viewport)
+    }
     await page.addScriptTag({ content: panelScript })
+    if (options.columnWidthPx !== undefined) {
+      await page.addStyleTag({ content: layoutProofCss(options.columnWidthPx) })
+    }
     await page.evaluate((opts) => window.__mountPanel(opts), options)
     await run(page)
     if (errors.length > 0) throw new Error(errors.join(" | "))
   } finally {
     await browser.close()
   }
+}
+
+/** Reads this test page recorded for one issue key. */
+async function readCount(page: Page, issue: string): Promise<number> {
+  return page.evaluate(
+    (label) => window.__readDefs.filter((d) => d.issue === label).length,
+    issue,
+  )
 }
 
 async function expectVisibleText(page: Page, text: string) {
@@ -580,19 +658,18 @@ test("indisponibilidade oculta a URL anterior e remove pelo linkId", async () =>
   })
 }, 30_000)
 
-test("a troca de issue por key descarta a leitura pendente da issue antiga", async () => {
-  // Mutation captured: dropping the `mounted.current` drop in `runRead`
-  // applies issue A's late answer to issue B's panel, so B would show
-  // A's url after the remount.
+test("a troca de issue por key encerra as leituras da issue antiga", async () => {
+  // Mutations captured: dropping the `mounted.current` drop in `runRead`
+  // applies issue A's late answer to issue B's panel, so B would show A's
+  // url after the remount; dropping the interval `clearInterval` leaves A's
+  // poll cycle alive, and once its in-flight read settles A starts a second
+  // read, which the per-issue count poll sees.
   // React 19 makes a post-unmount `setState` a silent no-op, so the proof
-  // here is the DOM and the collected page errors: issue A's late answer
-  // must not touch the panel of the remounted issue B.
+  // is the read ledger and the DOM: issue A makes exactly one read, ever.
   await withPanel({ key: "issue-A", projection: mountLink() }, async (page) => {
-    await expect
-      .poll(async () => page.evaluate(() => window.__readDefs.length))
-      .toBe(1)
+    await expect.poll(() => readCount(page, "issue-A")).toBe(1)
     // Remount as another issue (the route isolates by key). A's in-flight
-    // read stays pending at index 0; B's reads append behind it.
+    // read stays pending; B's reads carry their own label.
     await page.evaluate(() => {
       window.__staleRead = window.__readDefs[0]
       window.__mountPanel({
@@ -607,6 +684,19 @@ test("a troca de issue por key descarta a leitura pendente da issue antiga", asy
       page,
       "https://github.com/outra-org/outro-repo/pull/7",
     )
+    await expect.poll(() => readCount(page, "issue-B")).toBe(1)
+    // B's first read settles so its cycle can continue afterwards.
+    await page.evaluate(() => {
+      window.__readsFor("issue-B")[0].resolve({
+        enabled: true,
+        link: window.__linkFixture({
+          canonicalUrl: "https://github.com/outra-org/outro-repo/pull/7",
+          id: "link-b",
+          quality: "fresh",
+        }),
+      })
+    })
+    // A's in-flight read answers late.
     await page.evaluate(() => {
       window.__staleRead.resolve({
         enabled: true,
@@ -616,14 +706,287 @@ test("a troca de issue por key descarta a leitura pendente da issue antiga", asy
         }),
       })
     })
-    // B keeps its own presentation: A's late answer changed nothing.
-    await page.waitForTimeout(150)
+    // B keeps its own presentation: A's late answer changed nothing, and
+    // after several poll windows A never read again while B kept reading.
+    await page.waitForTimeout(400)
     await expect(page.getByText("leitura-antiga").count()).resolves.toBe(0)
+    await expect
+      .poll(() => readCount(page, "issue-A"), { timeout: 200 })
+      .toBe(1)
+    await expect
+      .poll(() => readCount(page, "issue-B"))
+      .toBeGreaterThanOrEqual(2)
     await expectVisibleText(
       page,
       "https://github.com/outra-org/outro-repo/pull/7",
     )
   })
+}, 30_000)
+
+test("o loader habilita o cartão pela primeira vez e o mantém ligado à issue ao desligar", async () => {
+  // Mutation captured: consuming `initialState` only on mount keeps the
+  // card absent after the loader enables it, and drops the block when the
+  // configuration later turns off with a link still in place.
+  await withPanel(
+    { enabled: false, projection: null, readOnly: false },
+    async (page) => {
+      await expect(page.getByTestId("github-pr-panel").count()).resolves.toBe(0)
+      await page.waitForTimeout(150)
+      // A disabled, unlinked card reads nothing at all.
+      await expect(page.evaluate(() => window.__readDefs.length)).resolves.toBe(
+        0,
+      )
+      // First enablement: the form appears and the poll cycle starts for
+      // this card (an enabled card watches for a link appearing elsewhere).
+      await page.evaluate(() =>
+        window.__mountPanel({ enabled: true, projection: null }),
+      )
+      await page.getByTestId("github-pr-form").waitFor()
+      await expect
+        .poll(() => readCount(page, "panel"))
+        .toBeGreaterThanOrEqual(1)
+      // Disablement while linked: the block survives with the rows and the
+      // removal, and the write form closes.
+      await page.evaluate(() =>
+        window.__mountPanel({
+          enabled: false,
+          projection: window.__linkFixture(),
+        }),
+      )
+      await expectVisibleText(page, "https://github.com/zommehq/cinzel/pull/42")
+      await expect(page.getByTestId("github-pr-remove").count()).resolves.toBe(
+        1,
+      )
+      await expect(page.getByTestId("github-pr-form").count()).resolves.toBe(0)
+    },
+  )
+}, 30_000)
+
+test("o loader vira a disponibilidade nos dois sentidos", async () => {
+  // Mutation captured: applying only the mount snapshot leaves the rows up
+  // after the loader turned the link unavailable, and leaves the
+  // unavailable notice up after a re-link made it available again.
+  await withPanel({ projection: mountLink() }, async (page) => {
+    await expectVisibleText(page, "https://github.com/zommehq/cinzel/pull/42")
+    await page.evaluate(() =>
+      window.__mountPanel({
+        projection: { availability: "unavailable", linkId: "link-9" },
+      }),
+    )
+    await expectVisibleText(page, "Vínculo indisponível")
+    await expect(page.getByTestId("github-pr-url").count()).resolves.toBe(0)
+    // Re-confirmation stays offered while enabled, and remove stays put.
+    await expect(page.getByTestId("github-pr-relink").count()).resolves.toBe(1)
+    await expect(page.getByTestId("github-pr-remove").count()).resolves.toBe(1)
+    // Back to available: the rows return with the server's quality.
+    await page.evaluate(() =>
+      window.__mountPanel({
+        projection: window.__linkFixture({ quality: "stale" }),
+      }),
+    )
+    await expectVisibleText(page, "https://github.com/zommehq/cinzel/pull/42")
+    await expectVisibleText(page, "Leitura desatualizada")
+  })
+}, 30_000)
+
+test("revalidação do loader durante a escrita não recria o vínculo removido", async () => {
+  // Mutations captured: dropping the `mutating.current` guard or the
+  // settling window lets the pre-removal snapshot reach the view — either
+  // during the write or as a late echo after it — and the removed rows
+  // resurrect.
+  await withPanel({ projection: mountLink() }, async (page) => {
+    await expect.poll(() => readCount(page, "panel")).toBe(1)
+    await page.getByTestId("github-pr-remove").click()
+    await expect
+      .poll(async () => page.evaluate(() => window.__unlinkArgs.join(",")))
+      .toBe("link-1")
+    // A loader revalidation that read the issue before the removal is
+    // handed over while the write is still in flight: its render is
+    // dropped without touching the settling window.
+    await page.evaluate(() =>
+      window.__mountPanel({ projection: window.__linkFixture() }),
+    )
+    await page.evaluate(() => {
+      window.__unlinkDefs[0].resolve(null)
+    })
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              document.querySelectorAll('[data-testid="github-pr-form"]')
+                .length,
+          ),
+        { timeout: 5_000 },
+      )
+      .toBe(1)
+    // The late echo proper: after the write settled, a snapshot that still
+    // shows the removed link disagrees with the confirmed answer, so the
+    // settling window drops it and the form stays.
+    await page.evaluate(() =>
+      window.__mountPanel({ projection: window.__linkFixture() }),
+    )
+    await page.waitForTimeout(250)
+    await expect(page.getByTestId("github-pr-rows").count()).resolves.toBe(0)
+    await expect(page.getByTestId("github-pr-form").count()).resolves.toBe(1)
+  })
+}, 30_000)
+
+test("estado novo do loader preserva foco e rascunho do formulário", async () => {
+  // Mutation captured: resetting the form on a loader update (or keying the
+  // form off the projection) drops the typed draft and the caret.
+  await withPanel({ projection: mountLink() }, async (page) => {
+    await page.getByTestId("github-pr-relink").click()
+    // Over an available link the rows carry their own url element: the
+    // draft assertions address the form's input inside the form.
+    const urlInput = page
+      .getByTestId("github-pr-form")
+      .getByTestId("github-pr-url")
+    await urlInput.fill("https://github.com/zommehq/cinzel/pull/7")
+    await urlInput.focus()
+    await page.evaluate(() =>
+      window.__mountPanel({
+        projection: window.__linkFixture({ quality: "stale" }),
+      }),
+    )
+    await expectVisibleText(page, "Leitura desatualizada")
+    await expect(urlInput.inputValue()).resolves.toBe(
+      "https://github.com/zommehq/cinzel/pull/7",
+    )
+    await expect(
+      page.evaluate(
+        () =>
+          (document.activeElement as HTMLElement | null)?.getAttribute(
+            "data-testid",
+          ) ?? "",
+      ),
+    ).resolves.toBe("github-pr-url")
+  })
+}, 30_000)
+
+test("vínculo indisponível aceita URL colada e confirma sem remoção prévia", async () => {
+  // Mutation captured: gating the form on `projection === null` only (F5's
+  // defect) leaves no button to open it over an unavailable link; sending
+  // the raw paste instead of the parsed ref records the un-canonical url.
+  await withPanel(
+    { projection: { availability: "unavailable", linkId: "link-9" } },
+    async (page) => {
+      await expectVisibleText(page, "Vínculo indisponível")
+      await expect(page.getByTestId("github-pr-form").count()).resolves.toBe(0)
+      await page.getByTestId("github-pr-relink").click()
+      await page.getByTestId("github-pr-form").waitFor()
+      // The unavailable snapshot can be abandoned: the form cancels.
+      await expect(
+        page.getByTestId("github-pr-form-cancel").count(),
+      ).resolves.toBe(1)
+      await page
+        .getByTestId("github-pr-url")
+        .fill("https://GitHub.com/ZommeHQ/Cinzel/pull/42?files=1")
+      await page.getByTestId("github-pr-confirm").click()
+      await expect
+        .poll(async () => page.evaluate(() => window.__linkArgs.join(",")))
+        .toBe("https://github.com/zommehq/cinzel/pull/42")
+      await page.evaluate(() => {
+        window.__linkDefs[0].resolve(
+          window.__linkFixture({ id: "link-new", quality: "awaiting" }),
+        )
+      })
+      await expectVisibleText(page, "https://github.com/zommehq/cinzel/pull/42")
+      await expectVisibleText(page, "Aguardando a primeira leitura")
+    },
+  )
+}, 30_000)
+
+test("URL longa fica na coluna com reticências e a data não encosta na qualidade", async () => {
+  // Mutation captured: an inline anchor (no `block`) overflows the minmax(0,1fr)
+  // column and clips at the viewport without an ellipsis; bare inline
+  // siblings for quality and instant collide with zero gap.
+  await withPanel(
+    {
+      columnWidthPx: 304,
+      projection: mountLink({
+        canonicalUrl:
+          "https://github.com/zommehq/cinzel/pull/4212/files?expand=1#diff-a3f9c7e1b2-long-path",
+      }),
+      viewport: { height: 800, width: 1280 },
+    },
+    async (page) => {
+      const readGeometry = () =>
+        page.evaluate(() => {
+          const anchor = document.querySelector<HTMLElement>(
+            '[data-testid="github-pr-url"]',
+          )
+          const freshness = document.querySelector<HTMLElement>(
+            '[data-testid="github-pr-freshness"]',
+          )
+          const date = document.querySelector<HTMLElement>(
+            '[data-testid="github-pr-last-read"]',
+          )
+          if (
+            anchor === null ||
+            freshness === null ||
+            date === null ||
+            anchor.parentElement === null
+          )
+            return null
+          const ab = anchor.getBoundingClientRect()
+          const db = anchor.parentElement.getBoundingClientRect()
+          const fb = freshness.getBoundingClientRect()
+          const tb = date.getBoundingClientRect()
+          const style = getComputedStyle(anchor)
+          // The separation is the flex container's real gap, not a margin
+          // that vanishes when the date wraps.
+          const wrapStyle = getComputedStyle(
+            date.parentElement ?? freshness.parentElement ?? freshness,
+          )
+          return {
+            anchorRight: ab.right,
+            colGap: Number.parseFloat(wrapStyle.columnGap) || 0,
+            dateBelow: tb.top >= fb.bottom,
+            dateGap: tb.left - fb.right,
+            dateText: (date.textContent ?? "").trim().length,
+            ddRight: db.right,
+            display: style.display,
+            rowGap: Number.parseFloat(wrapStyle.rowGap) || 0,
+            textOverflow: style.textOverflow,
+            truncated: anchor.scrollWidth > anchor.clientWidth,
+            whiteSpace: style.whiteSpace,
+          }
+        })
+      // The instant appears only after hydration; the geometry stabilises
+      // with it.
+      await expect
+        .poll(async () => (await readGeometry())?.dateText ?? 0)
+        .toBeGreaterThan(0)
+      for (const viewport of [
+        { height: 800, width: 1280 },
+        { height: 667, width: 390 },
+      ]) {
+        await page.setViewportSize(viewport)
+        const geometry = await readGeometry()
+        expect(geometry).not.toBeNull()
+        const g = geometry as NonNullable<
+          Awaited<ReturnType<typeof readGeometry>>
+        >
+        // The anchor is a real box in the column, truncated with an
+        // ellipsis (overflowing content, ellipsis computed) and inside it.
+        expect(g.display).toBe("block")
+        expect(g.textOverflow).toBe("ellipsis")
+        expect(g.whiteSpace).toBe("nowrap")
+        expect(g.truncated).toBe(true)
+        expect(g.anchorRight).toBeLessThanOrEqual(g.ddRight + 0.5)
+        // No horizontal overflow past the viewport at phone width.
+        await expect(
+          page.evaluate(() => document.documentElement.scrollWidth),
+        ).resolves.toBeLessThanOrEqual(viewport.width)
+        // The date is separated from the quality label by the container's
+        // gap, and the row keeps a wrap gap for the narrow column.
+        expect(g.dateBelow ? g.colGap : g.dateGap).toBeGreaterThanOrEqual(7)
+        expect(g.colGap).toBeGreaterThanOrEqual(8)
+        expect(g.rowGap).toBeGreaterThanOrEqual(2)
+      }
+    },
+  )
 }, 30_000)
 
 /**
