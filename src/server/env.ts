@@ -50,6 +50,17 @@ export interface AppEnv extends BlobEnv {
   COLLAB_LIVE_RPC_URL?: string
   DATABASE_URL?: string
   DATABASE_AUTH_TOKEN?: string
+  /**
+   * GitHub App integration (CIN-139): the three settings are optional
+   * together. Without a valid trio (`parseGithubAppConfig`), the issue card
+   * reads the feature off and the server functions make no network call. The
+   * private key is PKCS#8 PEM text and the bindings are the JSON pairing
+   * workspace → installation → repositories; neither value ever leaves the
+   * server and neither appears in a response or an error.
+   */
+  GITHUB_APP_ID?: string
+  GITHUB_APP_PRIVATE_KEY?: string
+  GITHUB_APP_BINDINGS?: string
   CINZEL_MCP_API_KEY?: string
   /** Fallback key (OpenCode Zen) until the gateway switch is proven. */
   OPENCODE_CINZEL_API_KEY?: string
