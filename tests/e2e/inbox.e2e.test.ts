@@ -7,12 +7,13 @@ import {
   type Route,
   test,
 } from "@playwright/test"
-import { eq } from "drizzle-orm"
+import { and, asc, eq } from "drizzle-orm"
 import type { WorkspaceRole } from "@/lib/roles"
 import type { WorkspaceActor } from "@/server/commands/actor"
 import { setTelegramNotificationPreference } from "@/server/commands/notification-preference"
 import {
   confirmTelegramConnection,
+  disconnectTelegramConnection,
   startTelegramConnection,
 } from "@/server/commands/telegram-connection"
 import type { AppDatabase } from "@/server/commands/types"
@@ -1109,6 +1110,7 @@ test("Telegram só envia decisões pendentes", async ({ browser, page: ana }) =>
     url: resolveE2eDatabaseUrl(),
   })
   const db = orm.drizzle(client, { schema })
+  let telegramActor: WorkspaceActor | undefined
   try {
     // Bia's real actor, read from the server's own database.
     const [member] = await db
@@ -1133,6 +1135,7 @@ test("Telegram só envia decisões pendentes", async ({ browser, page: ana }) =>
     }
     // Vínculo e preferência pelos comandos reais, em chat sintético.
     const { code, connectionId } = await startTelegramConnection(db, actor, {})
+    telegramActor = actor
     await confirmTelegramConnection(db, {
       authSecret: proofAuthSecret,
       chatId: PROOF_CHAT_ID,
@@ -1150,11 +1153,35 @@ test("Telegram só envia decisões pendentes", async ({ browser, page: ana }) =>
     await askClarification(ana, resolved.url)
 
     // Both occurrences are queued BEFORE the answer, for Bia alone.
-    const queued = await db
-      .select({ id: schema.telegramDelivery.id })
-      .from(schema.telegramDelivery)
-      .where(eq(schema.telegramDelivery.connectionId, connectionId))
+    const readDeliveries = () =>
+      db
+        .select({
+          eventId: schema.telegramDelivery.eventId,
+          id: schema.telegramDelivery.id,
+          status: schema.telegramDelivery.status,
+          targetId: schema.activityEvent.targetId,
+        })
+        .from(schema.telegramDelivery)
+        .innerJoin(
+          schema.activityEvent,
+          and(
+            eq(schema.activityEvent.id, schema.telegramDelivery.eventId),
+            eq(
+              schema.activityEvent.workspaceId,
+              schema.telegramDelivery.workspaceId,
+            ),
+          ),
+        )
+        .where(eq(schema.telegramDelivery.connectionId, connectionId))
+        .orderBy(asc(schema.telegramDelivery.id))
+    const queued = await readDeliveries()
     expect(queued).toHaveLength(2)
+    expect(queued).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ status: "pending", targetId: pending.id }),
+        expect.objectContaining({ status: "pending", targetId: resolved.id }),
+      ]),
+    )
 
     // Bia answers the second intake through the real controls; its queue
     // row stays behind, so the cron decides what goes to the transport.
@@ -1166,6 +1193,7 @@ test("Telegram só envia decisões pendentes", async ({ browser, page: ana }) =>
     await expect(bia.getByTestId("intake-clarification")).toContainText(
       "A equipe já respondeu por aqui.",
     )
+    expect(await readDeliveries()).toEqual(queued)
 
     // The tick runs the real commands over this database with a synthetic
     // AppEnv; origin = the browser's own server, so the delivered link must
@@ -1204,14 +1232,16 @@ test("Telegram só envia decisões pendentes", async ({ browser, page: ana }) =>
       (call) => call.method === "sendMessage",
     )
     // The Bot API carried the chat id as JSON; compare it as text.
-    for (const send of sends)
+    for (const send of sends) {
       expect(String(send.body.chat_id)).toBe(PROOF_CHAT_ID)
-    const linkOf = (send: { body: Record<string, unknown> }) =>
-      String(send.body.text).match(/\]\((https?:\/\/[^)]+)\)/)?.[1]
-
-    const links = sends
-      .map(linkOf)
-      .filter((link): link is string => link !== undefined)
+      expect(send.body.parse_mode).toBe("MarkdownV2")
+    }
+    const links = sends.flatMap((send) =>
+      Array.from(
+        String(send.body.text).matchAll(/\]\(([^)]+)\)/g),
+        ([, href]) => href ?? "",
+      ),
+    )
     // O vermelho discriminante mora aqui: no base, a ocorrência resolvida
     // segue para o transporte e esta asserção falha com o link capturado.
     const resolvedLinks = links.filter((link) => link.includes(resolved.id))
@@ -1220,14 +1250,13 @@ test("Telegram só envia decisões pendentes", async ({ browser, page: ana }) =>
       `a ocorrência resolvida seguiu para o transporte: ${resolvedLinks.join(", ")} — ticks: ${tickSummaries}`,
     ).toEqual([])
     expect(sends).toHaveLength(1)
-    const pendingLinks = links.filter((link) => link.includes(pending.id))
-    expect(pendingLinks).toHaveLength(1)
+    const expectedLink = new URL(new URL(pending.url).pathname, origin).href
+    expect(links).toEqual([expectedLink])
 
     // O destinatário real navega pelo link canônico recebido.
-    const delivered = new URL(pendingLinks[0] as string)
-    expect(delivered.origin).toBe(origin)
-    expect(delivered.pathname).toContain(`/intakes/${pending.id}`)
-    await gotoHydrated(bia, delivered.href)
+    const [delivered] = links
+    if (!delivered) throw new Error("aviso sem link")
+    await gotoHydrated(bia, delivered)
     await expect(bia.getByTestId("intakes-detail")).toBeVisible()
     await expect(bia.locator('[data-slot="page-header"]')).toContainText(
       pending.title,
@@ -1244,24 +1273,18 @@ test("Telegram só envia decisões pendentes", async ({ browser, page: ana }) =>
     await expect(bia.getByTestId("pending-decision-row")).toContainText(
       pending.title,
     )
-    const states = await db
-      .select({
-        status: schema.telegramDelivery.status,
-        targetId: schema.activityEvent.targetId,
-      })
-      .from(schema.telegramDelivery)
-      .innerJoin(
-        schema.activityEvent,
-        eq(schema.activityEvent.id, schema.telegramDelivery.eventId),
-      )
-      .where(eq(schema.telegramDelivery.connectionId, connectionId))
-    const statusByTarget = new Map(
-      states.map((row) => [row.targetId, row.status]),
+    expect(await readDeliveries()).toEqual(
+      queued.map((row) => ({
+        ...row,
+        status: row.targetId === pending.id ? "succeeded" : "failed",
+      })),
     )
-    expect(statusByTarget.get(pending.id)).toBe("succeeded")
-    expect(statusByTarget.get(resolved.id)).toBe("failed")
   } finally {
-    client.close()
-    await biaContext.close()
+    try {
+      if (telegramActor) await disconnectTelegramConnection(db, telegramActor)
+    } finally {
+      client.close()
+      await biaContext.close()
+    }
   }
 })
