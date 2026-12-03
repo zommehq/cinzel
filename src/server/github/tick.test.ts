@@ -1364,6 +1364,63 @@ describe("runGithubPrTick", () => {
     )
   })
 
+  test.each([19_999, 20_000, 20_001])(
+    "a candidate whose eligibility read completes at %i ms respects the admission cutoff",
+    async (finish) => {
+      let eligibilityReads = 0
+      let ctx: Ctx
+      const db = createMemoryDb({
+        onQuery(query) {
+          if (
+            !query.startsWith(
+              'select "issue_github_pr"."id" from "issue_github_pr" inner join "issue"',
+            )
+          )
+            return
+          eligibilityReads += 1
+          if (eligibilityReads === 2) {
+            ctx.setClock(new Date(NOW.getTime() + finish))
+          }
+        },
+      })
+      ctx = await setupOn(db)
+      for (const id of ["issue-1", "issue-2"]) {
+        await makeIssue(db, {
+          id,
+          teamId: ctx.teamId,
+          workspaceId: ctx.workspaceId,
+        })
+        await seedStandardLink(ctx, { id: `link-${id}`, issueId: id })
+      }
+
+      const inspectionStarts: number[] = []
+      const { adapter } = makeAdapter(async (input, index) => {
+        inspectionStarts.push(ctx.now().getTime() - NOW.getTime())
+        if (index === 1) ctx.setClock(new Date(NOW.getTime() + 19_998))
+        return inspectionFor(input)
+      })
+      const deps = { adapter, config: ctx.config, db: () => db, now: ctx.now }
+      const before = await linkRow(db, "link-issue-2")
+      const first = ran(await runGithubPrTick(deps))
+      expect(eligibilityReads).toBe(2)
+      if (finish < 20_000) {
+        expect(first).toMatchObject({ inspected: 2, refreshed: 2 })
+        expect(inspectionStarts).toEqual([0, finish])
+        return
+      }
+
+      expect(first).toMatchObject({ inspected: 1, refreshed: 1 })
+      expect(inspectionStarts).toEqual([0])
+      expect(await linkRow(db, "link-issue-2")).toEqual(before)
+      const second = ran(await runGithubPrTick(deps))
+      expect(second).toMatchObject({ inspected: 1, refreshed: 1 })
+      expect(inspectionStarts).toEqual([0, finish])
+      expect((await linkRow(db, "link-issue-2"))?.lastReadAt).toEqual(
+        new Date(NOW.getTime() + finish),
+      )
+    },
+  )
+
   test("a dead holder's expired lease is retaken by the next pass", async () => {
     const ctx = await setup()
     await makeIssue(ctx.db, {

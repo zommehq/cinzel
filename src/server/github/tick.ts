@@ -507,6 +507,8 @@ export async function runGithubPrTick(
     if (alive.length === 0) return
     const binding = grantedRepository(config, link)
     if (binding === null) return
+    // The eligibility read can cross the cutoff while waiting on libSQL.
+    if (now().getTime() >= admissionDeadlineMs) return
     // From here on, the pass consults for real: what `inspected` counts.
     summary.inspected += 1
     // The default adapter is built per inspection so the whole-call
