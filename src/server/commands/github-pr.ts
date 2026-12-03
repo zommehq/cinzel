@@ -106,9 +106,27 @@ export type GithubPrVerifier = (input: {
 }) => Promise<GithubPrVerdict | null>
 
 /**
+ * Cache freshness constants, shared by the scheduler and this projection so
+ * the displayed quality and the tick's own window can never disagree. An
+ * open pull request is re-read every two minutes, a closed or merged one
+ * every fifteen; after two whole windows without a successful read the
+ * snapshot is reported `stale`, and three consecutive failed reads of the
+ * same occurrence make the cache read `unavailable` while the grant itself
+ * keeps holding (a later success resets the streak).
+ */
+export const GITHUB_PR_REFRESH_OPEN_MS = 120_000
+export const GITHUB_PR_REFRESH_CLOSED_MS = 900_000
+export const GITHUB_PR_STALE_WINDOWS = 2
+export const GITHUB_PR_FAIL_LIMIT = 3
+
+/** How the current cache of an available link reads (CIN-139 tick). */
+export type GithubPrCacheQuality = "awaiting" | "fresh" | "stale"
+
+/**
  * The link as an authorized read sees it while the grant holds. The cache
- * columns are the scheduler's last good read; `lastReadAt` is the read
- * quality marker (the runtime phase fixes the freshness window). Every
+ * columns are the scheduler's last good read; `quality` is derived here
+ * from `lastReadAt`, `prState` and the failed-read streak against the
+ * injected instant — the runtime phase fixes the freshness window. Every
  * string here is one this module or the scheduler wrote — never the raw
  * user input.
  */
@@ -123,14 +141,18 @@ export type GithubPrLinkView = {
   nextReadAt: Date | null
   prNumber: number
   prState: GithubPrState | null
+  quality: GithubPrCacheQuality
 }
 
 /**
  * What `loadGithubPrLink` answers: no link at all, the live link, or the
  * `unavailable` state — a row exists but its grant is gone, diverged or was
- * persisted as revoked, and nothing of it (url, number, cache) is revealed.
- * The `linkId` stays: an actor who can edit the issue can still remove the
- * stale link, which is the point of keeping the row.
+ * persisted as revoked, or the scheduler's last reads failed often enough
+ * that the cache cannot be shown as current (an older success never reads
+ * as fresh through a failure or a revocation). In every `unavailable` case
+ * nothing of the row (url, number, cache) is revealed. The `linkId` stays:
+ * an actor who can edit the issue can still remove the stale link, which is
+ * the point of keeping the row.
  */
 export type GithubPrProjection =
   | GithubPrLinkView
@@ -234,7 +256,33 @@ function sameCanonicalLink(
   )
 }
 
-function linkView(row: typeof issueGithubPr.$inferSelect): GithubPrLinkView {
+/**
+ * The cache quality of a row whose grant holds, judged at `nowMs`: nothing
+ * read yet awaits its first update; a failed read keeps the snapshot but
+ * marks it delayed right away; otherwise the snapshot is fresh until two
+ * full refresh windows have passed without a successful read. A failed-read
+ * streak at the limit is handled by the caller as `unavailable` before this
+ * ever runs.
+ */
+function cacheQuality(
+  row: typeof issueGithubPr.$inferSelect,
+  nowMs: number,
+): GithubPrCacheQuality {
+  if (row.lastReadAt === null) return "awaiting"
+  if (row.failStreak > 0) return "stale"
+  const windowMs =
+    row.prState === "closed" || row.prState === "merged"
+      ? GITHUB_PR_REFRESH_CLOSED_MS
+      : GITHUB_PR_REFRESH_OPEN_MS
+  return nowMs - row.lastReadAt.getTime() < GITHUB_PR_STALE_WINDOWS * windowMs
+    ? "fresh"
+    : "stale"
+}
+
+function linkView(
+  row: typeof issueGithubPr.$inferSelect,
+  nowMs: number,
+): GithubPrLinkView {
   return {
     availability: "available",
     canonicalUrl: row.prUrl,
@@ -245,6 +293,7 @@ function linkView(row: typeof issueGithubPr.$inferSelect): GithubPrLinkView {
     nextReadAt: row.nextReadAt,
     prNumber: row.prNumber,
     prState: row.prState,
+    quality: cacheQuality(row, nowMs),
   }
 }
 
@@ -275,6 +324,10 @@ export async function linkGithubPr(
   },
 ): Promise<GithubPrLinkView> {
   const actor = assertWorkspaceWrite(input.actor)
+  // Instant the returned view is judged at: the injected one when the caller
+  // passed it, the wall clock otherwise (a fresh row reads `awaiting` either
+  // way; this only fixes the answer for a re-confirmed cached one).
+  const qualityNow = (input.now ?? new Date()).getTime()
   // The URL gate runs before anything reads or calls out: a malformed URL
   // never reaches the grant table, the verifier or the issue row.
   const ref = parseGithubPrUrl(input.url)
@@ -316,7 +369,7 @@ export async function linkGithubPr(
   ) {
     // Reading the existing link can also overlap a membership change.
     await requireCurrentWriteAccess(db, actor, current.id)
-    return linkView(existing)
+    return linkView(existing, qualityNow)
   }
 
   for (let attempt = 0; attempt < mutationAttempts; attempt += 1) {
@@ -341,6 +394,7 @@ export async function linkGithubPr(
       availability: "available" as const,
       checkState: null,
       createdAt: now,
+      failStreak: 0,
       headSha: null,
       id: generateId(),
       installationId: grant.installationId,
@@ -401,7 +455,7 @@ export async function linkGithubPr(
           // The batch rolled back whole: this call wrote nothing, so the
           // winner's link is only returned to a still-authorized actor.
           await requireCurrentWriteAccess(db, actor, current.id)
-          return linkView(raced)
+          return linkView(raced, qualityNow)
         }
         throw new ConflictError()
       }
@@ -412,7 +466,7 @@ export async function linkGithubPr(
       .from(activityEvent)
       .where(eq(activityEvent.id, claim.id))
       .limit(1)
-    if (won.length === 1) return linkView(row)
+    if (won.length === 1) return linkView(row, qualityNow)
     // The claim lost: the issue left the workspace, was trashed, or the
     // actor stopped being a member between the external call and the batch.
     // Access is re-affirmed before anything is answered: a lost
@@ -426,7 +480,7 @@ export async function linkGithubPr(
       after.availability === "available" &&
       sameCanonicalLink(after, grant, ref)
     ) {
-      return linkView(after)
+      return linkView(after, qualityNow)
     }
   }
   throw new ConflictError()
@@ -531,15 +585,19 @@ export async function removeGithubPrLink(
  * The link of an issue as one authorized read. The stored grant is re-checked
  * through `readGrant` on every read: a withdrawn or diverged grant, or a
  * persisted `revoked`, hides the whole link (url, number, cache) behind the
- * `unavailable` state. While the grant holds, the cached fields survive
- * exactly as the scheduler left them — the read side keeps the last good
- * snapshot and exposes `lastReadAt` so the consumer can judge its quality.
+ * `unavailable` state — as does a failed-read streak at the limit, because a
+ * stale success must never read as current. While the grant holds and the
+ * reads have not failed that hard, the cached fields survive exactly as the
+ * scheduler left them and `quality` says how much they can be trusted,
+ * judged at `now` (injected; the wall clock by default).
  */
 export async function loadGithubPrLink(
   db: AppDatabase,
   input: {
     actor: WorkspaceActor
     issueId: string
+    /** Injected instant the cache quality is judged at. */
+    now?: Date
     readGrant: GithubPrGrantReader
   },
 ): Promise<GithubPrProjection> {
@@ -563,9 +621,10 @@ export async function loadGithubPrLink(
     row.availability !== "available" ||
     !grant ||
     grant.installationId !== row.installationId ||
-    grant.repositoryId !== row.repositoryId
+    grant.repositoryId !== row.repositoryId ||
+    row.failStreak >= GITHUB_PR_FAIL_LIMIT
   ) {
     return { availability: "unavailable", linkId: row.id }
   }
-  return linkView(row)
+  return linkView(row, (input.now ?? new Date()).getTime())
 }

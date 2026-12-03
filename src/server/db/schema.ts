@@ -1952,6 +1952,10 @@ export const issueGithubPr = sqliteTable(
       .default("available"),
     checkState: text("checkState", { enum: githubCiStates }),
     createdAt: integer("createdAt", { mode: "timestamp_ms" }).notNull(),
+    // Consecutive failed reads of this occurrence (CIN-139 tick): a success
+    // or a replacement resets it, and the authorized read turns three into
+    // an `unavailable` projection while the grant itself keeps holding.
+    failStreak: integer("failStreak").notNull().default(0),
     headSha: text("headSha"),
     id: text("id").primaryKey(),
     installationId: text("installationId").notNull(),
@@ -1976,5 +1980,29 @@ export const issueGithubPr = sqliteTable(
     uniqueIndex("issue_github_pr_issue_uq").on(table.issueId),
     index("issue_github_pr_workspace_id_idx").on(table.workspaceId),
     index("issue_github_pr_due_idx").on(table.availability, table.nextReadAt),
+  ],
+)
+
+/**
+ * The durable scheduling state of one GitHub App installation (CIN-139).
+ * `leaseToken` and `leaseExpiresAt` travel together (the check below refuses
+ * a half lease): the tick claims them, concludes and releases under the
+ * token, and a crashed holder is recovered by expiry alone.
+ * `cooldownUntil` is the rate-limit pause shared by every link of the
+ * installation, across processes: admission compares it before any fetch.
+ */
+export const githubPrInstallation = sqliteTable(
+  "github_pr_installation",
+  {
+    cooldownUntil: integer("cooldownUntil", { mode: "timestamp_ms" }),
+    installationId: text("installationId").primaryKey(),
+    leaseExpiresAt: integer("leaseExpiresAt", { mode: "timestamp_ms" }),
+    leaseToken: text("leaseToken"),
+  },
+  (table) => [
+    check(
+      "github_pr_installation_limits_check",
+      sql`${table.installationId} not glob '*[^0-9]*' and length(${table.installationId}) between 1 and 20 and substr(${table.installationId}, 1, 1) <> '0' and (${table.leaseToken} is null or (length(${table.leaseToken}) = 32 and ${table.leaseToken} not glob '*[^0-9a-f]*')) and ((${table.leaseToken} is null and ${table.leaseExpiresAt} is null) or (${table.leaseToken} is not null and ${table.leaseExpiresAt} is not null))`,
+    ),
   ],
 )

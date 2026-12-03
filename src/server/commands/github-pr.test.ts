@@ -121,6 +121,7 @@ describe("linkGithubPr", () => {
       nextReadAt: NOW,
       prNumber: 42,
       prState: null,
+      quality: "awaiting",
     })
     const rows = await linkRows(db)
     expect(rows).toHaveLength(1)
@@ -834,6 +835,96 @@ describe("loadGithubPrLink", () => {
         readGrant: pull,
       }),
     ).rejects.toBeInstanceOf(ForbiddenError)
+  })
+})
+
+describe("loadGithubPrLink cache quality", () => {
+  /** Link + cache written by hand, read back at an injected instant. */
+  async function seeded(options?: {
+    failStreak?: number
+    lastReadAt?: Date | null
+    prState?: "closed" | "merged" | "open" | null
+  }) {
+    const { created, db, owner } = await seed()
+    const view = await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    await db
+      .update(issueGithubPr)
+      .set({
+        failStreak: options?.failStreak ?? 0,
+        lastReadAt:
+          options?.lastReadAt === undefined ? NOW : options.lastReadAt,
+        prState: options?.prState === undefined ? "open" : options.prState,
+      })
+      .where(eq(issueGithubPr.id, view.id))
+    return { created, db, owner, view }
+  }
+
+  function readAt(
+    ctx: {
+      created: { id: string }
+      db: AppDatabase
+      owner: { actor: WorkspaceActor }
+    },
+    now: Date,
+  ) {
+    return loadGithubPrLink(ctx.db, {
+      actor: ctx.owner.actor,
+      issueId: ctx.created.id,
+      now,
+      readGrant: stubs().readGrant,
+    })
+  }
+
+  test("nothing read yet awaits the first update, whatever `now`", async () => {
+    const ctx = await seeded({ lastReadAt: null })
+    const projection = await readAt(ctx, LATER)
+    expect(projection).toMatchObject({ quality: "awaiting" })
+  })
+
+  test("an open read is fresh until two windows pass, then stale", async () => {
+    const ctx = await seeded({})
+    const fresh = await readAt(ctx, new Date(NOW.getTime() + 239_999))
+    expect(fresh).toMatchObject({ quality: "fresh" })
+    const late = await readAt(ctx, new Date(NOW.getTime() + 240_000))
+    expect(late).toMatchObject({ quality: "stale" })
+    // The snapshot itself survives staleness: it reads, just not as fresh.
+    expect(late).toMatchObject({ availability: "available", lastReadAt: NOW })
+  })
+
+  test("a closed or merged read uses the fifteen-minute window", async () => {
+    const ctx = await seeded({ prState: "closed" })
+    const fresh = await readAt(ctx, new Date(NOW.getTime() + 1_799_999))
+    expect(fresh).toMatchObject({ quality: "fresh" })
+    const late = await readAt(ctx, new Date(NOW.getTime() + 1_800_000))
+    expect(late).toMatchObject({ quality: "stale" })
+  })
+
+  test("one failed read keeps the snapshot but marks it delayed", async () => {
+    const ctx = await seeded({ failStreak: 1 })
+    const projection = await readAt(ctx, NOW)
+    expect(projection).toMatchObject({
+      availability: "available",
+      lastReadAt: NOW,
+      quality: "stale",
+    })
+  })
+
+  test("three consecutive failures read unavailable while the grant holds", async () => {
+    const ctx = await seeded({ failStreak: 3 })
+    const projection = await readAt(ctx, NOW)
+    expect(projection).toEqual({
+      availability: "unavailable",
+      linkId: ctx.view.id,
+    })
+    // Two failures are not the limit yet (control on the same fixture).
+    const ctx2 = await seeded({ failStreak: 2 })
+    expect(await readAt(ctx2, NOW)).toMatchObject({ quality: "stale" })
   })
 })
 

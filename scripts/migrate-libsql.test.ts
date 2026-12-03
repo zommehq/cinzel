@@ -102,13 +102,13 @@ function column(row: { [key: string]: unknown }, key: string): string {
 }
 
 describe("migrateLibsql", () => {
-  test("applies the journal through 0048, then applies nothing", async () => {
+  test("applies the journal through 0049, then applies nothing", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
     const tags = migrationTags(migrationsDir)
-    expect(tags.at(-1)).toBe("0048_issue_github_pr")
-    expect(tags).toHaveLength(48)
+    expect(tags.at(-1)).toBe("0049_github_pr_refresh")
+    expect(tags).toHaveLength(49)
     expect(tags).toContain("0014_project_initiative_priority_dates")
     expect(tags).not.toContain("0015_missing")
     expect(tags.indexOf("0014_project_initiative_priority_dates")).toBeLessThan(
@@ -244,6 +244,8 @@ describe("migrateLibsql", () => {
         "prUrl",
         "repositoryId",
         "workspaceId",
+        // 0049 added the failure counter last (ALTER TABLE append order).
+        "failStreak",
       ])
       expect(
         (
@@ -292,6 +294,58 @@ describe("migrateLibsql", () => {
           args: [],
         }),
       ).rejects.toThrow()
+
+      // 0049: the durable per-installation refresh state and the failed-read
+      // counter. Empty on creation, the failStreak column defaults to 0 on
+      // the link row above, and the limits check wants a 32-hex lease token
+      // with an expiry paired to it.
+      expect(
+        (
+          await client.execute("PRAGMA table_info(github_pr_installation)")
+        ).rows.map((row) => column(row, "name")),
+      ).toEqual([
+        "cooldownUntil",
+        "installationId",
+        "leaseExpiresAt",
+        "leaseToken",
+      ])
+      expect(
+        (
+          await client.execute(
+            "SELECT count(*) AS n FROM github_pr_installation",
+          )
+        ).rows,
+      ).toEqual([{ n: 0 }])
+      expect(
+        (
+          await client.execute(
+            "SELECT failStreak FROM issue_github_pr WHERE id = 'l1'",
+          )
+        ).rows,
+      ).toEqual([{ failStreak: 0 }])
+      await expect(
+        client.execute({
+          sql: "INSERT INTO github_pr_installation (cooldownUntil, installationId, leaseExpiresAt, leaseToken) VALUES (NULL, '7', NULL, ?)",
+          args: ["a".repeat(34)],
+        }),
+      ).rejects.toThrow()
+      await expect(
+        client.execute({
+          sql: "INSERT INTO github_pr_installation (cooldownUntil, installationId, leaseExpiresAt, leaseToken) VALUES (NULL, '7', NULL, ?)",
+          args: ["f".repeat(32)],
+        }),
+      ).rejects.toThrow()
+      // The replay is idempotent over the new table and keeps the link row.
+      expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual(
+        { applied: 0, skipped: tags.length },
+      )
+      expect(
+        (
+          await client.execute(
+            "SELECT failStreak FROM issue_github_pr WHERE id = 'l1'",
+          )
+        ).rows,
+      ).toEqual([{ failStreak: 0 }])
 
       const artifactLinkColumns = await client.execute(
         "PRAGMA table_info(artifact_link)",
@@ -633,7 +687,7 @@ describe("migrateLibsql", () => {
     }
   })
 
-  test("applies 0025 through 0048 after an imported 0024 schema and preserves audit data", async () => {
+  test("applies 0025 through 0049 after an imported 0024 schema and preserves audit data", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const fullMigrationsDir = defaultMigrationsDir()
@@ -739,9 +793,9 @@ describe("migrateLibsql", () => {
       { DATABASE_URL: url },
       fullMigrationsDir,
     )
-    expect(upgraded).toEqual({ applied: 24, skipped: 24 })
+    expect(upgraded).toEqual({ applied: 25, skipped: 24 })
     const replay = await migrateLibsql({ DATABASE_URL: url }, fullMigrationsDir)
-    expect(replay).toEqual({ applied: 0, skipped: 48 })
+    expect(replay).toEqual({ applied: 0, skipped: 49 })
 
     const client = createClient({ url })
     try {
@@ -1044,7 +1098,7 @@ describe("migrateLibsql", () => {
     )
   })
 
-  test("upgrades schema 0035 through 0048 and replays idempotently", async () => {
+  test("upgrades schema 0035 through 0049 and replays idempotently", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1060,12 +1114,12 @@ describe("migrateLibsql", () => {
       skipped: 0,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 13,
+      applied: 14,
       skipped: 35,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
-      skipped: 48,
+      skipped: 49,
     })
     const client = createClient({ url })
     try {
@@ -1082,7 +1136,7 @@ describe("migrateLibsql", () => {
     }
   })
 
-  test("applies 0035 cleanup before 0036 through 0048 and replays idempotently", async () => {
+  test("applies 0035 cleanup before 0036 through 0049 and replays idempotently", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1117,7 +1171,7 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 14,
+      applied: 15,
       skipped: 34,
     })
     const after = createClient({ url })
@@ -1133,11 +1187,11 @@ describe("migrateLibsql", () => {
     }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
-      skipped: 48,
+      skipped: 49,
     })
   })
 
-  test("upgrades 0040 through 0048 once and refuses the old baseline sentinel", async () => {
+  test("upgrades 0040 through 0049 once and refuses the old baseline sentinel", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1158,13 +1212,110 @@ describe("migrateLibsql", () => {
       client.close()
     }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 8,
+      applied: 9,
       skipped: 40,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
+      skipped: 49,
+    })
+  })
+
+  test("0049 upgrades a populated 0048 database and replays preserving rows", async () => {
+    const dir = tempDir()
+    const url = fileUrl(dir)
+    const migrationsDir = defaultMigrationsDir()
+    const tags = migrationTags(migrationsDir)
+    const oldTags = tags.filter((tag) => tag < "0049")
+    expect(oldTags.at(-1)).toBe("0048_issue_github_pr")
+    writeFixture(dir, {}, oldTags)
+    for (const tag of oldTags)
+      copyFileSync(join(migrationsDir, `${tag}.sql`), join(dir, `${tag}.sql`))
+    expect(await migrateLibsql({ DATABASE_URL: url }, dir)).toEqual({
+      applied: 48,
+      skipped: 0,
+    })
+    const before = createClient({ url })
+    try {
+      await before.execute(
+        "INSERT INTO workspace (id, name, createdAt, updatedAt) VALUES ('w', 'W', 1, 1)",
+      )
+      await before.execute(
+        "INSERT INTO team (id, workspaceId, `key`, name, createdAt, updatedAt) VALUES ('t', 'w', 'TEA', 'T', 1, 1)",
+      )
+      await before.execute(
+        "INSERT INTO issue (id, workspaceId, teamId, number, `key`, title, createdAt, updatedAt) VALUES ('i', 'w', 't', 1, 'TEA-1', 'I', 1, 1)",
+      )
+      // A link row in the pre-0049 shape (no cache columns written).
+      await before.execute(
+        "INSERT INTO issue_github_pr (availability, createdAt, id, installationId, issueId, prNumber, prUrl, repositoryId, workspaceId) VALUES ('available', 1, 'l1', '550112', 'i', 42, 'https://github.com/zomme/cinzel/pull/42', 'R_kgDOcanary', 'w')",
+      )
+      // No refresh-state table yet: the pragma over a missing table is empty.
+      expect(
+        (await before.execute("PRAGMA table_info(github_pr_installation)"))
+          .rows,
+      ).toHaveLength(0)
+    } finally {
+      before.close()
+    }
+
+    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+      applied: 1,
       skipped: 48,
     })
+    const after = createClient({ url })
+    try {
+      // The old row survives with the default failure counter; the new
+      // table stands empty and enforces the paired token/expiry shape.
+      expect(
+        (
+          await after.execute(
+            "SELECT id, failStreak, nextReadAt FROM issue_github_pr",
+          )
+        ).rows,
+      ).toEqual([{ failStreak: 0, id: "l1", nextReadAt: null }])
+      expect(
+        (await after.execute("PRAGMA table_info(github_pr_installation)")).rows,
+      ).toHaveLength(4)
+      expect(
+        (
+          await after.execute(
+            "SELECT count(*) AS n FROM github_pr_installation",
+          )
+        ).rows,
+      ).toEqual([{ n: 0 }])
+      await expect(
+        after.execute(
+          "INSERT INTO github_pr_installation (cooldownUntil, installationId, leaseExpiresAt, leaseToken) VALUES (NULL, '7', NULL, '0123456789abcdef0123456789abcdef')",
+        ),
+      ).rejects.toThrow()
+      await after.execute(
+        "INSERT INTO github_pr_installation (cooldownUntil, installationId, leaseExpiresAt, leaseToken) VALUES (NULL, '550112', 2, '0123456789abcdef0123456789abcdef')",
+      )
+    } finally {
+      after.close()
+    }
+
+    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+      applied: 0,
+      skipped: 49,
+    })
+    const kept = createClient({ url })
+    try {
+      expect(
+        (
+          await kept.execute(
+            "SELECT id, failStreak FROM issue_github_pr WHERE id = 'l1'",
+          )
+        ).rows,
+      ).toEqual([{ failStreak: 0, id: "l1" }])
+      expect(
+        (await kept.execute("SELECT count(*) AS n FROM github_pr_installation"))
+          .rows,
+      ).toEqual([{ n: 1 }])
+    } finally {
+      kept.close()
+    }
   })
 
   test("0043 gives in-flight uploads a fresh grace and never moves a marker back", async () => {
@@ -1333,7 +1484,7 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 5,
+      applied: 6,
       skipped: baseTags.length,
     })
     const client = createClient({ url })
@@ -1528,9 +1679,9 @@ describe("migrateLibsql", () => {
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
     const tags = migrationTags(migrationsDir)
-    expect(tags.at(-1)).toBe("0048_issue_github_pr")
-    expect(tags).toHaveLength(48)
-    // The baseline runner intentionally remains pinned at 0041; apply adds 0042 through 0048.
+    expect(tags.at(-1)).toBe("0049_github_pr_refresh")
+    expect(tags).toHaveLength(49)
+    // The baseline runner intentionally remains pinned at 0041; apply adds 0042 through 0049.
     const baselineTags = tags.filter((tag) => tag <= "0041_project_lifecycle")
     expect(baselineTags).toHaveLength(41)
 
@@ -1799,7 +1950,7 @@ describe("migrateLibsql", () => {
     }
   })
 
-  test("applies 0031 through 0048 on a database at 0030 and keeps its rows", async () => {
+  test("applies 0031 through 0049 on a database at 0030 and keeps its rows", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1820,8 +1971,8 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 18,
-      skipped: tags.length - 18,
+      applied: 19,
+      skipped: tags.length - 19,
     })
     const after = createClient({ url })
     try {
@@ -2019,7 +2170,7 @@ describe("migrateLibsql", () => {
       after.close()
     }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 16,
+      applied: 17,
       skipped: 32,
     })
     const cleaned = createClient({ url })
@@ -2061,8 +2212,8 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 16,
-      skipped: tags.length - 16,
+      applied: 17,
+      skipped: tags.length - 17,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
@@ -2146,8 +2297,8 @@ describe("migrateLibsql", () => {
         "INSERT INTO workspace (id, name, slug, createdAt, updatedAt) VALUES ('w', 'Workspace', 'w', 1, 1)",
       )
       for (const expected of [
-        "applied=15 skipped=33\n",
-        "applied=0 skipped=48\n",
+        "applied=16 skipped=33\n",
+        "applied=0 skipped=49\n",
       ]) {
         const run = spawnSync("bun", ["run", "db:migrate:libsql"], {
           cwd: process.cwd(),
