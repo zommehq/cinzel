@@ -7,14 +7,22 @@
 // sees. Neither touches this module's audit: the trail names only the issue,
 // never the URL, the repository, the installation or any token.
 //
-// Order of a link is part of the contract: issue authorized → grant resolved
-// → PR verified → atomic guarded write. An issue of another workspace and an
-// ungranted repository are refused before `verify` is ever called, so an
-// attacker cannot use the command to probe GitHub through a repository the
-// workspace has no claim on. The guarded write repeats the issue and
+// Order of a link is part of the contract: issue authorized, current
+// membership included → grant resolved → PR verified → atomic guarded write.
+// An issue of another workspace and an ungranted repository are refused
+// before `verify` is ever called, so an attacker cannot use the command to
+// probe GitHub through a repository the workspace has no claim on. Every
+// return that did not write re-affirms the access rule (the two require-*
+// helpers below): an authorization pulled during any await returns no link,
+// no cache and no opaque id. The guarded write still repeats the issue and
 // membership checks inside the batch (the event doubles as the claim), so an
 // authorization pulled between the external call and the write loses the
 // write and leaves no trace.
+//
+// Removal acts on one occurrence only: the caller names the opaque link id
+// the projection gave it, and that id is fenced into the claim and the
+// DELETE beside issue and workspace — a B that replaced the observed A turns
+// the removal into a conflict instead of destroying B.
 
 import { and, eq, exists, isNull, not, type SQL } from "drizzle-orm"
 import {
@@ -166,6 +174,36 @@ async function isMember(
   return rows.length === 1
 }
 
+/**
+ * The current access rule, isolated so every command and every return can
+ * repeat it: the issue still lives in the actor's workspace (the read
+ * semantics of the other issue commands — "not found" for anything else) and
+ * the actor still is a member right now (a pulled membership is refused and
+ * reveals neither the link, its cache, nor its opaque id).
+ */
+async function requireCurrentReadAccess(
+  db: AppDatabase,
+  actor: WorkspaceActor,
+  issueId: string,
+) {
+  const current = await loadIssueInWorkspace(db, actor, issueId)
+  if (!(await isMember(db, actor))) {
+    throw new ForbiddenError("errors.workspace.forbidden")
+  }
+  return current
+}
+
+/** The read rule plus the current trash restriction, for write answers. */
+async function requireCurrentWriteAccess(
+  db: AppDatabase,
+  actor: WorkspaceActor,
+  issueId: string,
+) {
+  const current = await requireCurrentReadAccess(db, actor, issueId)
+  assertIssueNotDeleted(current)
+  return current
+}
+
 async function loadLinkRow(
   db: AppDatabase,
   workspaceId: string,
@@ -241,8 +279,7 @@ export async function linkGithubPr(
   // never reaches the grant table, the verifier or the issue row.
   const ref = parseGithubPrUrl(input.url)
   if (!ref) throw new ValidationError("errors.githubPr.urlInvalid")
-  const current = await loadIssueInWorkspace(db, actor, input.issueId)
-  assertIssueNotDeleted(current)
+  const current = await requireCurrentWriteAccess(db, actor, input.issueId)
   const grant = await input.readGrant({
     owner: ref.owner,
     repo: ref.repo,
@@ -266,6 +303,10 @@ export async function linkGithubPr(
     existing.availability === "available" &&
     sameCanonicalLink(existing, grant, ref)
   ) {
+    // A no-write answer after two awaits: the access rule is re-affirmed,
+    // so an authorization pulled while the grant or the verifier was
+    // in flight returns nothing of the link.
+    await requireCurrentWriteAccess(db, actor, current.id)
     return linkView(existing)
   }
 
@@ -348,6 +389,9 @@ export async function linkGithubPr(
           raced.availability === "available" &&
           sameCanonicalLink(raced, grant, ref)
         ) {
+          // The batch rolled back whole: this call wrote nothing, so the
+          // winner's link is only returned to a still-authorized actor.
+          await requireCurrentWriteAccess(db, actor, current.id)
           return linkView(raced)
         }
         throw new ConflictError()
@@ -362,6 +406,11 @@ export async function linkGithubPr(
     if (won.length === 1) return linkView(row)
     // The claim lost: the issue left the workspace, was trashed, or the
     // actor stopped being a member between the external call and the batch.
+    // Access is re-affirmed before anything is answered: a lost
+    // authorization returns no link, no cache and no opaque id. A trashed
+    // issue keeps the write semantics of the retry loop (conflict after the
+    // attempts), which is why this is the read rule.
+    await requireCurrentReadAccess(db, actor, current.id)
     const after = await loadLinkRow(db, actor.workspaceId, current.id)
     if (
       after &&
@@ -370,33 +419,43 @@ export async function linkGithubPr(
     ) {
       return linkView(after)
     }
-    await loadIssueInWorkspace(db, actor, current.id)
-    if (!(await isMember(db, actor))) {
-      throw new ForbiddenError("errors.workspace.forbidden")
-    }
   }
   throw new ConflictError()
 }
 
 /**
- * Removes the issue's link, if it has one. Same policy as the issue's own
- * writes, and it works on an `unavailable` link too — removing the stale
- * row is exactly what an actor who can edit the issue is allowed to do when
- * the grant is gone. Removing nothing is a no-op: no event, no error.
+ * Removes one observed occurrence of the issue's link, named by `linkId` —
+ * the opaque id the projection gave (`id` of a live link, `linkId` of an
+ * `unavailable` one). Same policy as the issue's own writes, and it works on
+ * an `unavailable` link too — removing the stale row is exactly what an
+ * actor who can edit the issue is allowed to do when the grant is gone, and
+ * the provider is never consulted for it. The id is fenced into the claim
+ * and the DELETE beside issue and workspace: if the observed occurrence was
+ * replaced by another one, this command conflicts rather than removing the
+ * replacement, and B keeps its row and its audit. An issue with no link at
+ * all is the idempotent no-op — after the authorization, so a forbidden
+ * actor cannot tell "no link" from "not allowed".
  */
 export async function removeGithubPrLink(
   db: AppDatabase,
   input: {
     actor: WorkspaceActor
     issueId: string
+    /** The opaque identity of the occurrence to remove, from the projection. */
+    linkId: string
     now?: Date
   },
 ): Promise<void> {
   const actor = assertWorkspaceWrite(input.actor)
-  const current = await loadIssueInWorkspace(db, actor, input.issueId)
-  assertIssueNotDeleted(current)
+  const current = await requireCurrentWriteAccess(db, actor, input.issueId)
   const existing = await loadLinkRow(db, actor.workspaceId, current.id)
   if (!existing) return
+  if (existing.id !== input.linkId) {
+    // The occurrence the caller observed is already gone and what stands is
+    // another link's own state: a plain conflict, B untouched and its audit
+    // unchanged, no event of ours.
+    throw new ConflictError()
+  }
 
   for (let attempt = 0; attempt < mutationAttempts; attempt += 1) {
     const now = input.now ?? new Date()
@@ -409,12 +468,15 @@ export async function removeGithubPrLink(
         eq(issue.workspaceId, actor.workspaceId),
         isNull(issue.deletedAt),
         memberWriteGuard(db, actor),
+        // The occurrence fence: the claim stands only while the very row
+        // that was observed is still there.
         exists(
           db
             .select({ id: issueGithubPr.id })
             .from(issueGithubPr)
             .where(
               and(
+                eq(issueGithubPr.id, input.linkId),
                 eq(issueGithubPr.issueId, current.id),
                 eq(issueGithubPr.workspaceId, actor.workspaceId),
               ),
@@ -428,6 +490,7 @@ export async function removeGithubPrLink(
         .delete(issueGithubPr)
         .where(
           and(
+            eq(issueGithubPr.id, input.linkId),
             eq(issueGithubPr.issueId, current.id),
             eq(issueGithubPr.workspaceId, actor.workspaceId),
             claim.claimed,
@@ -441,13 +504,16 @@ export async function removeGithubPrLink(
       .where(eq(activityEvent.id, claim.id))
       .limit(1)
     if (won.length === 1) return
-    // The claim lost. A concurrent removal already took the row: the
-    // caller's intent holds and its event was theirs to write.
-    if (!(await loadLinkRow(db, actor.workspaceId, current.id))) return
-    await loadIssueInWorkspace(db, actor, current.id)
-    if (!(await isMember(db, actor))) {
-      throw new ForbiddenError("errors.workspace.forbidden")
-    }
+    // The claim lost. A concurrent removal already took this very
+    // occurrence: the caller's intent holds and its event was theirs to
+    // write. A different row standing means a replacement, not a removal.
+    const after = await loadLinkRow(db, actor.workspaceId, current.id)
+    if (!after) return
+    if (after.id !== input.linkId) throw new ConflictError()
+    // Same occurrence still there: the guard failed on authorization or on
+    // the issue state. Re-affirm access before retrying, so a lost
+    // authorization stops here rather than after the attempts.
+    await requireCurrentReadAccess(db, actor, current.id)
   }
   throw new ConflictError()
 }
@@ -468,7 +534,7 @@ export async function loadGithubPrLink(
     readGrant: GithubPrGrantReader
   },
 ): Promise<GithubPrProjection> {
-  const current = await loadIssueInWorkspace(db, input.actor, input.issueId)
+  const current = await requireCurrentReadAccess(db, input.actor, input.issueId)
   const row = await loadLinkRow(db, input.actor.workspaceId, current.id)
   if (!row) return null
   const ref = refOfStoredUrl(row.prUrl)
@@ -479,6 +545,10 @@ export async function loadGithubPrLink(
         workspaceId: row.workspaceId,
       })
     : null
+  // After the grant await, before either answer: an authorization pulled
+  // while the read was in flight returns neither the link, nor its cache,
+  // nor the opaque id.
+  await requireCurrentReadAccess(db, input.actor, current.id)
   if (
     !ref ||
     row.availability !== "available" ||

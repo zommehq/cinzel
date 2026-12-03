@@ -341,6 +341,101 @@ describe("linkGithubPr", () => {
     expect(await eventTypes(db, created.id)).toEqual([])
   })
 
+  test("membership is affirmed before the grant is consulted", async () => {
+    const { created, db, owner } = await seed()
+    const outsider: WorkspaceActor = {
+      email: "out@x",
+      kind: "human",
+      role: "member",
+      userId: "never-a-member",
+      workspaceId: owner.workspaceId,
+    }
+    const s = stubs()
+    await expect(
+      linkGithubPr(db, {
+        actor: outsider,
+        issueId: created.id,
+        now: NOW,
+        readGrant: s.readGrant,
+        url: URL_A,
+        verify: s.verify,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenError)
+    // Neither injected call runs for an actor who is not a member right now,
+    // so a slow grant or verifier can never be probed by a lost actor.
+    expect(s.grantCalls).toEqual([])
+    expect(s.verifyCalls).toEqual([])
+    expect(await eventTypes(db, created.id)).toEqual([])
+  })
+
+  test("an authorization pulled during the grant await refuses the idempotent return", async () => {
+    const { created, db, owner } = await seed()
+    await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    // The same canonical link, but membership is gone by the time the grant
+    // read answers: the no-write return must not hand back the link.
+    const s = stubs()
+    const pull: GithubPrGrantReader = async (input) => {
+      await db
+        .delete(workspaceMembership)
+        .where(eq(workspaceMembership.userId, owner.userId))
+      return s.readGrant(input)
+    }
+    await expect(
+      linkGithubPr(db, {
+        actor: owner.actor,
+        issueId: created.id,
+        now: LATER,
+        readGrant: pull,
+        url: URL_A,
+        verify: s.verify,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenError)
+    // The refused call wrote nothing: the trail is still the first link's.
+    expect(await linkRows(db)).toHaveLength(1)
+    expect(await eventTypes(db, created.id)).toEqual([GITHUB_PR_LINKED_EVENT])
+  })
+
+  test("an authorization lost with the claim does not return the winner's link", async () => {
+    const { created, db, owner } = await seed()
+    const s = stubs()
+    // A concurrent member lands the same link right before this command's
+    // batch, then this actor's membership is pulled: the claim is lost, and
+    // the converged answer may not be returned without current access.
+    const raced = beforeFirstBatch(db, async () => {
+      await linkGithubPr(db, {
+        actor: owner.actor,
+        issueId: created.id,
+        now: NOW,
+        ...stubs(),
+        url: URL_A,
+      })
+      await db
+        .delete(workspaceMembership)
+        .where(eq(workspaceMembership.userId, owner.userId))
+    })
+    await expect(
+      linkGithubPr(raced, {
+        actor: owner.actor,
+        issueId: created.id,
+        now: LATER,
+        readGrant: s.readGrant,
+        url: URL_A,
+        verify: s.verify,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenError)
+    // The winner's row and its event stand; the loser left no trace.
+    const rows = await linkRows(db)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.createdAt).toEqual(NOW)
+    expect(await eventTypes(db, created.id)).toEqual([GITHUB_PR_LINKED_EVENT])
+  })
+
   test("repeating the same canonical link is idempotent", async () => {
     const { created, db, owner } = await seed()
     const first = await linkGithubPr(db, {
@@ -636,12 +731,74 @@ describe("loadGithubPrLink", () => {
       }),
     ).rejects.toBeInstanceOf(NotFoundError)
   })
+
+  test("an actor without membership is refused the same with or without a link", async () => {
+    const { created, db, owner } = await seed()
+    const outsider: WorkspaceActor = {
+      email: "out@x",
+      kind: "human",
+      role: "member",
+      userId: "never-a-member",
+      workspaceId: owner.workspaceId,
+    }
+    // With no link the answer is the same refusal: the absence is not
+    // revealed to someone without the read access.
+    await expect(
+      loadGithubPrLink(db, {
+        actor: outsider,
+        issueId: created.id,
+        readGrant: stubs().readGrant,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenError)
+    await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    // With a live link it is still the same refusal: no id, no cache.
+    await expect(
+      loadGithubPrLink(db, {
+        actor: outsider,
+        issueId: created.id,
+        readGrant: stubs().readGrant,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenError)
+  })
+
+  test("an authorization pulled while the grant read is in flight hides the projection", async () => {
+    const { created, db, owner } = await seed()
+    await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    // Membership is pulled during the grant await: the read that was
+    // authorized on entry returns neither the link nor its opaque id.
+    const s = stubs()
+    const pull: GithubPrGrantReader = async (input) => {
+      await db
+        .delete(workspaceMembership)
+        .where(eq(workspaceMembership.userId, owner.userId))
+      return s.readGrant(input)
+    }
+    await expect(
+      loadGithubPrLink(db, {
+        actor: owner.actor,
+        issueId: created.id,
+        readGrant: pull,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenError)
+  })
 })
 
 describe("removeGithubPrLink", () => {
-  test("removes the link, records the unlink, and removing again is a no-op", async () => {
+  test("removes the observed occurrence, records the unlink, and removing again is a no-op", async () => {
     const { created, db, owner } = await seed()
-    await linkGithubPr(db, {
+    const view = await linkGithubPr(db, {
       actor: owner.actor,
       issueId: created.id,
       now: NOW,
@@ -651,6 +808,7 @@ describe("removeGithubPrLink", () => {
     await removeGithubPrLink(db, {
       actor: owner.actor,
       issueId: created.id,
+      linkId: view.id,
       now: LATER,
     })
     expect(await linkRows(db)).toEqual([])
@@ -658,9 +816,11 @@ describe("removeGithubPrLink", () => {
       GITHUB_PR_LINKED_EVENT,
       GITHUB_PR_UNLINKED_EVENT,
     ])
+    // The same id after the removal: the intent already holds, no new event.
     await removeGithubPrLink(db, {
       actor: owner.actor,
       issueId: created.id,
+      linkId: view.id,
       now: LATER,
     })
     expect(await eventTypes(db, created.id)).toEqual([
@@ -669,7 +829,7 @@ describe("removeGithubPrLink", () => {
     ])
   })
 
-  test("an unavailable link can still be removed by an actor who can edit", async () => {
+  test("an unavailable link can still be removed by its projected id", async () => {
     const { created, db, owner } = await seed()
     await linkGithubPr(db, {
       actor: owner.actor,
@@ -683,18 +843,27 @@ describe("removeGithubPrLink", () => {
       issueId: created.id,
       readGrant: stubs({ grant: null }).readGrant,
     })
-    expect(projection?.availability).toBe("unavailable")
+    if (projection?.availability !== "unavailable") {
+      throw new Error("fixture: the grant was withdrawn, expected unavailable")
+    }
+    // Removing a stale link needs the authorization and the id, nothing of
+    // the provider (which the withdrawn grant cannot even reach).
     await removeGithubPrLink(db, {
       actor: owner.actor,
       issueId: created.id,
+      linkId: projection.linkId,
       now: LATER,
     })
     expect(await linkRows(db)).toEqual([])
+    expect(await eventTypes(db, created.id)).toEqual([
+      GITHUB_PR_LINKED_EVENT,
+      GITHUB_PR_UNLINKED_EVENT,
+    ])
   })
 
-  test("an actor without the write right removes nothing", async () => {
+  test("an outsider with a valid link id is refused the same with or without a link", async () => {
     const { created, db, owner } = await seed()
-    await linkGithubPr(db, {
+    const view = await linkGithubPr(db, {
       actor: owner.actor,
       issueId: created.id,
       now: NOW,
@@ -712,16 +881,34 @@ describe("removeGithubPrLink", () => {
       removeGithubPrLink(db, {
         actor: outsider,
         issueId: created.id,
+        linkId: view.id,
         now: LATER,
       }),
     ).rejects.toBeInstanceOf(ForbiddenError)
     expect(await linkRows(db)).toHaveLength(1)
     expect(await eventTypes(db, created.id)).toEqual([GITHUB_PR_LINKED_EVENT])
+    // The same opaque id on an issue that has no link at all answers the
+    // same refusal, so a forbidden actor learns nothing about its presence.
+    const bare = await createIssue(db, {
+      actor: owner.actor,
+      now: NOW,
+      teamId: owner.teamId,
+      title: "Nothing linked",
+    })
+    await expect(
+      removeGithubPrLink(db, {
+        actor: outsider,
+        issueId: bare.id,
+        linkId: view.id,
+        now: LATER,
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenError)
+    expect(await eventTypes(db, bare.id)).toEqual([])
   })
 
   test("a member removed between the read and the write removes nothing", async () => {
     const { created, db, owner } = await seed()
-    await linkGithubPr(db, {
+    const view = await linkGithubPr(db, {
       actor: owner.actor,
       issueId: created.id,
       now: NOW,
@@ -737,10 +924,85 @@ describe("removeGithubPrLink", () => {
       removeGithubPrLink(raced, {
         actor: owner.actor,
         issueId: created.id,
+        linkId: view.id,
         now: LATER,
       }),
     ).rejects.toBeInstanceOf(ForbiddenError)
     expect(await linkRows(db)).toHaveLength(1)
     expect(await eventTypes(db, created.id)).toEqual([GITHUB_PR_LINKED_EVENT])
+  })
+
+  test("removing by A's id never removes the B that replaced it before the call", async () => {
+    const { created, db, owner } = await seed()
+    const viewA = await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    // B replaces A before the removal is even asked for: the occurrence the
+    // caller observed is gone, and what stands is B's own state.
+    const viewB = await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_B,
+    })
+    await expect(
+      removeGithubPrLink(db, {
+        actor: owner.actor,
+        issueId: created.id,
+        linkId: viewA.id,
+        now: LATER,
+      }),
+    ).rejects.toBeInstanceOf(ConflictError)
+    const rows = await linkRows(db)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.id).toBe(viewB.id)
+    // B and its audit survive; no unlink was written for A.
+    expect(await eventTypes(db, created.id)).toEqual([
+      GITHUB_PR_LINKED_EVENT,
+      GITHUB_PR_LINKED_EVENT,
+    ])
+  })
+
+  test("removing by A's id never removes the B that took its place mid-flight", async () => {
+    const { created, db, owner } = await seed()
+    const viewA = await linkGithubPr(db, {
+      actor: owner.actor,
+      issueId: created.id,
+      now: NOW,
+      ...stubs(),
+      url: URL_A,
+    })
+    // B replaces A inside this command's own race window, right before its
+    // batch: the fenced claim must lose and the DELETE must touch nothing.
+    const raced = beforeFirstBatch(db, async () => {
+      await linkGithubPr(db, {
+        actor: owner.actor,
+        issueId: created.id,
+        now: NOW,
+        ...stubs(),
+        url: URL_B,
+      })
+    })
+    await expect(
+      removeGithubPrLink(raced, {
+        actor: owner.actor,
+        issueId: created.id,
+        linkId: viewA.id,
+        now: LATER,
+      }),
+    ).rejects.toBeInstanceOf(ConflictError)
+    const rows = await linkRows(db)
+    expect(rows).toHaveLength(1)
+    // What stands is the mid-flight B, untouched, with its own event.
+    expect(rows[0]?.prNumber).toBe(43)
+    expect(await eventTypes(db, created.id)).toEqual([
+      GITHUB_PR_LINKED_EVENT,
+      GITHUB_PR_LINKED_EVENT,
+    ])
   })
 })
