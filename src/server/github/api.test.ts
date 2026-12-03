@@ -250,6 +250,46 @@ function uncooperativeBody(totalBytes: number): ReadableStream<Uint8Array> {
   })
 }
 
+/**
+ * A capped-path stream that counts its own cancellation, so a cleanup that
+ * never reaches the locked stream is visible (F5). `hangAfterBytes` stalls
+ * the second read to exercise the deadline path; `rejectCancel` makes the
+ * cleanup itself reject.
+ */
+function trackingBody(
+  totalBytes: number,
+  options: { rejectCancel?: boolean; hangAfterBytes?: boolean } = {},
+): { stream: ReadableStream<Uint8Array>; cancelCalls: { value: number } } {
+  const cancelCalls = { value: 0 }
+  const cancel = (): Promise<undefined> => {
+    cancelCalls.value += 1
+    if (options.rejectCancel === true) {
+      return Promise.reject(new Error("leakme-cancel-me"))
+    }
+    return new Promise<undefined>(() => undefined)
+  }
+  const stream = new ReadableStream<Uint8Array>(
+    options.hangAfterBytes === true
+      ? {
+          start(controller) {
+            controller.enqueue(new Uint8Array(64))
+          },
+          pull: () => new Promise<undefined>(() => undefined),
+          cancel,
+        }
+      : {
+          start(controller) {
+            const per = 1_048_576
+            for (let sent = 0; sent < totalBytes; sent += per) {
+              controller.enqueue(new Uint8Array(per))
+            }
+          },
+          cancel,
+        },
+  )
+  return { stream, cancelCalls }
+}
+
 function inspect(
   transport: { calls: Call[]; fetchImpl: typeof fetch },
   input?: {
@@ -450,7 +490,8 @@ describe("pull request validation", () => {
   })
 
   it("refuses a 64-hex sha the persistence contract cannot store (F6)", async () => {
-    const sha64 = HEAD_SHA + "0123456789abcdef0123456789abcdef"
+    const sha64 = "ab".repeat(32)
+    expect(sha64).toHaveLength(64)
     const transport = scenarioFetch({
       pr: jsonResponse(200, prFixture({ head: { sha: sha64 } })),
     })
@@ -518,6 +559,45 @@ describe("checks summary", () => {
     await expect(
       summary({ status: jsonResponse(200, statusFixture("pending")) }),
     ).resolves.toEqual({ state: "pending" })
+  })
+
+  it("refuses zero-status absence when the aggregate state is not a usable pending (F1)", async () => {
+    // The observed zero answer is exactly `pending` over zero containers.
+    // A missing, foreign or mistyped summary — or one claiming a verdict
+    // with nothing to back it — is a contradictory envelope, not an
+    // absence, even beside green runs.
+    for (const state of [undefined, "leaking", true, "success"]) {
+      await expect(
+        summary({
+          status: jsonResponse(200, {
+            ...statusEmptyFixture(),
+            state,
+          }),
+        }),
+      ).resolves.toEqual({ state: "unknown" })
+    }
+  })
+
+  it("keeps the PR and head when the zero-status envelope contradicts its state (F1)", async () => {
+    const transport = scenarioFetch({
+      status: jsonResponse(200, {
+        ...statusEmptyFixture(),
+        state: "success",
+      }),
+    })
+    const result = await inspect(transport)
+    expect(result.checks).toEqual({ state: "unknown" })
+    expect(result.headSha).toBe(HEAD_SHA)
+    expect(result.pullRequestState).toBe("open")
+  })
+
+  it("maps a legacy green over zero runs on its own (F3)", async () => {
+    await expect(
+      summary({
+        runs: () => jsonResponse(200, runsFixture([])),
+        status: jsonResponse(200, statusFixture("success")),
+      }),
+    ).resolves.toEqual({ state: "succeeded" })
   })
 
   it("answers unknown, keeping the PR, when both check endpoints answer 404", async () => {
@@ -714,17 +794,72 @@ describe("checks summary", () => {
   })
 
   it("answers unknown when the announced total shrinks below what arrived (F3)", async () => {
+    // Exactly two items arrive while the total is announced 3 then 2: the
+    // only rule the answer breaks is the shrink itself, never the count.
     const transport = scenarioFetch({
       runs: (call) =>
         new URLSearchParams(call.search).get("page") === "1"
           ? jsonResponse(
               200,
-              runsFixture([["completed", "success"]], { total: 3, idStart: 1 }),
+              runsFixture(
+                [
+                  ["completed", "success"],
+                  ["completed", "success"],
+                ],
+                { total: 3, idStart: 1 },
+              ),
             )
-          : jsonResponse(
-              200,
-              runsFixture([["completed", "success"]], { total: 1, idStart: 2 }),
-            ),
+          : jsonResponse(200, runsFixture([], { total: 2 })),
+    })
+    const result = await inspect(transport)
+    expect(result.checks.state).toBe("unknown")
+  })
+
+  it("answers unknown when the page count diverges from the announced total (F3)", async () => {
+    // Same head, unique ids, valid items: only the count contradicts.
+    const transport = scenarioFetch({
+      runs: () =>
+        jsonResponse(
+          200,
+          runsFixture(
+            [
+              ["completed", "success"],
+              ["completed", "success"],
+            ],
+            { total: 1 },
+          ),
+        ),
+    })
+    const result = await inspect(transport)
+    expect(result.checks.state).toBe("unknown")
+  })
+
+  it("answers unknown on a check run with id zero (F3)", async () => {
+    const transport = scenarioFetch({
+      runs: () => {
+        const fixture = runsFixture([["completed", "success"]]) as {
+          total_count: number
+          check_runs: Array<Record<string, unknown>>
+        }
+        fixture.check_runs[0]!.id = 0
+        return jsonResponse(200, fixture)
+      },
+    })
+    const result = await inspect(transport)
+    expect(result.checks.state).toBe("unknown")
+  })
+
+  it("answers unknown on a check run without any state in a valid envelope (F3)", async () => {
+    const transport = scenarioFetch({
+      runs: () => {
+        const fixture = runsFixture([["completed", "success"]]) as {
+          total_count: number
+          check_runs: Array<Record<string, unknown>>
+        }
+        delete fixture.check_runs[0]!.status
+        delete fixture.check_runs[0]!.conclusion
+        return jsonResponse(200, fixture)
+      },
     })
     const result = await inspect(transport)
     expect(result.checks.state).toBe("unknown")
@@ -904,6 +1039,72 @@ describe("errors and limits", () => {
       }),
     })
     await expectCode(inspect(transport), "invalid_response")
+  })
+
+  it("maps a mid-body stream failure to temporary without leaking the cause (F2)", async () => {
+    const transport = scenarioFetch({
+      pr: new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([0x7b]))
+            controller.error(new Error("leakme-stream-cause"))
+          },
+        }),
+        { status: 200 },
+      ),
+    })
+    const error = await expectCode(inspect(transport), "temporary")
+    expect(error.message).not.toContain("leakme")
+  })
+
+  it("maps invalid UTF-8 in a 200 body to invalid_response (F2)", async () => {
+    const transport = scenarioFetch({
+      pr: new Response(new Uint8Array([0xff, 0xfe, 0x7b, 0x7d]), {
+        status: 200,
+      }),
+    })
+    const error = await expectCode(inspect(transport), "invalid_response")
+    expect(error.message).not.toContain("leakme")
+  })
+
+  it("cancels the locked stream through the reader on the cap path (F5)", async () => {
+    const body = trackingBody(3_000_000)
+    const transport = scenarioFetch({
+      pr: new Response(body.stream, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    })
+    await expectCode(inspect(transport), "invalid_response")
+    expect(body.cancelCalls.value).toBe(1)
+  })
+
+  it("swallows a stream cleanup that rejects on the cap path (F5)", async () => {
+    const body = trackingBody(3_000_000, { rejectCancel: true })
+    const transport = scenarioFetch({
+      pr: new Response(body.stream, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    })
+    const error = await expectCode(inspect(transport), "invalid_response")
+    expect(body.cancelCalls.value).toBe(1)
+    expect(error.message).not.toContain("leakme")
+  })
+
+  it("cancels the locked stream when the read deadline fires (F5)", async () => {
+    const body = trackingBody(0, { hangAfterBytes: true })
+    const transport = scenarioFetch({
+      pr: new Response(body.stream, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    })
+    await expectCode(
+      inspect(transport, undefined, { deadlineMs: 50 }),
+      "temporary",
+    )
+    expect(body.cancelCalls.value).toBe(1)
   })
 
   it("refuses a body above the response cap instead of concluding success", async () => {

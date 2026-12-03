@@ -231,7 +231,8 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 /**
  * Schedules the stream cleanup without awaiting it (F8): a transport whose
  * `cancel` never settles must not extend the call, and a cleanup rejection
- * never adds data to the failure.
+ * never adds data to the failure. Only valid while the body is still
+ * unlocked — an answer the headers already decided, before any reader.
  */
 function discardBody(response: Response): void {
   const cancelling = response.body?.cancel()
@@ -240,40 +241,64 @@ function discardBody(response: Response): void {
   }
 }
 
-/** Reads the body capped, so a hostile stream cannot outrun the deadline's trust. */
+/**
+ * The same cleanup once a reader exists (F5): the reader holds the lock, so
+ * `response.body.cancel()` would only reject; the stream is cancelled
+ * through the reader, still never awaited and never re-raised.
+ */
+function discardReader(reader: ReadableStreamDefaultReader<Uint8Array>): void {
+  void reader.cancel().catch(() => undefined)
+}
+
+/**
+ * Reads the body capped, so a hostile stream cannot outrun the deadline's
+ * trust. Every failure path after the reader opened cleans up through the
+ * reader itself (F5); invalid UTF-8 is an invalid answer, not a transport
+ * event (F2); a stream that breaks mid-body fails raw here and the caller
+ * maps it to the short contract.
+ */
 async function readCappedText(
   response: Response,
   signal: AbortSignal,
 ): Promise<string> {
-  const reader = response.body?.getReader()
-  if (!reader) {
+  const body = response.body
+  if (!body) {
     throw new GithubError("temporary")
   }
+  const reader = body.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
-  for (;;) {
-    const read = await withAbort(reader.read(), signal)
-    if (read.done) {
-      break
+  try {
+    for (;;) {
+      const read = await withAbort(reader.read(), signal)
+      if (read.done) {
+        break
+      }
+      const value = read.value
+      if (value === undefined) {
+        continue
+      }
+      total += value.byteLength
+      if (total > RESPONSE_MAX_BYTES) {
+        throw new GithubError("invalid_response")
+      }
+      chunks.push(value)
     }
-    const value = read.value
-    if (value === undefined) {
-      continue
+    const merged = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
     }
-    total += value.byteLength
-    if (total > RESPONSE_MAX_BYTES) {
-      discardBody(response)
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(merged)
+    } catch {
       throw new GithubError("invalid_response")
     }
-    chunks.push(value)
+  } catch (error) {
+    discardReader(reader)
+    throw error
   }
-  const merged = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    merged.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return new TextDecoder("utf-8", { fatal: true }).decode(merged)
 }
 
 /**
@@ -385,8 +410,15 @@ async function githubRequest(
     }
     return { json, absent: false }
   } catch (error) {
-    discardBody(response)
-    throw error
+    // Nothing raw leaves the 2xx path (F2): an already-classified
+    // `GithubError` survives as written, and anything else the stream or
+    // the decoder surfaced is a temporary transport failure. The reader
+    // cleanup already ran inside `readCappedText` (F5), so the locked body
+    // is not touched here.
+    if (error instanceof GithubError) {
+      throw error
+    }
+    throw new GithubError("temporary")
   } finally {
     clearTimeout(timer)
     controller.abort()
@@ -501,9 +533,13 @@ async function readCheckRuns(
 
 /**
  * Reads the combined legacy status. The answer must be complete and tied to
- * the observed sha: `total_count` and `statuses` must agree and the `sha`
- * must match. Zero statuses is the provider's own "no status" answer even
- * when the summary field still says pending (F2): absence, not pending.
+ * the observed sha: `total_count` and `statuses` must agree, the `sha` must
+ * match, and the aggregate `state` must be one recognized value (F1) — the
+ * state is checked before any absence is inferred. Zero statuses is the
+ * provider's own "no status" answer only in the exact form observed (F2
+ * observation): `pending` over zero containers. A summary that is missing,
+ * foreign, mistyped, or claims a verdict with no statuses to back it
+ * contradicts its own count, and is not trusted into absence.
  */
 async function readCombinedStatus(
   deps: AdapterDeps,
@@ -535,8 +571,9 @@ async function readCombinedStatus(
   ) {
     return { kind: "incomplete" }
   }
-  if (statuses.length === 0) {
-    return { kind: "absent" }
+  const state = outcome.json.state
+  if (typeof state !== "string" || !COMBINED_STATES.has(state)) {
+    return { kind: "incomplete" }
   }
   for (const item of statuses) {
     if (
@@ -547,9 +584,10 @@ async function readCombinedStatus(
       return { kind: "incomplete" }
     }
   }
-  const state = outcome.json.state
-  if (typeof state !== "string" || !COMBINED_STATES.has(state)) {
-    return { kind: "incomplete" }
+  if (statuses.length === 0) {
+    // Only the observed zero-container `pending` means "no status" (F1);
+    // a claimed verdict with nothing to back it contradicts the count.
+    return state === "pending" ? { kind: "absent" } : { kind: "incomplete" }
   }
   if (state === "pending") {
     return { kind: "signals", signals: ["pending"] }
