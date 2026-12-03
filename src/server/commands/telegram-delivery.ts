@@ -397,52 +397,43 @@ export async function reactivateSuspendedTelegramDeliveries(
     )
     .orderBy(telegramDelivery.nextAttemptAt, telegramDelivery.id)
     .limit(input.limit)
+  if (verdicts.length === 0) return { closed: 0, reactivated: 0 }
+
   const reactivate = verdicts
     .filter((row) => row.verdict === "reactivate")
     .map((row) => row.id)
   const close = verdicts
     .filter((row) => row.verdict === "close")
     .map((row) => row.id)
-  let reactivated = 0
-  if (reactivate.length > 0) {
-    // `returning` counts only the rows whose mark actually cleared: the
-    // write-time re-check can lose a race, and a lost race is not sweep
-    // work (F2 feeds this count into the batch outcome).
-    const cleared = await db
-      .update(telegramDelivery)
-      .set({ lastError: null })
-      .where(
-        and(
-          inArray(telegramDelivery.id, reactivate),
-          eq(telegramDelivery.lastError, telegramDecisionSuspended),
-          eq(telegramDelivery.status, "pending"),
-          // The occurrence's own state, re-read at write time: only an
-          // event whose pinned cycle is live for this recipient clears the
-          // mark. Link and opt-in changes in the window are caught by the
-          // resolver on claim (close, or suspend again).
-          sql`exists (
-            select 1 from ${activityEvent}
-            where ${activityEvent.id} = ${telegramDelivery.eventId}
-              and ${activityEvent.workspaceId} = ${telegramDelivery.workspaceId}
-              and ${overdueCyclePinned}
-              and ${overdueProjectStillWaiting}
-          )`,
-        ),
-      )
-      .returning({ id: telegramDelivery.id })
-    reactivated = cleared.length
-  }
-  if (close.length === 0) return { closed: 0, reactivated }
-  const closed = await db
+  const closes = inArray(telegramDelivery.id, close)
+  // The reactivation still requires the same cycle to be waiting when the
+  // write lands. The resolver checks the link and opt-in again on claim.
+  const reactivates = and(
+    inArray(telegramDelivery.id, reactivate),
+    sql`exists (
+      select 1 from ${activityEvent}
+      where ${activityEvent.id} = ${telegramDelivery.eventId}
+        and ${activityEvent.workspaceId} = ${telegramDelivery.workspaceId}
+        and ${overdueCyclePinned}
+        and ${overdueProjectStillWaiting}
+    )`,
+  )
+  // Apply both verdicts in one statement so an interrupted sweep either
+  // reports all rows it changed or leaves them for the next tick.
+  const changed = await db
     .update(telegramDelivery)
-    .set({ lastError: "link_ineligible", status: "failed" })
+    .set({
+      lastError: sql`case when ${closes} then 'link_ineligible' else null end`,
+      status: sql`case when ${closes} then 'failed' else 'pending' end`,
+    })
     .where(
       and(
-        inArray(telegramDelivery.id, close),
+        or(closes, reactivates),
         eq(telegramDelivery.lastError, telegramDecisionSuspended),
         eq(telegramDelivery.status, "pending"),
       ),
     )
-    .returning({ id: telegramDelivery.id })
-  return { closed: closed.length, reactivated }
+    .returning({ status: telegramDelivery.status })
+  const closed = changed.filter((row) => row.status === "failed").length
+  return { closed, reactivated: changed.length - closed }
 }

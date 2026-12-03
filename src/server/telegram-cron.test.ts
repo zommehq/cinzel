@@ -10,14 +10,17 @@
  * overlaps, and the pending-decisions route boundary.
  */
 
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { describe, expect, test } from "vitest"
 import type { WorkspaceActor } from "@/server/commands/actor"
 import { addComment, createIssue } from "@/server/commands/issue"
 import { setTelegramNotificationPreference } from "@/server/commands/notification-preference"
 import { emitOverdueUpdateReminders } from "@/server/commands/pending-decisions"
 import { createProject } from "@/server/commands/project"
-import { archiveProject } from "@/server/commands/project-lifecycle"
+import {
+  archiveProject,
+  unarchiveProject,
+} from "@/server/commands/project-lifecycle"
 import { postProjectUpdate } from "@/server/commands/project-update"
 import {
   confirmTelegramConnection,
@@ -485,6 +488,98 @@ describe("runTelegramTick: queue delivery", () => {
       poll: { confirmed: 0, failure: null, processed: 0, status: "empty" },
       status: "ran",
     })
+  })
+
+  test("a rejected sweep leaves both verdicts to the next tick", async () => {
+    const f = await fixture()
+    await link(f.db, f.member.actor)
+    await setTelegramNotificationPreference(f.db, f.member.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: T0,
+    })
+    const overdueAt = new Date(T0.getTime() - 8 * 86_400_000)
+    async function overdueProject(name: string) {
+      const { id: projectId } = await createProject(f.db, {
+        actor: f.owner.actor,
+        leadUserId: f.member.userId,
+        name,
+        now: overdueAt,
+      })
+      await postProjectUpdate(f.db, {
+        actor: f.owner.actor,
+        body: "Ciclo aberto.",
+        health: "on_track",
+        now: overdueAt,
+        projectId,
+      })
+      return projectId
+    }
+    const reopened = await overdueProject("Ciclo retomado")
+    const replaced = await overdueProject("Ciclo substituído")
+    await emitOverdueUpdateReminders(f.db, { now: T0 })
+    for (const projectId of [reopened, replaced]) {
+      await archiveProject(f.db, { actor: f.owner.actor, now: T0, projectId })
+    }
+
+    expect(await tick(f.db, f.api)).toMatchObject({
+      delivery: { suspended: 2 },
+    })
+    const dueAt = new Date(T0.getTime() + 60_000)
+    await f.db.update(telegramDelivery).set({ nextAttemptAt: dueAt })
+    await unarchiveProject(f.db, {
+      actor: f.owner.actor,
+      now: TICK_15S,
+      projectId: reopened,
+    })
+    await postProjectUpdate(f.db, {
+      actor: f.owner.actor,
+      body: "Outro ciclo.",
+      health: "on_track",
+      now: TICK_15S,
+      projectId: replaced,
+    })
+
+    const parked = await deliveryRows(f.db)
+    expect(parked).toHaveLength(2)
+    expect(parked.every((row) => row.lastError === "decision_suspended")).toBe(
+      true,
+    )
+    await f.db.run(sql`create trigger reject_sweep_close
+      before update on telegram_delivery
+      when new.lastError = 'link_ineligible' and new.status = 'failed'
+      begin select raise(abort, 'sweep write refused'); end`)
+    try {
+      const rejected = await tick(f.db, f.api, TICK_15S)
+      expect(rejected).toMatchObject({
+        delivery: { discarded: 0, outcome: "idle", succeeded: 0 },
+      })
+      expect(await deliveryRows(f.db)).toEqual(parked)
+    } finally {
+      await f.db.run(sql`drop trigger reject_sweep_close`)
+    }
+
+    const recovered = await tick(f.db, f.api, new Date(T0.getTime() + 30_000))
+    expect(recovered).toMatchObject({
+      delivery: { discarded: 1, outcome: "ran", succeeded: 0 },
+    })
+    expect(await deliveryRows(f.db)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ lastError: null, status: "pending" }),
+        expect.objectContaining({
+          lastError: "link_ineligible",
+          status: "failed",
+        }),
+      ]),
+    )
+    f.api.enqueueGetUpdates([])
+    f.api.enqueueSendOk()
+    expect(await tick(f.db, f.api, dueAt)).toMatchObject({
+      delivery: { discarded: 0, outcome: "ran", succeeded: 1 },
+    })
+    expect(
+      f.api.calls.filter((call) => call.method === "sendMessage"),
+    ).toHaveLength(1)
   })
 
   test("an opt-out revokes the queued delivery before it is sent", async () => {
