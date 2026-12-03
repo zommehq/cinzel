@@ -708,12 +708,38 @@ describe("checks summary", () => {
       summary({
         status: jsonResponse(200, {
           state: "success",
+          sha: HEAD_SHA,
           total_count: 1,
           statuses: [{ context: "no-state" }],
         }),
       }),
     ).resolves.toEqual({ state: "unknown" })
   })
+
+  it("answers unknown when the legacy status count disagrees with valid items", async () => {
+    await expect(
+      summary({
+        status: jsonResponse(200, {
+          ...statusFixture("success"),
+          total_count: 2,
+        }),
+      }),
+    ).resolves.toEqual({ state: "unknown" })
+  })
+
+  it.each(["failure", "error", "pending"])(
+    "never trusts an aggregate success with a legacy status of %s",
+    async (state) => {
+      await expect(
+        summary({
+          status: jsonResponse(200, {
+            ...statusFixture("success"),
+            statuses: [{ state }],
+          }),
+        }),
+      ).resolves.toEqual({ state: "unknown" })
+    },
+  )
 
   it("refuses a green from a check run tied to another head (F3)", async () => {
     const transport = scenarioFetch({
@@ -1058,10 +1084,14 @@ describe("errors and limits", () => {
   })
 
   it("maps invalid UTF-8 in a 200 body to invalid_response (F2)", async () => {
+    const marker = "bad-utf8-fixture"
+    const payload = JSON.stringify(prFixture({ html_url: marker }))
+    const bytes = new TextEncoder().encode(payload)
+    // Replace one character in an ignored string field. A lossy decoder
+    // would still produce valid JSON and an otherwise authorized PR.
+    bytes[payload.indexOf(marker)] = 0xff
     const transport = scenarioFetch({
-      pr: new Response(new Uint8Array([0xff, 0xfe, 0x7b, 0x7d]), {
-        status: 200,
-      }),
+      pr: new Response(bytes, { status: 200 }),
     })
     const error = await expectCode(inspect(transport), "invalid_response")
     expect(error.message).not.toContain("leakme")

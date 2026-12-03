@@ -79,7 +79,6 @@ const NEUTRAL_CONCLUSIONS = new Set([
   "skipped",
   "stale",
 ])
-const COMBINED_STATES = new Set(["error", "failure", "pending", "success"])
 
 /** The six stable summary strings, shared in shape with the domain slice. */
 export type GithubChecksState =
@@ -531,15 +530,25 @@ async function readCheckRuns(
   return { kind: "incomplete" }
 }
 
+function legacySignal(state: unknown): Signal | undefined {
+  switch (state) {
+    case "error":
+    case "failure":
+      return "failed"
+    case "pending":
+      return "pending"
+    case "success":
+      return "succeeded"
+    default:
+      return undefined
+  }
+}
+
 /**
  * Reads the combined legacy status. The answer must be complete and tied to
  * the observed sha: `total_count` and `statuses` must agree, the `sha` must
- * match, and the aggregate `state` must be one recognized value (F1) — the
- * state is checked before any absence is inferred. Zero statuses is the
- * provider's own "no status" answer only in the exact form observed (F2
- * observation): `pending` over zero containers. A summary that is missing,
- * foreign, mistyped, or claims a verdict with no statuses to back it
- * contradicts its own count, and is not trusted into absence.
+ * match, and the aggregate state must agree with the individual statuses.
+ * The observed no-status response is pending over an empty list.
  */
 async function readCombinedStatus(
   deps: AdapterDeps,
@@ -571,31 +580,29 @@ async function readCombinedStatus(
   ) {
     return { kind: "incomplete" }
   }
-  const state = outcome.json.state
-  if (typeof state !== "string" || !COMBINED_STATES.has(state)) {
+  const declared = legacySignal(outcome.json.state)
+  if (!declared) {
     return { kind: "incomplete" }
   }
+  if (statuses.length === 0) {
+    return declared === "pending" ? { kind: "absent" } : { kind: "incomplete" }
+  }
+
+  let observed: Signal = "succeeded"
   for (const item of statuses) {
+    const signal = isPlainObject(item) ? legacySignal(item.state) : undefined
+    if (!signal) return { kind: "incomplete" }
+    // In a combined status, a failing context takes precedence over a
+    // pending one. Only an entirely successful set can be green.
     if (
-      !isPlainObject(item) ||
-      typeof item.state !== "string" ||
-      !COMBINED_STATES.has(item.state)
+      signal === "failed" ||
+      (signal === "pending" && observed === "succeeded")
     ) {
-      return { kind: "incomplete" }
+      observed = signal
     }
   }
-  if (statuses.length === 0) {
-    // Only the observed zero-container `pending` means "no status" (F1);
-    // a claimed verdict with nothing to back it contradicts the count.
-    return state === "pending" ? { kind: "absent" } : { kind: "incomplete" }
-  }
-  if (state === "pending") {
-    return { kind: "signals", signals: ["pending"] }
-  }
-  if (state === "success") {
-    return { kind: "signals", signals: ["succeeded"] }
-  }
-  return { kind: "signals", signals: ["failed"] }
+  if (declared !== observed) return { kind: "incomplete" }
+  return { kind: "signals", signals: [observed] }
 }
 
 function summarize(
