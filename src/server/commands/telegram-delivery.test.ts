@@ -729,6 +729,66 @@ describe("decision notice eligibility in the resolver (CIN-140)", () => {
     await refuses(db, deliveryId)
   })
 
+  test("a legacy event at another author's question resolves to nothing", async () => {
+    const db = createMemoryDb()
+    const world = await seedWorld(db)
+    const carla = await seedMember(db, {
+      name: "Carla",
+      now,
+      role: "member",
+      workspaceId: world.owner.workspaceId,
+    })
+    const intakeId = await insertIntake(db, world)
+    // Same instant as the event, but the question is Carla's: the pairing
+    // is by the question's instant AND author, and this half of the rule
+    // is what separates it from the instant alone. The rest of the fixture
+    // is the resolving legacy control with the author swapped.
+    await insertQuestion(db, world, intakeId, { by: carla.userId })
+    const deliveryId = await queueEvent(db, world, {
+      payload: JSON.stringify({ from: "open", to: "needs_info" }),
+      targetId: intakeId,
+      targetType: "intake",
+      type: "intake.clarification_requested",
+    })
+    await refuses(db, deliveryId)
+  })
+
+  test("a legacy event pairs with its author's question among same-instant authors", async () => {
+    const db = createMemoryDb()
+    const world = await seedWorld(db)
+    const carla = await seedMember(db, {
+      name: "Carla",
+      now,
+      role: "member",
+      workspaceId: world.owner.workspaceId,
+    })
+    const intakeId = await insertIntake(db, world)
+    // Two questions at one instant, different authors: the event's own
+    // author's question matches unambiguously (the other author's does not
+    // pair, so it neither blocks nor substitutes), and the row resolves.
+    // Ids fixed so the event author's question wins the same-ms ordering
+    // tiebreak deterministically (the respond command's own rule).
+    await insertQuestion(db, world, intakeId, {
+      by: carla.userId,
+      id: "aaa-carla-question",
+    })
+    const mine = await insertQuestion(db, world, intakeId, {
+      by: world.owner.userId,
+      id: "zzz-owner-question",
+    })
+    const deliveryId = await queueEvent(db, world, {
+      payload: JSON.stringify({ from: "open", to: "needs_info" }),
+      targetId: intakeId,
+      targetType: "intake",
+      type: "intake.clarification_requested",
+    })
+    await resolves(db, deliveryId)
+    // Answering the paired question ends it; Carla's still-open question
+    // does not keep an answered notice alive.
+    await insertResponse(db, world, mine)
+    await refuses(db, deliveryId)
+  })
+
   test("a legacy event matching no question instant resolves to nothing", async () => {
     const db = createMemoryDb()
     const world = await seedWorld(db)
@@ -827,7 +887,12 @@ describe("decision notice eligibility in the resolver (CIN-140)", () => {
     })
     await refuses(db, deliveryId)
 
-    // A reassigned lead and a completed project end the row the same way.
+    // A reassigned lead and a completed project only interrupt the wait:
+    // the resolver defers the row (reversible), it does not refuse it.
+    const suspends = (db: AppDatabase, deliveryId: string) =>
+      expect(
+        resolveTelegramDelivery(db, { authSecret, deliveryId }),
+      ).resolves.toEqual({ decision: "suspended" })
     const db2 = createMemoryDb()
     const world2 = await seedWorld(db2)
     const cycle2 = ago(8 * DAY)
@@ -849,7 +914,7 @@ describe("decision notice eligibility in the resolver (CIN-140)", () => {
       now,
       projectId: project2,
     })
-    await refuses(db2, row2)
+    await suspends(db2, row2)
 
     const db3 = createMemoryDb()
     const world3 = await seedWorld(db3)
@@ -872,7 +937,7 @@ describe("decision notice eligibility in the resolver (CIN-140)", () => {
       projectId: project3,
       status: "completed",
     })
-    await refuses(db3, row3)
+    await suspends(db3, row3)
   })
 
   test("a notice for a different recipient or another workspace never resolves", async () => {

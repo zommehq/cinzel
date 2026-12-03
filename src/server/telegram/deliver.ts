@@ -1,5 +1,10 @@
-import { and, asc, eq, isNull, lt, lte, or, sql } from "drizzle-orm"
-import { resolveTelegramDelivery } from "@/server/commands/telegram-delivery"
+import { and, asc, eq, isNull, lt, lte, ne, or, sql } from "drizzle-orm"
+import {
+  reactivateSuspendedTelegramDeliveries,
+  resolveTelegramDelivery,
+  type TelegramDeliveryRead,
+  telegramDecisionSuspended,
+} from "@/server/commands/telegram-delivery"
 import type { AppDatabase } from "@/server/commands/types"
 import { telegramDelivery, telegramDeliveryGate } from "@/server/db/schema"
 import {
@@ -51,9 +56,18 @@ import {
  *
  * Eligibility is never assumed from the queue alone: the worker calls
  * `resolveTelegramDelivery` per row and then again immediately before the
- * `sendMessage` call — the last snapshot of link version, membership and
- * opt-in. A row that stopped being eligible is closed without a send; the
- * chat is opened only through the resolver, never by `connectionId`. A
+ * `sendMessage` call — the last snapshot of link version, membership,
+ * opt-in and (CIN-140) the occurrence's own state. A row that stopped being
+ * eligible for good is closed without a send; the chat is opened only
+ * through the resolver, never by `connectionId`. A reversibly interrupted
+ * decision (a pinned cycle whose project is closed, archived, trashed or
+ * handed to another lead) is not closed: the row is parked under
+ * `decision_suspended`, skipped by the due scan, with its attempts and
+ * identity untouched, and the next batch under the gate sweeps those rows
+ * first — clearing the mark when the same cycle waits again (same
+ * recipient, same workspace, live link and opt-in) and closing for good
+ * what a newer cycle or a revoked grant has sealed. A suspension never
+ * sends, never counts an attempt, and never re-sends a settled delivery. A
  * resolver rejection that is not the cipher's constant refusal is a
  * transient read failure, not a revocation: it never reaches the transport,
  * and the row — claimed under the same guard a send uses — is rescheduled
@@ -121,6 +135,7 @@ const BOT_ID_PATTERN = /^[1-9][0-9]{0,19}$/
 /** Constant queue `lastError` codes; never prose, never a destination. */
 type TelegramDeliveryError =
   | "cipher_unavailable"
+  | "decision_suspended"
   | "link_ineligible"
   | "link_stale"
   | "lookup_unavailable"
@@ -175,10 +190,13 @@ export type TelegramBatchOutcome = "busy" | "idle" | "ran"
  * `claimed` rows were attempted by this batch (a row handed back when the
  * deadline passed before its send is not counted as claimed); `discarded`
  * closed without a send (ineligible, stale after the projection, empty or
- * rejected text); `deferred` due rows were left pending unclaimed (the
- * batch's chat was already served, the batch deadline passed, a 429 stopped
- * the batch, or another instance took the row first). No path to `deferred`
- * consumes an attempt.
+ * rejected text, or a suspension the sweep found sealed by a newer cycle,
+ * a revoked grant or an opt-out); `deferred` due rows were left pending
+ * unclaimed (the batch's chat was already served, the batch deadline
+ * passed, a 429 stopped the batch, or another instance took the row
+ * first); `suspended` due rows were parked by a reversible interruption
+ * (claimed or not, no attempt consumed, sendable again only through the
+ * sweep). No path to `deferred` consumes an attempt.
  */
 export interface TelegramDeliverResult {
   claimed: number
@@ -187,10 +205,18 @@ export interface TelegramDeliverResult {
   failed: number
   outcome: TelegramBatchOutcome
   retried: number
+  /** (CIN-140) due rows parked by a reversible interruption this batch. */
+  suspended: number
   succeeded: number
 }
 
-type Outcome = "deferred" | "discarded" | "failed" | "retried" | "succeeded"
+type Outcome =
+  | "deferred"
+  | "discarded"
+  | "failed"
+  | "retried"
+  | "succeeded"
+  | "suspended"
 
 /**
  * The resolver's cipher refusal, told apart from a failing read by the
@@ -252,6 +278,7 @@ export async function deliverDueTelegram(
     failed: 0,
     outcome: "busy",
     retried: 0,
+    suspended: 0,
     succeeded: 0,
   }
 
@@ -299,7 +326,22 @@ export async function deliverDueTelegram(
         isNull(telegramDelivery.leaseUntil),
         lt(telegramDelivery.leaseUntil, now),
       ),
+      // A parked suspension is unsendable, not due: only the sweep under
+      // the gate can take it out of that state (never a claim).
+      or(
+        isNull(telegramDelivery.lastError),
+        ne(telegramDelivery.lastError, telegramDecisionSuspended),
+      ),
     )
+    /** Parks a due row under the reversible-interruption code. */
+    const suspendUnsent = async (deliveryId: string): Promise<boolean> => {
+      const parked = await db
+        .update(telegramDelivery)
+        .set({ lastError: telegramDecisionSuspended })
+        .where(and(eq(telegramDelivery.id, deliveryId), dueRow))
+        .returning({ id: telegramDelivery.id })
+      return parked.length > 0
+    }
     /** Closes a row without a send, unless another instance holds its lease. */
     const closeUnsent = async (
       deliveryId: string,
@@ -426,13 +468,20 @@ export async function deliverDueTelegram(
       // The last snapshot before the wire: a revocation, a lost membership,
       // an opt-in switched off or a re-confirmed link (new version, possibly
       // another chat) between the projection and here stops the send.
-      let fresh: { chatId: string } | null
+      let fresh: TelegramDeliveryRead | null
       let freshFailure: "cipher" | "query" | undefined
       try {
         fresh = await resolveTelegramDelivery(db, { authSecret, deliveryId })
       } catch (error) {
         fresh = null
         freshFailure = isCipherFailure(error) ? "cipher" : "query"
+      }
+      if (fresh !== null && "decision" in fresh) {
+        // The interruption landed while the projection was in flight: the
+        // row goes back pending and parked, not failed — the send simply
+        // does not happen, and the sweep owns the row from here.
+        await settle(deliveryId, { lastError: telegramDecisionSuspended })
+        return "suspended"
       }
       if (freshFailure === "query") {
         // A read outage at the last gate is not a revocation: the row is
@@ -537,6 +586,17 @@ export async function deliverDueTelegram(
       }
     }
 
+    // Reversible suspensions end first, inside this same gate hold and
+    // before any due work is chosen: a cycle that came back sends on this
+    // tick, one a newer cycle sealed closes now instead of parking forever.
+    // Best-effort — a failed sweep costs only this round, never an attempt.
+    try {
+      result.discarded += await reactivateSuspendedTelegramDeliveries(db, {
+        limit: telegramDeliveryBatch,
+      })
+    } catch {
+      // The next batch retries; suspended rows are inert meanwhile.
+    }
     const candidates = await db
       .select({ id: telegramDelivery.id })
       .from(telegramDelivery)
@@ -555,7 +615,7 @@ export async function deliverDueTelegram(
       }
       const candidate = candidates[index]
       if (candidate === undefined) continue
-      let destination: { chatId: string } | null
+      let destination: TelegramDeliveryRead | null
       let readFailure: "cipher" | "query" | undefined
       try {
         destination = await resolveTelegramDelivery(db, {
@@ -565,6 +625,13 @@ export async function deliverDueTelegram(
       } catch (error) {
         destination = null
         readFailure = isCipherFailure(error) ? "cipher" : "query"
+      }
+      if (destination !== null && "decision" in destination) {
+        // Reversibly interrupted: park it, no attempt, no close; a raced
+        // row is another instance's business.
+        if (await suspendUnsent(candidate.id)) result.suspended += 1
+        else result.deferred += 1
+        continue
       }
       if (readFailure === "query") {
         // The read itself was rejected once (a transient libSQL failure):
@@ -631,6 +698,7 @@ export async function deliverDueTelegram(
       } else if (outcome === "discarded") result.discarded += 1
       else if (outcome === "failed") result.failed += 1
       else if (outcome === "retried") result.retried += 1
+      else if (outcome === "suspended") result.suspended += 1
       else result.succeeded += 1
       if (limitedPause) {
         // Telegram told this bot to stop: nothing else goes out this batch.
