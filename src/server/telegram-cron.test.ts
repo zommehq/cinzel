@@ -10,11 +10,18 @@
  * overlaps, and the pending-decisions route boundary.
  */
 
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { describe, expect, test } from "vitest"
 import type { WorkspaceActor } from "@/server/commands/actor"
 import { addComment, createIssue } from "@/server/commands/issue"
 import { setTelegramNotificationPreference } from "@/server/commands/notification-preference"
+import { emitOverdueUpdateReminders } from "@/server/commands/pending-decisions"
+import { createProject } from "@/server/commands/project"
+import {
+  archiveProject,
+  unarchiveProject,
+} from "@/server/commands/project-lifecycle"
+import { postProjectUpdate } from "@/server/commands/project-update"
 import {
   confirmTelegramConnection,
   disconnectTelegramConnection,
@@ -277,6 +284,7 @@ describe("runTelegramTick: link flow through a private /start", () => {
         failed: 0,
         outcome: "idle",
         retried: 0,
+        suspended: 0,
         succeeded: 0,
       },
       poll: { confirmed: 1, failure: null, processed: 1, status: "processed" },
@@ -398,6 +406,180 @@ describe("runTelegramTick: queue delivery", () => {
     expect(third).toMatchObject({ delivery: { succeeded: 1 } })
     const [row] = await deliveryRows(f.db)
     expect(row).toMatchObject({ attempts: 2, status: "succeeded" })
+  })
+
+  test("a sweep-only close answers the tick contract as ran, layout unchanged", async () => {
+    // F2 at the cron boundary: a tick whose only work is the sweep closing
+    // a suspension a newer cycle sealed answers `outcome: "ran"` with the
+    // unchanged result layout (every field, counts only), and the control
+    // tick after it answers the same layout as `idle`.
+    const f = await fixture()
+    await link(f.db, f.member.actor)
+    await setTelegramNotificationPreference(f.db, f.member.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: T0,
+    })
+    const created = await createProject(f.db, {
+      actor: f.owner.actor,
+      leadUserId: f.member.userId,
+      name: "Rota do tick",
+      now: new Date(T0.getTime() - 8 * 86_400_000),
+    })
+    await postProjectUpdate(f.db, {
+      actor: f.owner.actor,
+      body: "Ciclo aberto.",
+      health: "on_track",
+      now: new Date(T0.getTime() - 8 * 86_400_000),
+      projectId: created.id,
+    })
+    await emitOverdueUpdateReminders(f.db, { now: T0 })
+    await archiveProject(f.db, {
+      actor: f.owner.actor,
+      now: T0,
+      projectId: created.id,
+    })
+    f.api.enqueueGetUpdates([])
+    const parked = await tick(f.db, f.api, T0)
+    expect(parked).toMatchObject({ delivery: { outcome: "ran", suspended: 1 } })
+
+    // The cycle is replaced while suspended: the next sweep pass closes
+    // the row and nothing is due — sweep work, so `ran` in the full shape.
+    await postProjectUpdate(f.db, {
+      actor: f.owner.actor,
+      body: "Ciclo novo.",
+      health: "on_track",
+      now: TICK_15S,
+      projectId: created.id,
+    })
+    f.api.enqueueGetUpdates([])
+    const swept = await tick(f.db, f.api, TICK_15S)
+    expect(swept).toEqual({
+      delivery: {
+        claimed: 0,
+        deferred: 0,
+        discarded: 1,
+        failed: 0,
+        outcome: "ran",
+        retried: 0,
+        suspended: 0,
+        succeeded: 0,
+      },
+      poll: { confirmed: 0, failure: null, processed: 0, status: "empty" },
+      status: "ran",
+    })
+    expect(
+      f.api.calls.filter((call) => call.method === "sendMessage"),
+    ).toHaveLength(0)
+
+    f.api.enqueueGetUpdates([])
+    const quiet = await tick(f.db, f.api, new Date(T0.getTime() + 30_000))
+    expect(quiet).toEqual({
+      delivery: {
+        claimed: 0,
+        deferred: 0,
+        discarded: 0,
+        failed: 0,
+        outcome: "idle",
+        retried: 0,
+        suspended: 0,
+        succeeded: 0,
+      },
+      poll: { confirmed: 0, failure: null, processed: 0, status: "empty" },
+      status: "ran",
+    })
+  })
+
+  test("a rejected sweep leaves both verdicts to the next tick", async () => {
+    const f = await fixture()
+    await link(f.db, f.member.actor)
+    await setTelegramNotificationPreference(f.db, f.member.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: T0,
+    })
+    const overdueAt = new Date(T0.getTime() - 8 * 86_400_000)
+    async function overdueProject(name: string) {
+      const { id: projectId } = await createProject(f.db, {
+        actor: f.owner.actor,
+        leadUserId: f.member.userId,
+        name,
+        now: overdueAt,
+      })
+      await postProjectUpdate(f.db, {
+        actor: f.owner.actor,
+        body: "Ciclo aberto.",
+        health: "on_track",
+        now: overdueAt,
+        projectId,
+      })
+      return projectId
+    }
+    const reopened = await overdueProject("Ciclo retomado")
+    const replaced = await overdueProject("Ciclo substituído")
+    await emitOverdueUpdateReminders(f.db, { now: T0 })
+    for (const projectId of [reopened, replaced]) {
+      await archiveProject(f.db, { actor: f.owner.actor, now: T0, projectId })
+    }
+
+    expect(await tick(f.db, f.api)).toMatchObject({
+      delivery: { suspended: 2 },
+    })
+    const dueAt = new Date(T0.getTime() + 60_000)
+    await f.db.update(telegramDelivery).set({ nextAttemptAt: dueAt })
+    await unarchiveProject(f.db, {
+      actor: f.owner.actor,
+      now: TICK_15S,
+      projectId: reopened,
+    })
+    await postProjectUpdate(f.db, {
+      actor: f.owner.actor,
+      body: "Outro ciclo.",
+      health: "on_track",
+      now: TICK_15S,
+      projectId: replaced,
+    })
+
+    const parked = await deliveryRows(f.db)
+    expect(parked).toHaveLength(2)
+    expect(parked.every((row) => row.lastError === "decision_suspended")).toBe(
+      true,
+    )
+    await f.db.run(sql`create trigger reject_sweep_close
+      before update on telegram_delivery
+      when new.lastError = 'link_ineligible' and new.status = 'failed'
+      begin select raise(abort, 'sweep write refused'); end`)
+    try {
+      const rejected = await tick(f.db, f.api, TICK_15S)
+      expect(rejected).toMatchObject({
+        delivery: { discarded: 0, outcome: "idle", succeeded: 0 },
+      })
+      expect(await deliveryRows(f.db)).toEqual(parked)
+    } finally {
+      await f.db.run(sql`drop trigger reject_sweep_close`)
+    }
+
+    const recovered = await tick(f.db, f.api, new Date(T0.getTime() + 30_000))
+    expect(recovered).toMatchObject({
+      delivery: { discarded: 1, outcome: "ran", succeeded: 0 },
+    })
+    expect(await deliveryRows(f.db)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ lastError: null, status: "pending" }),
+        expect.objectContaining({
+          lastError: "link_ineligible",
+          status: "failed",
+        }),
+      ]),
+    )
+    f.api.enqueueGetUpdates([])
+    f.api.enqueueSendOk()
+    expect(await tick(f.db, f.api, dueAt)).toMatchObject({
+      delivery: { discarded: 0, outcome: "ran", succeeded: 1 },
+    })
+    expect(
+      f.api.calls.filter((call) => call.method === "sendMessage"),
+    ).toHaveLength(1)
   })
 
   test("an opt-out revokes the queued delivery before it is sent", async () => {
@@ -702,6 +884,7 @@ describe("runTelegramTick: the EdgeR route budget bounds the batch", () => {
         deferred: 0,
         outcome: "ran",
         retried: 0,
+        suspended: 0,
         succeeded: 9,
       },
       status: "ran",
@@ -741,6 +924,7 @@ describe("runTelegramTick: the EdgeR route budget bounds the batch", () => {
         deferred: 2,
         outcome: "ran",
         retried: 0,
+        suspended: 0,
         succeeded: 7,
       },
       status: "ran",

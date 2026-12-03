@@ -1,18 +1,40 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { eq } from "drizzle-orm"
+import { and, eq, sql } from "drizzle-orm"
 import { describe, expect, test } from "vitest"
+import type { NotificationEvent } from "@/lib/notification-fields"
 import type { WorkspaceActor } from "@/server/commands/actor"
+import { proposeDraft, rejectDraft } from "@/server/commands/agent-draft"
+import { startAgentRun } from "@/server/commands/agent-run"
+import {
+  createIntake,
+  requestIntakeClarification,
+  respondToIntakeClarification,
+} from "@/server/commands/intake"
+import { removeMember } from "@/server/commands/membership"
+import { telegramPendingCap } from "@/server/commands/notification"
 import { setTelegramNotificationPreference } from "@/server/commands/notification-preference"
+import { emitOverdueUpdateReminders } from "@/server/commands/pending-decisions"
+import { createProject, updateProject } from "@/server/commands/project"
+import {
+  archiveProject,
+  restoreProject,
+  trashProject,
+  unarchiveProject,
+} from "@/server/commands/project-lifecycle"
+import { postProjectUpdate } from "@/server/commands/project-update"
 import {
   confirmTelegramConnection,
+  disconnectTelegramConnection,
   startTelegramConnection,
 } from "@/server/commands/telegram-connection"
+import { telegramDecisionSuspended } from "@/server/commands/telegram-delivery"
 import type { AppDatabase } from "@/server/commands/types"
 import { generateId } from "@/server/db/id"
 import {
   activityEvent,
+  project as projectTable,
   telegramConnection,
   telegramDelivery,
   telegramDeliveryGate,
@@ -31,7 +53,13 @@ import {
   TelegramRetryableError,
   TelegramTransportError,
 } from "./bot-api"
-import { deliverDueTelegram, type TelegramPrepareMessage } from "./deliver"
+import {
+  deliverDueTelegram,
+  type TelegramPrepareMessage,
+  telegramDeliveryBatch,
+  telegramMaxAttempts,
+} from "./deliver"
+import { prepareTelegramMessage } from "./message"
 
 /**
  * The delivery worker over a synthetic SQLite and a fake Bot API: what a
@@ -258,6 +286,71 @@ function failGateFloorWrites(db: AppDatabase, failures: number): AppDatabase {
 }
 
 /**
+ * Wraps `db` so the first settle that parks a claimed row under
+ * `decision_suspended` rejects once instead of touching the database.
+ * Only the second-look park settle carries the code together with the
+ * lease release, so the unclaimed candidate-arm park (`suspendUnsent`,
+ * which holds no claim to clear) and the sweep writes run untouched.
+ */
+function failSuspensionParkWrite(db: AppDatabase): AppDatabase {
+  let armed = true
+  return new Proxy(db, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target)
+      if (prop !== "update" || typeof value !== "function") {
+        return typeof value === "function"
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value
+      }
+      const update = (value as (table: unknown) => UpdateChain).bind(target)
+      return (table: unknown) => {
+        let chain = update(table)
+        if (table !== telegramDelivery) return chain
+        let parks = false
+        const wrapped = {
+          set: (patch: Record<string, unknown>) => {
+            parks =
+              patch.lastError === telegramDecisionSuspended &&
+              "leaseUntil" in patch
+            chain = chain.set(patch)
+            return wrapped
+          },
+          where: (...args: unknown[]) => {
+            chain = chain.where(...args)
+            return wrapped
+          },
+          returning: (...args: unknown[]) => {
+            chain = chain.returning(...args)
+            return wrapped
+          },
+          // biome-ignore lint/suspicious/noThenProperty: intentional thenable, this wrapper must await like the drizzle builder it stands in for
+          then: (
+            onOk?: (value: unknown) => unknown,
+            onErr?: (error: unknown) => unknown,
+          ) => {
+            if (armed && parks) {
+              armed = false
+              return Promise.reject(
+                new Error("synthetic park write outage"),
+              ).then(onOk, onErr)
+            }
+            return (chain as PromiseLike<unknown>).then(onOk, onErr)
+          },
+          catch: (onErr?: (error: unknown) => unknown) =>
+            (
+              wrapped.then as (
+                onOk?: (value: unknown) => unknown,
+                onErr?: (error: unknown) => unknown,
+              ) => Promise<unknown>
+            )(undefined, onErr),
+        } as unknown as UpdateChain
+        return wrapped
+      }
+    },
+  }) as unknown as AppDatabase
+}
+
+/**
  * Sends `count` batches where the transport always fails, each at the
  * instant the row becomes due, and returns the instant the row is next
  * due. The row lands on `attempts = count`, one short of the limit when
@@ -364,6 +457,7 @@ describe("telegram delivery worker", () => {
       failed: 0,
       outcome: "ran",
       retried: 0,
+      suspended: 0,
       succeeded: 1,
     })
     expect(Object.keys(result).sort()).toEqual([
@@ -374,6 +468,7 @@ describe("telegram delivery worker", () => {
       "outcome",
       "retried",
       "succeeded",
+      "suspended",
     ])
     expect(calls).toEqual([{ chatId: CHAT_A, text: `msg ${deliveryId}` }])
     // The projection gets the app url and the delivery id, nothing else.
@@ -1366,6 +1461,1262 @@ describe("integration delivery timing", () => {
       attempts: 0,
       leaseUntil: null,
       status: "pending",
+    })
+  })
+})
+
+/**
+ * CIN-140: the three pending-decision notices go through this worker with
+ * the real projection, the real fan-out of the writing commands and the
+ * real resolver, whose decision arms re-check the pinned occurrence at
+ * every look — before the claim and immediately before `sendMessage`. The
+ * transport is the same synthetic bot: what it observes (zero sends for a
+ * resolved or superseded occurrence, the canonical link for an eligible
+ * one) is the contract asserted here. Row-closing codes are the worker's
+ * existing ones: `link_ineligible` when the first lookup already refuses,
+ * `link_stale` when the decision moves while the projection is in flight.
+ */
+describe("decision notices through the real resolver (CIN-140)", () => {
+  const DAY = 86_400_000
+  const NOW2 = new Date(NOW.getTime() + 60_000)
+  const WORKSPACE_SLUG = "acme-engineering"
+
+  interface DecisionBase {
+    bruno: Link
+    owner: { actor: WorkspaceActor; teamId: string; workspaceId: string }
+  }
+
+  /** A member linked to Telegram with one decision switch on. */
+  async function seedDecisionBase(
+    db: AppDatabase,
+    event: NotificationEvent,
+  ): Promise<DecisionBase> {
+    const owner = await seedOwner(db, { now: NOW })
+    const member = await seedMember(db, {
+      name: "Bruno",
+      now: NOW,
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    await setTelegramNotificationPreference(db, member.actor, {
+      enabled: true,
+      event,
+      now: NOW,
+    })
+    const { code } = await startTelegramConnection(db, member.actor, {
+      now: NOW,
+    })
+    await confirmTelegramConnection(db, {
+      authSecret,
+      chatId: CHAT_A,
+      code,
+      now: NOW,
+    })
+    const [row] = await db
+      .select({
+        authVersion: telegramConnection.authVersion,
+        connectionId: telegramConnection.id,
+      })
+      .from(telegramConnection)
+      .where(eq(telegramConnection.userId, member.userId))
+    return {
+      bruno: {
+        actor: member.actor,
+        authVersion: row?.authVersion ?? "",
+        connectionId: row?.connectionId ?? "",
+        userId: member.userId,
+        workspaceId: owner.workspaceId,
+      },
+      owner: {
+        actor: owner.actor,
+        teamId: owner.teamId,
+        workspaceId: owner.workspaceId,
+      },
+    }
+  }
+
+  /** Proposes a draft through the real command; its fan-out queues Bruno. */
+  async function queueDraftNotice(
+    db: AppDatabase,
+    base: DecisionBase,
+  ): Promise<{ draftId: string; runId: string }> {
+    const run = await startAgentRun(db, base.bruno.actor, {
+      contextType: "none",
+      model: "test-model",
+      prompt: "Draft",
+      provider: "fake",
+    })
+    const draft = await proposeDraft(db, {
+      kind: "intake.create",
+      payload: {
+        context: "contexto privado",
+        expectedOutcome: "resultado",
+        teamId: base.owner.teamId,
+        title: "intake do rascunho",
+      },
+      run,
+    })
+    return { draftId: draft.id, runId: run.id }
+  }
+
+  /** Queues the overdue reminder for a project led by Bruno (cron path). */
+  async function queueOverdueNotice(
+    db: AppDatabase,
+    base: DecisionBase,
+    name = "Rota semanal",
+  ): Promise<string> {
+    const created = await createProject(db, {
+      actor: base.owner.actor,
+      leadUserId: base.bruno.userId,
+      name,
+      now: new Date(NOW.getTime() - 8 * DAY),
+    })
+    await postProjectUpdate(db, {
+      actor: base.owner.actor,
+      body: "Ciclo aberto.",
+      health: "on_track",
+      now: new Date(NOW.getTime() - 8 * DAY),
+      projectId: created.id,
+    })
+    const emitted = await emitOverdueUpdateReminders(db, { now: NOW })
+    expect(emitted.emitted).toBe(1)
+    return created.id
+  }
+
+  async function rowFor(db: AppDatabase, userId: string) {
+    const [row] = await db
+      .select({
+        id: telegramDelivery.id,
+        lastError: telegramDelivery.lastError,
+        status: telegramDelivery.status,
+      })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.userId, userId))
+    return row
+  }
+
+  /**
+   * The real projection, and optionally a side effect taken while it runs:
+   * the seam that proves the resolver's second look sees a decision taken
+   * mid-projection ([shared]).
+   */
+  function realProjection(then?: (db: AppDatabase) => Promise<void>) {
+    const prepare: TelegramPrepareMessage = async (db, context) => {
+      const prepared = await prepareTelegramMessage(db, context)
+      await then?.(db)
+      return prepared
+    }
+    return prepare
+  }
+
+  function runDeliver(
+    db: AppDatabase,
+    bot: ReturnType<typeof makeBot>["bot"],
+    options: { now?: Date; prepareMessage?: TelegramPrepareMessage } = {},
+  ) {
+    return deliverDueTelegram(db, {
+      appUrl: APP_URL,
+      authSecret,
+      bot,
+      botId: BOT_ID,
+      now: options.now ?? new Date(),
+      prepareMessage: options.prepareMessage ?? realProjection(),
+    })
+  }
+
+  test("a real draft proposal goes out once carrying the run's canonical link", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const { runId } = await queueDraftNotice(db, base)
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    expect(result.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+    // AC2: the payload that reaches the synthetic transport carries the
+    // supported in-app route for this decision kind.
+    expect(calls[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/assistant/runs/${runId})`,
+    )
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({ lastError: null, status: "succeeded" })
+  })
+
+  test("a draft decided before the batch closes the row without a send", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const { draftId } = await queueDraftNotice(db, base)
+    await rejectDraft(db, base.bruno.actor, { draftId })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  test("a decision taken while the projection runs stops the second look", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const { draftId } = await queueDraftNotice(db, base)
+    const { bot, calls } = makeBot()
+
+    // The human rejects the draft after the projection read, before the
+    // worker's final `resolveTelegramDelivery`. The synthetic bot must see
+    // zero sends: the resolver's last read carries the decision arms too.
+    const result = await runDeliver(db, bot, {
+      prepareMessage: realProjection(async (dbArg) => {
+        await rejectDraft(dbArg, base.bruno.actor, { draftId })
+      }),
+    })
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({ lastError: "link_stale", status: "failed" })
+  })
+
+  test("a clarification notice goes out carrying the creator's intake link", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "intake_clarification")
+    const created = await createIntake(db, {
+      actor: base.bruno.actor,
+      now: NOW,
+      teamId: base.owner.teamId,
+      title: "intake privada",
+    })
+    await requestIntakeClarification(db, {
+      actor: base.owner.actor,
+      intakeId: created.id,
+      now: NOW,
+      question: "Qual escopo?",
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, { now: NOW })
+    expect(result.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/intakes/${created.id})`,
+    )
+    // Private surface: the transport sees the link, never intake text.
+    expect(calls[0]?.text).not.toContain("intake privada")
+    expect(calls[0]?.text).not.toContain("Qual escopo")
+  })
+
+  test("a clarification answered before the batch closes the row without a send", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "intake_clarification")
+    const created = await createIntake(db, {
+      actor: base.bruno.actor,
+      now: NOW,
+      teamId: base.owner.teamId,
+      title: "intake privada",
+    })
+    const asked = await requestIntakeClarification(db, {
+      actor: base.owner.actor,
+      intakeId: created.id,
+      now: NOW,
+      question: "Qual escopo?",
+    })
+    await respondToIntakeClarification(db, {
+      actor: base.bruno.actor,
+      clarificationId: asked.clarifications[0]?.id ?? "",
+      intakeId: created.id,
+      now: NOW2,
+      response: "O escopo é a fila.",
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, { now: NOW })
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  test("two clarifications of one intake coexist: the answered row dies, the live one goes", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "intake_clarification")
+    const created = await createIntake(db, {
+      actor: base.bruno.actor,
+      now: NOW,
+      teamId: base.owner.teamId,
+      title: "intake privada",
+    })
+    const first = await requestIntakeClarification(db, {
+      actor: base.owner.actor,
+      intakeId: created.id,
+      now: NOW,
+      question: "Qual escopo?",
+    })
+    await respondToIntakeClarification(db, {
+      actor: base.bruno.actor,
+      clarificationId: first.clarifications[0]?.id ?? "",
+      intakeId: created.id,
+      now: new Date(NOW.getTime() + 1_000),
+      response: "O escopo é a fila.",
+    })
+    const second = await requestIntakeClarification(db, {
+      actor: base.owner.actor,
+      intakeId: created.id,
+      now: new Date(NOW.getTime() + 2_000),
+      question: "E as janelas?",
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 2_000),
+    })
+    // One send: only the second question's row is still eligible.
+    expect(result).toMatchObject({ discarded: 1, succeeded: 1 })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/intakes/${created.id})`,
+    )
+    expect(second.clarifications[1]).toBeDefined()
+    const rows = await db
+      .select({
+        lastError: telegramDelivery.lastError,
+        status: telegramDelivery.status,
+      })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.userId, base.bruno.userId))
+    expect(rows).toHaveLength(2)
+    expect(
+      rows.some(
+        (r) => r.status === "failed" && r.lastError === "link_ineligible",
+      ),
+    ).toBe(true)
+    expect(rows.some((r) => r.status === "succeeded")).toBe(true)
+  })
+
+  test("an overdue reminder goes out carrying the project's canonical link", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, { now: NOW })
+    expect(result.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/projects/${projectId})`,
+    )
+  })
+
+  test("a cycle superseded while the row waits sends nothing, and a moved clock does not reopen it", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    // The cycle the event pinned is replaced by a newer update.
+    await postProjectUpdate(db, {
+      actor: base.owner.actor,
+      body: "Ciclo novo.",
+      health: "on_track",
+      now: NOW2,
+      projectId,
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, { now: NOW })
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    // Clock jump: past the cadence again at a far instant, the closed row
+    // stays closed — the resolver compares the pinned cycle instant with
+    // the stored `lastUpdateAt`, never a clock.
+    const second = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 30 * DAY),
+    })
+    expect(second.succeeded).toBe(0)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  /**
+   * F1: the reversible interruptions. Every one hides the pinned cycle from
+   * the waiting rule without closing it — complete/reopen, archive/unarchive,
+   * trash/restore, hand the lead away and back. The queue must suspend the
+   * row (a code of its own in `lastError`, still `pending`, attempts and
+   * identity untouched), never send during the absence, and the tick after
+   * the return must deliver the same delivery id to the same chat, once.
+   */
+  const SUSPENDED = "decision_suspended"
+  type Interruption = "archive" | "complete" | "reassign" | "trash"
+
+  async function interruptProject(
+    db: AppDatabase,
+    base: DecisionBase,
+    projectId: string,
+    how: Interruption,
+    at: Date,
+  ) {
+    const args = { actor: base.owner.actor, projectId, now: at }
+    if (how === "complete")
+      await updateProject(db, { ...args, status: "completed" })
+    if (how === "archive") await archiveProject(db, args)
+    if (how === "trash") {
+      // The domain trashes an archived project: the interruption is the pair.
+      await archiveProject(db, args)
+      await trashProject(db, { ...args, expectedIssueCount: 0 })
+    }
+    if (how === "reassign")
+      await updateProject(db, { ...args, leadUserId: base.owner.actor.userId })
+  }
+
+  async function restoreProjectState(
+    db: AppDatabase,
+    base: DecisionBase,
+    projectId: string,
+    how: Interruption,
+    at: Date,
+  ) {
+    const args = { actor: base.owner.actor, projectId, now: at }
+    if (how === "complete")
+      await updateProject(db, { ...args, status: "in_progress" })
+    if (how === "archive") await unarchiveProject(db, args)
+    if (how === "trash") {
+      await restoreProject(db, args)
+      await unarchiveProject(db, args)
+    }
+    if (how === "reassign")
+      await updateProject(db, { ...args, leadUserId: base.bruno.userId })
+  }
+
+  for (const how of ["complete", "archive", "trash", "reassign"] as const) {
+    test(`a ${how} interruption suspends the cycle notice and the return sends it once`, async () => {
+      const db = createMemoryDb()
+      const base = await seedDecisionBase(db, "project_update_overdue")
+      const projectId = await queueOverdueNotice(db, base)
+      await interruptProject(db, base, projectId, how, NOW)
+
+      const { bot, calls } = makeBot()
+      const first = await runDeliver(db, bot, { now: NOW })
+      // Not a discard: the row waits, unsendable, with the code of its own.
+      expect(first).toMatchObject({ discarded: 0, succeeded: 0, suspended: 1 })
+      expect(calls).toHaveLength(0)
+      const suspended = await rowFor(db, base.bruno.userId)
+      expect(suspended).toMatchObject({
+        lastError: SUSPENDED,
+        status: "pending",
+      })
+
+      // [crash] the next execution is a fresh batch like any other: it finds
+      // the row eligible again and takes it from the suspension as is.
+      await restoreProjectState(db, base, projectId, how, NOW2)
+      const second = await runDeliver(db, bot, { now: NOW2 })
+      expect(second.succeeded).toBe(1)
+      expect(calls).toHaveLength(1)
+      expect(calls[0]?.chatId).toBe(CHAT_A)
+      const settled = await rowFor(db, base.bruno.userId)
+      // Same delivery id, same destination, now settled as any send.
+      expect(settled).toMatchObject({
+        id: suspended?.id,
+        lastError: null,
+        status: "succeeded",
+      })
+
+      // Two ticks after the send: the settled row never re-sends.
+      const third = await runDeliver(db, bot, {
+        now: new Date(NOW.getTime() + 120_000),
+      })
+      expect(third.succeeded).toBe(0)
+      expect(calls).toHaveLength(1)
+    })
+  }
+
+  test("a suspension taken while the projection runs stops the send and keeps the row", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    const { bot, calls } = makeBot()
+    // The interruption lands between the projection and the second look.
+    const result = await runDeliver(db, bot, {
+      now: NOW,
+      prepareMessage: realProjection((dbArg) =>
+        interruptProject(dbArg, base, projectId, "complete", NOW),
+      ),
+    })
+    expect(calls).toHaveLength(0)
+    expect(result).toMatchObject({ discarded: 0, suspended: 1 })
+    const suspended = await rowFor(db, base.bruno.userId)
+    expect(suspended).toMatchObject({ lastError: SUSPENDED, status: "pending" })
+
+    await restoreProjectState(db, base, projectId, "complete", NOW2)
+    const second = await runDeliver(db, bot, { now: NOW2 })
+    expect(second.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.chatId).toBe(CHAT_A)
+  })
+
+  test("an update published while suspended closes the occurrence forever", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    await interruptProject(db, base, projectId, "archive", NOW)
+    const { bot, calls } = makeBot()
+    expect((await runDeliver(db, bot, { now: NOW })).suspended).toBe(1)
+
+    // A posted update replaces the cycle: the old occurrence never reactivates,
+    // even after the project reopens — the sweep closes it instead of parking
+    // it forever.
+    await postProjectUpdate(db, {
+      actor: base.owner.actor,
+      body: "Ciclo novo.",
+      health: "on_track",
+      now: NOW2,
+      projectId,
+    })
+    await restoreProjectState(db, base, projectId, "archive", NOW2)
+    const second = await runDeliver(db, bot, { now: NOW2 })
+    expect(second).toMatchObject({ discarded: 1, suspended: 0, succeeded: 0 })
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+
+    // [clock] a far jump cannot reopen a closed cycle: no clock is read.
+    const third = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 30 * DAY),
+    })
+    expect(third.succeeded).toBe(0)
+    expect(calls).toHaveLength(0)
+  })
+
+  test("an opt-out while suspended closes the row outside the rule", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    await interruptProject(db, base, projectId, "complete", NOW)
+    const { bot, calls } = makeBot()
+    expect((await runDeliver(db, bot, { now: NOW })).suspended).toBe(1)
+
+    await setTelegramNotificationPreference(db, base.bruno.actor, {
+      enabled: false,
+      event: "project_update_overdue",
+      now: NOW2,
+    })
+    const second = await runDeliver(db, bot, { now: NOW2 })
+    expect(second.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+
+    // Reopening afterwards sends nothing: the opt-out closed it for good,
+    // exactly as it closes a live row.
+    await restoreProjectState(db, base, projectId, "complete", NOW2)
+    const third = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 120_000),
+    })
+    expect(third.succeeded).toBe(0)
+    expect(calls).toHaveLength(0)
+  })
+
+  test("disconnecting while suspended takes the row out with the link", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    await interruptProject(db, base, projectId, "complete", NOW)
+    const { bot, calls } = makeBot()
+    expect((await runDeliver(db, bot, { now: NOW })).suspended).toBe(1)
+
+    await disconnectTelegramConnection(db, base.bruno.actor)
+    const second = await runDeliver(db, bot, { now: NOW2 })
+    expect(second.outcome).toBe("idle")
+    expect(calls).toHaveLength(0)
+    expect(await rowFor(db, base.bruno.userId)).toBeUndefined()
+  })
+
+  test("the suspension preserves the attempt already spent on the row", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    let boom = true
+    const { bot, calls } = makeBot(() => {
+      if (boom) {
+        boom = false
+        throw new TelegramTransportError()
+      }
+    })
+
+    // [retry] the ladder owns the first failed send; the interruption then
+    // parks the row with the attempt it already spent.
+    const first = await runDeliver(db, bot, { now: NOW })
+    expect(first.retried).toBe(1)
+    await interruptProject(db, base, projectId, "complete", NOW)
+    const second = await runDeliver(db, bot, { now: NOW2 })
+    expect(second.suspended).toBe(1)
+    const suspended = await rowFor(db, base.bruno.userId)
+    expect(suspended).toMatchObject({ lastError: SUSPENDED, status: "pending" })
+    const [attemptsRow] = await db
+      .select({ attempts: telegramDelivery.attempts })
+      .from(telegramDelivery)
+    expect(attemptsRow?.attempts).toBe(1)
+
+    await restoreProjectState(db, base, projectId, "complete", NOW2)
+    const third = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 120_000),
+    })
+    expect(third.succeeded).toBe(1)
+    expect(calls).toHaveLength(2)
+    const settled = await rowFor(db, base.bruno.userId)
+    expect(settled).toMatchObject({ lastError: null, status: "succeeded" })
+    const [finalRow] = await db
+      .select({ attempts: telegramDelivery.attempts })
+      .from(telegramDelivery)
+    expect(finalRow?.attempts).toBe(2)
+  })
+
+  test("a reopened cycle gets its turn behind a full batch still suspended", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const { bot, calls } = makeBot()
+    for (let index = 0; index < telegramDeliveryBatch; index++) {
+      const parked = await queueOverdueNotice(
+        db,
+        base,
+        `Parked project ${index}`,
+      )
+      await interruptProject(db, base, parked, "complete", NOW)
+    }
+    const originalBatch = await runDeliver(db, bot, { now: NOW })
+    expect(originalBatch.suspended).toBe(telegramDeliveryBatch)
+
+    const reopened = await queueOverdueNotice(db, base, "Reopened project")
+    await interruptProject(db, base, reopened, "complete", NOW)
+    const [reopenedRow] = await db
+      .select({ id: telegramDelivery.id })
+      .from(telegramDelivery)
+      .innerJoin(activityEvent, eq(activityEvent.id, telegramDelivery.eventId))
+      .where(eq(activityEvent.targetId, reopened))
+    if (!reopenedRow) throw new Error("Missing queued reminder")
+    const next = new Date(NOW.getTime() + 1)
+    await db
+      .update(telegramDelivery)
+      .set({ nextAttemptAt: next })
+      .where(eq(telegramDelivery.id, reopenedRow.id))
+    expect((await runDeliver(db, bot, { now: next })).suspended).toBe(1)
+    expect(calls).toHaveLength(0)
+
+    await restoreProjectState(db, base, reopened, "complete", NOW2)
+    const resumed = await runDeliver(db, bot, { now: NOW2 })
+    expect(resumed).toMatchObject({ discarded: 0, succeeded: 1, suspended: 0 })
+    expect(calls).toHaveLength(1)
+    expect(await rowState(db, reopenedRow.id)).toMatchObject({
+      status: "succeeded",
+    })
+    const stillSuspended = await db
+      .select()
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.lastError, SUSPENDED))
+    expect(stillSuspended).toHaveLength(telegramDeliveryBatch)
+  })
+
+  test("the sweep leaves other occurrences exactly as they were", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base, "Rota A")
+    const otherId = await queueOverdueNotice(db, base, "Rota B")
+    await interruptProject(db, base, projectId, "complete", NOW)
+    const { bot, calls } = makeBot()
+
+    // One tick, two rows for the same chat: the interrupted one suspends,
+    // the live one sends once — the suspension never borrows from it.
+    const first = await runDeliver(db, bot, { now: NOW })
+    expect(first).toMatchObject({ discarded: 0, succeeded: 1, suspended: 1 })
+    expect(calls).toHaveLength(1)
+
+    await restoreProjectState(db, base, projectId, "complete", NOW2)
+    const second = await runDeliver(db, bot, { now: NOW2 })
+    expect(second.succeeded).toBe(1)
+    expect(calls).toHaveLength(2)
+    const rows = await db
+      .select({
+        deliveredCount: sql<number>`(case when ${telegramDelivery.deliveredAt} is not null then 1 else 0 end)`,
+        eventId: telegramDelivery.eventId,
+        status: telegramDelivery.status,
+        targetId: activityEvent.targetId,
+      })
+      .from(telegramDelivery)
+      .innerJoin(activityEvent, eq(activityEvent.id, telegramDelivery.eventId))
+      .orderBy(activityEvent.targetId)
+    expect(rows).toHaveLength(2)
+    expect(rows.every((row) => row.status === "succeeded")).toBe(true)
+    expect(new Set(rows.map((row) => row.eventId)).size).toBe(2)
+    expect(rows.find((row) => row.targetId === otherId)).toBeDefined()
+  })
+
+  test("a retried attempt rechecks the decision: resolved ends it, waiting sends", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const first = await queueDraftNotice(db, base)
+    const second = await queueDraftNotice(db, base)
+    const { bot, calls } = makeBot(() => {
+      throw new TelegramTransportError()
+    })
+
+    const result = await runDeliver(db, bot)
+    expect(result.retried).toBe(1)
+    expect(calls).toHaveLength(1)
+
+    // Between attempts the first draft is decided; the second still waits.
+    // The retried batch re-reads both: the rejected one closes with no
+    // send, the waiting one goes out.
+    await rejectDraft(db, base.bruno.actor, { draftId: first.draftId })
+    const { bot: bot2, calls: calls2 } = makeBot()
+    const retry = await runDeliver(db, bot2, {
+      now: new Date(Date.now() + 31_000),
+    })
+    expect(retry).toMatchObject({ discarded: 1, succeeded: 1 })
+    expect(calls2).toHaveLength(1)
+    expect(calls2[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/assistant/runs/${second.runId})`,
+    )
+  })
+
+  test("a killed run's expired lease resumes into a discard for the resolved decision", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const { draftId } = await queueDraftNotice(db, base)
+    // Simulate the killed worker: the row was claimed, the lease never
+    // released, the send never recorded.
+    await db
+      .update(telegramDelivery)
+      .set({ leaseUntil: new Date(Date.now() + 10_000) })
+      .where(eq(telegramDelivery.userId, base.bruno.userId))
+    await rejectDraft(db, base.bruno.actor, { draftId })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, {
+      now: new Date(Date.now() + 61_000),
+    })
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  test("a revoked link takes the queued decision notice out with the link", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    await queueDraftNotice(db, base)
+    await disconnectTelegramConnection(db, base.bruno.actor)
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    // The link's cascade already took the row; nothing is due, nothing goes.
+    expect(result.outcome).toBe("idle")
+    expect(calls).toHaveLength(0)
+    expect(await rowFor(db, base.bruno.userId)).toBeUndefined()
+  })
+
+  test("a withdrawn decision opt-in closes the notice without a send", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    await queueDraftNotice(db, base)
+    await setTelegramNotificationPreference(db, base.bruno.actor, {
+      enabled: false,
+      event: "agent_draft_review",
+      now: new Date(),
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  test("a lost membership takes the queued decision notice out", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    await queueDraftNotice(db, base)
+    await removeMember(db, {
+      actor: base.owner.actor,
+      now: new Date(),
+      userId: base.bruno.userId,
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    expect(result.outcome).toBe("idle")
+    expect(calls).toHaveLength(0)
+    expect(await rowFor(db, base.bruno.userId)).toBeUndefined()
+  })
+
+  /** The `project.update_overdue` event of one target project. */
+  async function overdueEventFor(db: AppDatabase, projectId: string) {
+    const rows = await db
+      .select({ id: activityEvent.id, payload: activityEvent.payload })
+      .from(activityEvent)
+      .where(
+        and(
+          eq(activityEvent.type, "project.update_overdue"),
+          eq(activityEvent.targetId, projectId),
+        ),
+      )
+    return rows
+  }
+
+  test("a parked wall at the cap refuses a new alert, and the owed event returns when a slot opens", async () => {
+    // F1 through the real composition (emit command → queue → tick): a
+    // link whose parked quota is full keeps the new cycle's event and
+    // inbox row without a queue row; the sweep draining suspensions frees
+    // actionable room; the next emit pass re-offers the admission against
+    // the same event; the tick sends it exactly once.
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const { bot, calls } = makeBot()
+    const wallProject = await queueOverdueNotice(db, base, "Parked wall")
+    await interruptProject(db, base, wallProject, "complete", NOW)
+    expect((await runDeliver(db, bot, { now: NOW })).suspended).toBe(1)
+
+    // The wall: the same pinned cycle parked once per (link, event),
+    // filling the link's TOTAL ceiling (twice the per-kind cap, parks
+    // included — the actionable quota is wide open under this wall, which
+    // is exactly why the alert owes). Hand-written events carry exactly
+    // the payload the cron writes, so the sweep sees them as real
+    // suspensions of the same interrupted project. The send below matters
+    // for the re-admission: a row leaving `pending` frees one total slot,
+    // and only that lets the owed alert in (F1's whole point).
+    const [wallRow] = await db
+      .select({ lastUpdateAt: projectTable.lastUpdateAt })
+      .from(projectTable)
+      .where(eq(projectTable.id, wallProject))
+    const wallCycleKey = String(wallRow?.lastUpdateAt?.getTime())
+    const wall = Array.from(
+      { length: telegramPendingCap * 2 - 1 },
+      (_, index) => `wall-${index}`,
+    )
+    await db.insert(activityEvent).values(
+      wall.map((id) => ({
+        createdAt: NOW,
+        id,
+        issueId: null,
+        payload: JSON.stringify({
+          cycleKey: wallCycleKey,
+          recipientUserId: base.bruno.userId,
+        }),
+        targetId: wallProject,
+        targetType: "project",
+        type: "project.update_overdue",
+        workspaceId: base.owner.workspaceId,
+      })),
+    )
+    await db.insert(telegramDelivery).values(
+      wall.map((eventId) => ({
+        authVersion: base.bruno.authVersion,
+        connectionId: base.bruno.connectionId,
+        createdAt: NOW,
+        eventId,
+        id: generateId(),
+        lastError: telegramDecisionSuspended,
+        nextAttemptAt: NOW,
+        userId: base.bruno.userId,
+        workspaceId: base.owner.workspaceId,
+      })),
+    )
+    const parkedCount = async () =>
+      (
+        await db
+          .select({ id: telegramDelivery.id })
+          .from(telegramDelivery)
+          .where(eq(telegramDelivery.lastError, telegramDecisionSuspended))
+      ).length
+    expect(await parkedCount()).toBe(telegramPendingCap * 2)
+
+    // A new project past the cadence: the event (and its inbox row)
+    // stands, the queue admits nothing — the actionable quota is wide
+    // open under this wall, the total ceiling is what refuses.
+    const owed = (
+      await createProject(db, {
+        actor: base.owner.actor,
+        leadUserId: base.bruno.userId,
+        name: "Owed alert",
+        now: new Date(NOW.getTime() - 8 * DAY),
+      })
+    ).id
+    await postProjectUpdate(db, {
+      actor: base.owner.actor,
+      body: "Ciclo antigo.",
+      health: "on_track",
+      now: new Date(NOW.getTime() - 8 * DAY),
+      projectId: owed,
+    })
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 1,
+      examined: 1,
+    })
+    const owedEvents = await overdueEventFor(db, owed)
+    expect(owedEvents).toHaveLength(1)
+    const owedEventId = owedEvents[0]?.id as string
+    const owedRows = async () =>
+      (
+        await db
+          .select({ id: telegramDelivery.id })
+          .from(telegramDelivery)
+          .where(eq(telegramDelivery.eventId, owedEventId))
+      ).length
+    expect(await owedRows()).toBe(0)
+
+    // The wall drains: the sweep frees its ten oldest rows and reports the
+    // work; one goes out (the batch's single slot for the chat) and nine
+    // wait for later batches, actionable again.
+    await restoreProjectState(db, base, wallProject, "complete", NOW2)
+    const drained = await runDeliver(db, bot, { now: NOW2 })
+    expect(drained).toMatchObject({
+      outcome: "ran",
+      deferred: telegramDeliveryBatch - 1,
+      discarded: 0,
+      succeeded: 1,
+      suspended: 0,
+    })
+
+    // The next cron pass re-offers the owed admission against the SAME
+    // event: no second event, no second notice, one queue row.
+    expect(await emitOverdueUpdateReminders(db, { now: NOW2 })).toEqual({
+      emitted: 0,
+      examined: 1,
+    })
+    expect(await overdueEventFor(db, owed)).toHaveLength(1)
+    expect(await owedRows()).toBe(1)
+
+    // Clear the rest of the wall (a sweep or claim verdict on each row —
+    // still parked, or drained-but-deferred), leaving only the owed alert
+    // in the queue: it goes out once, then stays out.
+    await db
+      .update(telegramDelivery)
+      .set({ lastError: "link_ineligible", status: "failed" })
+      .where(
+        sql`${telegramDelivery.status} = 'pending' and ${telegramDelivery.eventId} != ${owedEventId}`,
+      )
+    const sent = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 130_000),
+    })
+    expect(sent.succeeded).toBe(1)
+    const owedLink = `(${APP_URL}/${WORKSPACE_SLUG}/projects/${owed})`
+    expect(calls.filter((call) => call.text.includes(owedLink))).toHaveLength(1)
+    const quiet = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 140_000),
+    })
+    expect(quiet).toMatchObject({ outcome: "idle", succeeded: 0 })
+    expect(calls.filter((call) => call.text.includes(owedLink))).toHaveLength(1)
+  })
+
+  test("a sent occurrence does not come back on a new authorization after a reconnect", async () => {
+    // Reproduction (real commands end to end): announce, deliver once,
+    // disconnect (the cascade deletes every queue row, sent included),
+    // confirm a fresh link, run the cron on the same cycle. The event
+    // stands and its delivery happened; the new authorization is a new
+    // generation and must not inherit the old occurrence — no second row,
+    // no second send.
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    await queueOverdueNotice(db, base, "Delivered once")
+    const { bot, calls } = makeBot()
+    const sent = await runDeliver(db, bot, { now: NOW })
+    expect(sent.succeeded).toBe(1)
+    const rowsForBruno = async () =>
+      (
+        await db
+          .select({ id: telegramDelivery.id })
+          .from(telegramDelivery)
+          .where(eq(telegramDelivery.userId, base.bruno.userId))
+      ).length
+    expect(await rowsForBruno()).toBe(1)
+
+    await disconnectTelegramConnection(db, base.bruno.actor)
+    const { code } = await startTelegramConnection(db, base.bruno.actor, {
+      now: NOW2,
+    })
+    await confirmTelegramConnection(db, {
+      authSecret,
+      chatId: CHAT_A,
+      code,
+      now: NOW2,
+    })
+    expect(await rowsForBruno()).toBe(0)
+
+    expect(await emitOverdueUpdateReminders(db, { now: NOW2 })).toEqual({
+      emitted: 0,
+      examined: 0,
+    })
+    expect(await rowsForBruno()).toBe(0)
+    const tick = await runDeliver(db, bot, { now: NOW2 })
+    expect(tick.outcome).toBe("idle")
+    expect(calls).toHaveLength(1)
+  })
+
+  test("the cap boundary holds on the full path: admitted up to the total, owed at it", async () => {
+    // One real park plus a hand-written suspension wall stops one row
+    // short of the TOTAL ceiling (twice the per-kind cap): a new alert is
+    // admitted there and goes out, landing the total exactly on the
+    // ceiling. The next occurrence is owed even though the actionable
+    // quota is barely touched — the total is the gate: event stands, no
+    // row, marker names the current generation; one closed park re-admits
+    // it and the notice goes out exactly once.
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const { bot, calls } = makeBot()
+    const wallProject = await queueOverdueNotice(db, base, "Boundary wall")
+    await interruptProject(db, base, wallProject, "complete", NOW)
+    expect((await runDeliver(db, bot, { now: NOW })).suspended).toBe(1)
+
+    const [wallRow] = await db
+      .select({ lastUpdateAt: projectTable.lastUpdateAt })
+      .from(projectTable)
+      .where(eq(projectTable.id, wallProject))
+    const wallCycleKey = String(wallRow?.lastUpdateAt?.getTime())
+    const writeParked = async (count: number, prefix: string) => {
+      const ids = Array.from({ length: count }, (_, i) => `${prefix}-${i}`)
+      await db.insert(activityEvent).values(
+        ids.map((id) => ({
+          createdAt: NOW,
+          id,
+          issueId: null,
+          payload: JSON.stringify({
+            cycleKey: wallCycleKey,
+            recipientUserId: base.bruno.userId,
+          }),
+          targetId: wallProject,
+          targetType: "project",
+          type: "project.update_overdue",
+          workspaceId: base.owner.workspaceId,
+        })),
+      )
+      await db.insert(telegramDelivery).values(
+        ids.map((eventId) => ({
+          authVersion: base.bruno.authVersion,
+          connectionId: base.bruno.connectionId,
+          createdAt: NOW,
+          eventId,
+          id: generateId(),
+          lastError: telegramDecisionSuspended,
+          nextAttemptAt: NOW,
+          userId: base.bruno.userId,
+          workspaceId: base.owner.workspaceId,
+        })),
+      )
+    }
+    const parkedCount = async () =>
+      (
+        await db
+          .select({ id: telegramDelivery.id })
+          .from(telegramDelivery)
+          .where(eq(telegramDelivery.lastError, telegramDecisionSuspended))
+      ).length
+    await writeParked(telegramPendingCap * 2 - 2, "bound")
+    expect(await parkedCount()).toBe(telegramPendingCap * 2 - 1)
+
+    // One row short of the total: the new alert is admitted by the emit
+    // itself, landing the pending total exactly on the ceiling.
+    const first = await queueOverdueNotice(db, base, "Admitted at minus one")
+    const firstEvent = (await overdueEventFor(db, first))[0] as {
+      id: string
+    }
+    expect(
+      await db
+        .select({ id: telegramDelivery.id })
+        .from(telegramDelivery)
+        .where(eq(telegramDelivery.eventId, firstEvent.id)),
+    ).toHaveLength(1)
+
+    // The total sits exactly on the ceiling (parks plus the one admitted
+    // row); the next occurrence is owed, not refused silently, even with
+    // the actionable quota barely touched.
+    expect(await parkedCount()).toBe(telegramPendingCap * 2 - 1)
+    const second = await queueOverdueNotice(db, base, "Owed at the cap")
+    const secondEvent = (await overdueEventFor(db, second))[0] as {
+      id: string
+      payload: string
+    }
+    expect(
+      await db
+        .select({ id: telegramDelivery.id })
+        .from(telegramDelivery)
+        .where(eq(telegramDelivery.eventId, secondEvent.id)),
+    ).toHaveLength(0)
+    expect(JSON.parse(secondEvent.payload)).toMatchObject({
+      queue: { authVersion: base.bruno.authVersion },
+    })
+
+    // One slot opens: the same event gets its row, and both notices go
+    // out exactly once (the chat's single slot defers one to the next
+    // tick).
+    await db
+      .update(telegramDelivery)
+      .set({ lastError: "link_ineligible", status: "failed" })
+      .where(eq(telegramDelivery.eventId, "bound-0"))
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 1,
+    })
+    const secondLink = `(${APP_URL}/${WORKSPACE_SLUG}/projects/${second})`
+    const firstLink = `(${APP_URL}/${WORKSPACE_SLUG}/projects/${first})`
+    const firstTick = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 130_000),
+    })
+    expect(firstTick.succeeded).toBe(1)
+    expect(firstTick.deferred).toBeGreaterThanOrEqual(1)
+    const laterTick = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 200_000),
+    })
+    expect(laterTick.succeeded).toBeGreaterThanOrEqual(1)
+    expect(calls.filter((call) => call.text.includes(firstLink))).toHaveLength(
+      1,
+    )
+    expect(calls.filter((call) => call.text.includes(secondLink))).toHaveLength(
+      1,
+    )
+  })
+
+  test("a sweep that only closes reports ran, not idle", async () => {
+    // F2: closing a suspension a newer cycle sealed is work even when no
+    // send candidate exists on the same tick; the control batch with
+    // nothing changed stays idle.
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    await interruptProject(db, base, projectId, "archive", NOW)
+    const { bot, calls } = makeBot()
+    await runDeliver(db, bot, { now: NOW })
+
+    await postProjectUpdate(db, {
+      actor: base.owner.actor,
+      body: "Ciclo novo.",
+      health: "on_track",
+      now: NOW2,
+      projectId,
+    })
+    const swept = await runDeliver(db, bot, { now: NOW2 })
+    expect(swept).toMatchObject({
+      discarded: 1,
+      outcome: "ran",
+      succeeded: 0,
+      suspended: 0,
+    })
+    expect(calls).toHaveLength(0)
+
+    const quiet = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 120_000),
+    })
+    expect(quiet).toMatchObject({ discarded: 0, outcome: "idle" })
+  })
+
+  test("a sweep reactivation due only on a later tick counts as ran", async () => {
+    // F2, second subcase: the sweep clears the mark, but the row is not
+    // due yet on this tick. No send follows, nothing closes — and the
+    // queue still changed here, so the outcome is `ran`.
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    await interruptProject(db, base, projectId, "complete", NOW)
+    const { bot, calls } = makeBot()
+    await runDeliver(db, bot, { now: NOW })
+    const parked = await rowFor(db, base.bruno.userId)
+    if (!parked) throw new Error("Missing suspended row")
+    await db
+      .update(telegramDelivery)
+      .set({ nextAttemptAt: new Date(NOW.getTime() + 30 * 60_000) })
+      .where(eq(telegramDelivery.id, parked.id))
+
+    await restoreProjectState(db, base, projectId, "complete", NOW2)
+    const swept = await runDeliver(db, bot, { now: NOW2 })
+    expect(swept).toMatchObject({
+      discarded: 0,
+      outcome: "ran",
+      succeeded: 0,
+      suspended: 0,
+    })
+    expect(calls).toHaveLength(0)
+    const freed = await rowFor(db, base.bruno.userId)
+    expect(freed).toMatchObject({ lastError: null, status: "pending" })
+
+    const due = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 31 * 60_000),
+    })
+    expect(due.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+  })
+
+  test("a failing park write on the last free attempt keeps the attempt and resumes", async () => {
+    // F4: the suspension's own persistence at the second look is
+    // pre-transport. The row starts at `attempts = telegramMaxAttempts - 1`
+    // (its final transport try): a consumed attempt here would close a
+    // row that never saw the wire. The write fails once, the batch
+    // defers, and later runs park and send the same row.
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    const parked = await rowFor(db, base.bruno.userId)
+    if (!parked) throw new Error("Missing queued reminder")
+    const nextDue = await burnAttempts(db, parked.id, telegramMaxAttempts - 1)
+
+    const { bot, calls } = makeBot()
+    // The interruption lands between the projection and the second look:
+    // the scan saw a waiting cycle, the second look parks — and that park
+    // write is the one that fails.
+    const failed = await runDeliver(failSuspensionParkWrite(db), bot, {
+      now: nextDue,
+      prepareMessage: realProjection((dbArg) =>
+        interruptProject(dbArg, base, projectId, "complete", nextDue),
+      ),
+    })
+    // The park write failed before the wire: no attempt, no close, no
+    // send — the batch hands the row back through lease recovery.
+    expect(failed).toMatchObject({
+      claimed: 0,
+      deferred: 1,
+      discarded: 0,
+      failed: 0,
+      retried: 0,
+      suspended: 0,
+    })
+    expect(calls).toHaveLength(0)
+    const held = await rowState(db, parked.id)
+    expect(held).toMatchObject({
+      attempts: telegramMaxAttempts - 1,
+      status: "pending",
+    })
+    expect(held?.lastError).not.toBe(telegramDecisionSuspended)
+
+    // The lease expiry hands it back; with writes healthy the park lands
+    // at the next batch, on the same attempt count.
+    const parkedAgain = await runDeliver(db, bot, {
+      now: new Date(nextDue.getTime() + 61_000),
+    })
+    expect(parkedAgain).toMatchObject({ deferred: 0, suspended: 1 })
+    expect((await rowState(db, parked.id))?.attempts).toBe(
+      telegramMaxAttempts - 1,
+    )
+
+    await restoreProjectState(db, base, projectId, "complete", NOW2)
+    const sent = await runDeliver(db, bot, {
+      now: new Date(nextDue.getTime() + 122_000),
+    })
+    expect(sent.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+    const settled = await rowState(db, parked.id)
+    expect(settled).toMatchObject({
+      attempts: telegramMaxAttempts,
+      status: "succeeded",
     })
   })
 })

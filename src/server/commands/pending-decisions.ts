@@ -1,6 +1,7 @@
 import {
   and,
   asc,
+  type Column,
   eq,
   isNotNull,
   isNull,
@@ -10,6 +11,8 @@ import {
   type SQLWrapper,
   sql,
 } from "drizzle-orm"
+import { alias } from "drizzle-orm/sqlite-core"
+import { notificationPreferenceOn } from "@/lib/notification-fields"
 import {
   closedProjectStatuses,
   isProjectUpdateHealth,
@@ -27,12 +30,22 @@ import {
   issue,
   project,
   team,
+  telegramConnection,
+  telegramDelivery,
   user,
+  userPreference,
+  workspaceMembership,
 } from "@/server/db/schema"
 import { insertWhen, runAtomic } from "@/server/db/transaction"
 import { ValidationError } from "@/server/errors"
 import type { WorkspaceActor } from "./actor"
-import { directedNotificationFanOut, fanOutEvent } from "./notification"
+import {
+  directedNotificationFanOut,
+  fanOutEvent,
+  preferenceKeyCaseSql,
+  telegramPendingCap,
+} from "./notification"
+import { telegramDecisionSuspended } from "./telegram-delivery"
 import type { AppDatabase } from "./types"
 
 const dayMs = 86_400_000
@@ -153,6 +166,38 @@ function comparePendingDecisions(
 }
 
 /**
+ * The decision queue's draft-target guard, correlated with the draft table
+ * and a workspace value or column (same shape as
+ * `listPendingAgentDraftRuns`' target guard): a draft whose record left
+ * this workspace (or its trash) hides from the decision surfaces; unknown
+ * target types and targetless drafts stay. Exported for the delivery
+ * resolver (CIN-140), which re-checks a queued draft notice at send time
+ * under exactly the queue's terms — one predicate, two consumers.
+ */
+export function pendingDraftTargetGuard(workspaceId: SQLWrapper): SQL {
+  return sql`(
+    ${agentDraft.targetId} is null
+    or ${agentDraft.targetType} is null
+    or ${agentDraft.targetType} not in ('issue', 'artifact', 'team', 'project', 'initiative')
+    or (${agentDraft.targetType} = 'issue' and exists (
+      select 1 from ${issue} where ${issue.id} = ${agentDraft.targetId}
+        and ${issue.workspaceId} = ${workspaceId} and ${issue.deletedAt} is null))
+    or (${agentDraft.targetType} = 'artifact' and exists (
+      select 1 from ${artifact} where ${artifact.id} = ${agentDraft.targetId}
+        and ${artifact.workspaceId} = ${workspaceId} and ${artifact.deletedAt} is null))
+    or (${agentDraft.targetType} = 'project' and exists (
+      select 1 from ${project} where ${project.id} = ${agentDraft.targetId}
+        and ${project.workspaceId} = ${workspaceId} and ${project.deletedAt} is null))
+    or (${agentDraft.targetType} = 'initiative' and exists (
+      select 1 from ${initiative} where ${initiative.id} = ${agentDraft.targetId}
+        and ${initiative.workspaceId} = ${workspaceId}))
+    or (${agentDraft.targetType} = 'team' and exists (
+      select 1 from ${team} where ${team.id} = ${agentDraft.targetId}
+        and ${team.workspaceId} = ${workspaceId}))
+  )`
+}
+
+/**
  * The actor's pending decisions, oldest wait first, in pages (CIN-136).
  * Nothing here writes: reading the queue — or reading a notice, or any
  * page — never resolves an item.
@@ -199,29 +244,7 @@ export async function listPendingDecisions(
   // One row past the page, per source: the continuation proof.
   const probeLimit = limit + 1
 
-  // Same shape as `listPendingAgentDraftRuns`' target guard: a draft whose
-  // record left this workspace (or its trash) hides from the decision
-  // surfaces; unknown target types and targetless drafts stay.
-  const targetStillHere = sql`(
-    ${agentDraft.targetId} is null
-    or ${agentDraft.targetType} is null
-    or ${agentDraft.targetType} not in ('issue', 'artifact', 'team', 'project', 'initiative')
-    or (${agentDraft.targetType} = 'issue' and exists (
-      select 1 from ${issue} where ${issue.id} = ${agentDraft.targetId}
-        and ${issue.workspaceId} = ${actor.workspaceId} and ${issue.deletedAt} is null))
-    or (${agentDraft.targetType} = 'artifact' and exists (
-      select 1 from ${artifact} where ${artifact.id} = ${agentDraft.targetId}
-        and ${artifact.workspaceId} = ${actor.workspaceId} and ${artifact.deletedAt} is null))
-    or (${agentDraft.targetType} = 'project' and exists (
-      select 1 from ${project} where ${project.id} = ${agentDraft.targetId}
-        and ${project.workspaceId} = ${actor.workspaceId} and ${project.deletedAt} is null))
-    or (${agentDraft.targetType} = 'initiative' and exists (
-      select 1 from ${initiative} where ${initiative.id} = ${agentDraft.targetId}
-        and ${initiative.workspaceId} = ${actor.workspaceId}))
-    or (${agentDraft.targetType} = 'team' and exists (
-      select 1 from ${team} where ${team.id} = ${agentDraft.targetId}
-        and ${team.workspaceId} = ${actor.workspaceId}))
-  )`
+  const targetStillHere = pendingDraftTargetGuard(sql`${actor.workspaceId}`)
 
   const draftRows = (
     await db
@@ -383,17 +406,23 @@ export async function listPendingDecisions(
   }
 }
 
+/** The project columns the overdue predicate reads (alias-compatible). */
+type ProjectRef = Record<
+  "archivedAt" | "deletedAt" | "lastUpdateAt" | "leadUserId" | "status",
+  Column
+>
+
 /** The project predicate of an overdue update: lead, live, past the cadence. */
-function overdueProjectCondition(dueBefore: number) {
+function overdueProjectCondition(dueBefore: number, p: ProjectRef = project) {
   return and(
-    isNotNull(project.leadUserId),
-    isNull(project.deletedAt),
-    isNull(project.archivedAt),
-    notInArray(project.status, [...closedProjectStatuses]),
+    isNotNull(p.leadUserId),
+    isNull(p.deletedAt),
+    isNull(p.archivedAt),
+    notInArray(p.status, [...closedProjectStatuses]),
     // A project that never posted an update is `none`, not `missing_update`
     // (`healthState`): the reminder follows the same line.
-    isNotNull(project.lastUpdateAt),
-    lt(project.lastUpdateAt, new Date(dueBefore)),
+    isNotNull(p.lastUpdateAt),
+    lt(p.lastUpdateAt, new Date(dueBefore)),
   )
 }
 
@@ -403,6 +432,192 @@ export interface OverdueCycleCandidate {
   leadUserId: string
   projectId: string
   workspaceId: string
+}
+
+/** The already-written announcement of one (cycle, recipient) occurrence. */
+const announcedEvent = alias(activityEvent, "announced_event")
+const requeueLink = alias(telegramConnection, "requeue_link")
+const requeueMember = alias(workspaceMembership, "requeue_member")
+const requeueRow = alias(telegramDelivery, "requeue_row")
+const requeueProject = alias(project, "requeue_project")
+const markerLink = alias(telegramConnection, "marker_link")
+const markerMember = alias(workspaceMembership, "marker_member")
+
+/**
+ * The internal queue marker an overdue reminder is BORN with (the events
+ * table is append-only, so eligibility is decided in the insert itself):
+ * `{"queue": {"authVersion": "<version>"}}` when the announce sees a live
+ * link, a current membership and the category opt-in for this occurrence;
+ * `"queue": null` otherwise. The key is internal by construction: every
+ * public projection of `project.update_overdue` (`projectActivityPayload`,
+ * the inbox read, the webhook `change`) whitelists its own keys and
+ * answers `{}` for this type, so the marker never reaches a client.
+ *
+ * A marker on a live link means the fan-out of the same batch considered the
+ * occurrence for admission (a queue row, once written, only disappears with the link itself —
+ * the one delete of `disconnectTelegramConnection`, whose cascade takes
+ * the rows and whose next confirmation carries a new generation), so a
+ * later pass reads "marker, same generation, no row" as exactly the quota
+ * refusal of the announce pass. An occurrence announced with no live link,
+ * no membership, or the category off carries no marker: enabling Telegram
+ * later does not resurrect a reminder that was never eligible on the
+ * channel, and an event written before the marker existed is never read
+ * back as an owed admission.
+ */
+function overdueEventPayload(
+  cycleKey: string,
+  userId: string,
+  workspaceId: string,
+): SQL {
+  return sql`json_object(
+    'cycleKey', ${cycleKey},
+    'recipientUserId', ${userId},
+    'queue', (
+      select json_object('authVersion', ${markerLink.authVersion})
+      from ${telegramConnection} as ${markerLink}
+      join ${workspaceMembership} as ${markerMember}
+        on ${markerMember.userId} = ${markerLink.userId}
+        and ${markerMember.workspaceId} = ${markerLink.workspaceId}
+      where ${markerLink.userId} = ${userId}
+        and ${markerLink.workspaceId} = ${workspaceId}
+        and ${markerLink.chatIdCipher} is not null
+        and ${markerLink.authVersion} is not null
+        and exists (
+          select 1 from ${userPreference}
+          where ${userPreference.userId} = ${markerLink.userId}
+            and ${userPreference.workspaceId} = ${markerLink.workspaceId}
+            and ${userPreference.value} = ${notificationPreferenceOn}
+            and ${userPreference.key} = ${preferenceKeyCaseSql(sql`${updateOverdueActivityType}`, "telegram")}
+        )))`
+}
+
+/** The event that already announced this project's current cycle to its lead. */
+const announcedOccurrenceMatch = and(
+  eq(announcedEvent.workspaceId, project.workspaceId),
+  eq(announcedEvent.targetId, project.id),
+  eq(announcedEvent.type, updateOverdueActivityType),
+  sql`json_extract(${announcedEvent.payload}, '$.cycleKey') = cast(${project.lastUpdateAt} as text)`,
+  sql`json_extract(${announcedEvent.payload}, '$.recipientUserId') = ${project.leadUserId}`,
+)
+const announcedOccurrence = sql`exists (
+  select 1 from ${activityEvent} as ${announcedEvent}
+  where ${announcedOccurrenceMatch})`
+
+/**
+ * The per-link re-offer budget and the owed occurrences ranked against it
+ * (review F1). The event carrying the admission debt (F1) is re-gradable on
+ * THIS pass only if: the event carries the announce-time marker (it was
+ * eligible on the channel and its fan-out hit the quota), the live link
+ * still carries the authorization generation the marker recorded (a
+ * reconnect or a re-confirmation rotates `authVersion`: the reminder was
+ * owed to the old authorization, and a fresh one must not inherit it —
+ * least of all after a disconnect cascaded away rows that had already been
+ * sent), the recipient is still a member with the category switch on, and
+ * the link carries no queue row for the event. On top of that the
+ * occurrence must sit within its link's free budget: `requeue_budget`
+ * counts pending deliveries for each live link (bounded counts, under the same
+ * split the fan-out enforces on the insert — actionable rows under the cap,
+ * total pending under twice it) and keeps `min(cap − actionable, 2·cap −
+ * total)` free admissions; `requeue_ranked` numbers the owed occurrences of
+ * each link by their own cycle age, tie-broken by project id, and only the
+ * first `<budget>` rows are candidates. A boolean "a slot is open" is not
+ * enough here: with a wall of owed rows on one link, every row would pass
+ * the predicate, the insert would fill the single slot on the first one,
+ * and the refusals would still have spent the whole `pendingDecisionsBatchMax`
+ * window, starving every other link's re-offer and every first announcement
+ * out of the pass. The INSERT quotas stay authoritative — the backlog can
+ * move between this read and the write, and a row over budget then meets
+ * the same refusal. An occurrence outside the budget simply leaves the
+ * candidate set and comes back when a slot opens.
+ */
+function requeueBudgetCtes(db: AppDatabase, dueBefore: number) {
+  // The projection is one raw fragment with static alias qualifications:
+  // interpolated columns of a single-table CTE projection lose their table
+  // prefix, which would rebind the correlated `id` to the inner delivery
+  // row (same hand-written alias style as the fan-out's insert-select).
+  // The explicit aliases are read back by name below.
+  const linkBudget = db.$with("requeue_budget").as(
+    db
+      .select({
+        linkId: sql<string>`requeue_link.id`.as("linkId"),
+        slots: sql<number>`min(
+          ${telegramPendingCap} - (select count(*) from (select 1 from ${telegramDelivery} as requeue_slot
+            where requeue_slot.connectionId = requeue_link.id
+              and requeue_slot.status = 'pending'
+              and (requeue_slot.lastError is null or requeue_slot.lastError != ${telegramDecisionSuspended})
+            limit ${telegramPendingCap})),
+          ${telegramPendingCap} * 2 - (select count(*) from (select 1 from ${telegramDelivery} as requeue_slot
+            where requeue_slot.connectionId = requeue_link.id
+              and requeue_slot.status = 'pending'
+            limit ${telegramPendingCap} * 2)))`.as("slots"),
+      })
+      .from(requeueLink)
+      .where(
+        and(
+          isNotNull(requeueLink.chatIdCipher),
+          isNotNull(requeueLink.authVersion),
+        ),
+      ),
+  )
+  const ranked = db.$with("requeue_ranked").as(
+    db
+      .select({
+        projectId: sql`${project.id}`.as("projectId"),
+        rank: sql<number>`row_number() over (
+          partition by ${requeueLink.id}
+          order by ${project.lastUpdateAt}, ${project.id})`.as("rank"),
+        // The budget is read from the budget CTE by name: a subquery field
+        // of a preceding CTE is not usable as a join target or projection
+        // field on this builder path. The join on the live link already
+        // holds the same row `requeue_budget` emits (its filter is exactly
+        // the link predicate above), so the correlated lookup always hits;
+        // a miss would read NULL and fall out of every budget, failing
+        // closed.
+        slots: sql<number>`(select requeue_budget.slots
+          from requeue_budget
+          where requeue_budget.linkId = requeue_link.id)`.as("slots"),
+      })
+      .from(project)
+      .innerJoin(announcedEvent, announcedOccurrenceMatch)
+      .innerJoin(
+        requeueLink,
+        and(
+          sql`${requeueLink.userId} = json_extract(${announcedEvent.payload}, '$.recipientUserId')`,
+          eq(requeueLink.workspaceId, announcedEvent.workspaceId),
+          isNotNull(requeueLink.chatIdCipher),
+          isNotNull(requeueLink.authVersion),
+          sql`${requeueLink.authVersion} = json_extract(${announcedEvent.payload}, '$.queue.authVersion')`,
+        ),
+      )
+      .innerJoin(
+        requeueMember,
+        and(
+          eq(requeueMember.userId, requeueLink.userId),
+          eq(requeueMember.workspaceId, requeueLink.workspaceId),
+        ),
+      )
+      .where(
+        and(
+          overdueProjectCondition(dueBefore),
+          sql`not exists (
+          select 1 from ${telegramDelivery} as ${requeueRow}
+          where ${requeueRow.connectionId} = ${requeueLink.id}
+            and ${requeueRow.eventId} = ${announcedEvent.id})`,
+          sql`exists (
+          select 1 from ${userPreference}
+          where ${userPreference.userId} = ${requeueLink.userId}
+            and ${userPreference.workspaceId} = ${requeueLink.workspaceId}
+            and ${userPreference.value} = ${notificationPreferenceOn}
+            and ${userPreference.key} = ${preferenceKeyCaseSql(announcedEvent.type, "telegram")})`,
+        ),
+      ),
+  )
+  // This project's current occurrence ranks inside its link's budget.
+  const owedWithinBudget = sql`exists (
+  select 1 from requeue_ranked
+  where requeue_ranked.projectId = ${project.id}
+    and requeue_ranked.rank <= requeue_ranked.slots)`
+  return { ctes: [linkBudget, ranked], owedWithinBudget }
 }
 
 /**
@@ -419,7 +634,17 @@ export interface OverdueCycleCandidate {
  * told writes nothing. Posting an update moves `lastUpdateAt`, which retires
  * the queue row and opens a future cycle the next cron can announce. The
  * event is written by the scheduler (`ai_agent`, no user), so the
- * actor-exclusion never cuts the lead.
+ * actor-exclusion never cuts the lead. An announced occurrence whose
+ * Telegram row the per-link cap refused — with the channel eligible at the
+ * announce, marked by `overdueEventPayload` — stays a
+ * candidate for the queue re-admission alone (F1): a later pass re-runs
+ * the Telegram fan-out for the same event — no second event, no second
+ * notice — while the same authorization generation stands and the row
+ * ranks inside the link's free quota budget (see `requeueBudgetCtes`). A
+ * reconnected or re-confirmed authorization, a replaced
+ * cycle, an opt-out or a filled quota keeps the occurrence out: the debt
+ * is to the generation that was owed it, never to a successor, and never
+ * at the cost of the batch bound.
  */
 export async function emitOverdueUpdateReminders(
   db: AppDatabase,
@@ -434,11 +659,14 @@ export async function emitOverdueUpdateReminders(
     ),
   )
   const dueBefore = now.getTime() - updateCadenceDays * dayMs
+  const { ctes, owedWithinBudget } = requeueBudgetCtes(db, dueBefore)
   const candidates = await db
+    .with(...ctes)
     .select({
       lastUpdateAt: project.lastUpdateAt,
       leadUserId: project.leadUserId,
       projectId: project.id,
+      requeue: sql<number>`(${owedWithinBudget})`,
       workspaceId: project.workspaceId,
     })
     .from(project)
@@ -446,20 +674,22 @@ export async function emitOverdueUpdateReminders(
       and(
         overdueProjectCondition(dueBefore),
         // Cheap pre-filter of announced (cycle, recipient) occurrences: a
-        // lead who was already told about this cycle is not re-candidate.
-        // The per-write guard below stays authoritative (two crons racing
-        // never double-write the same occurrence).
-        sql`not exists (
-          select 1 from ${activityEvent} as done
-          where done.workspaceId = ${project.workspaceId}
-            and done.targetId = ${project.id}
-            and done.type = ${updateOverdueActivityType}
-            and json_extract(done.payload, '$.cycleKey') = cast(${project.lastUpdateAt} as text)
-            and json_extract(done.payload, '$.recipientUserId') = ${project.leadUserId}
-        )`,
+        // lead who was already told about this cycle is not re-candidate —
+        // unless the occurrence's Telegram admission is still owed (F1) AND
+        // inside its link's free budget: the event was written but the
+        // per-link queue cap refused its row, and the pass comes back for
+        // it below, against the same event — but only for as many rows as
+        // the link can actually admit, so a wall of owed rows on one link
+        // cannot spend the batch window. The per-write guard below stays
+        // authoritative (two crons racing never double-write the same
+        // occurrence, and a quota that moved since this read still meets
+        // the insert's refusal).
+        sql`(not ${announcedOccurrence} or ${owedWithinBudget})`,
       ),
     )
-    .orderBy(asc(project.lastUpdateAt))
+    // Cycle age first; the id keeps the page deterministic when instants
+    // tie (the same order the per-link rank uses).
+    .orderBy(asc(project.lastUpdateAt), asc(project.id))
     .limit(limit)
 
   let emitted = 0
@@ -468,6 +698,54 @@ export async function emitOverdueUpdateReminders(
     // types are nullable, so narrow them before using them as cycle identity.
     if (!candidate.lastUpdateAt || !candidate.leadUserId) continue
     const cycleKey = String(candidate.lastUpdateAt.getTime())
+    if (candidate.requeue > 0) {
+      // The event stands; only its queue row is owed (F1): re-run the
+      // Telegram fan-out for the occurrence's own event. No event insert,
+      // no inbox insert (the notice went with the first pass), no prune.
+      // The (link, event) exclusion and the admission quotas are the same
+      // ones the first pass met, so a re-offer never duplicates the alert
+      // and never overfills the backlog. The candidate read is not enough:
+      // the insert re-checks the cycle and lead on a fresh project row, so
+      // state that moved between the read and this statement (an update, a
+      // reassignment, a close) retires the owed reminder the same way it
+      // retires the first pass, and a cycle that moved past the insert
+      // still meets the resolver's refusal on claim.
+      const retry = directedNotificationFanOut(db, {
+        events: and(
+          eq(fanOutEvent.workspaceId, candidate.workspaceId),
+          eq(fanOutEvent.targetId, candidate.projectId),
+          eq(fanOutEvent.type, updateOverdueActivityType),
+          sql`json_extract(${fanOutEvent.payload}, '$.cycleKey') = ${cycleKey}`,
+          sql`json_extract(${fanOutEvent.payload}, '$.recipientUserId') = ${candidate.leadUserId}`,
+          // The generation the candidate read matched is re-checked here,
+          // not just in the pre-selection: between the candidate query and
+          // this insert a disconnect can delete the link and a fresh
+          // confirmation can issue a new generation, and the fan-out would
+          // otherwise queue the old occurrence onto the new authorization.
+          sql`json_extract(${fanOutEvent.payload}, '$.queue.authVersion') = (
+            select ${requeueLink.authVersion}
+            from ${telegramConnection} as ${requeueLink}
+            where ${requeueLink.userId} = ${candidate.leadUserId}
+              and ${requeueLink.workspaceId} = ${candidate.workspaceId}
+              and ${requeueLink.chatIdCipher} is not null
+              and ${requeueLink.authVersion} is not null
+          )`,
+          sql`exists (
+            select 1 from ${project} as ${requeueProject}
+            where ${requeueProject.id} = ${fanOutEvent.targetId}
+              and ${requeueProject.workspaceId} = ${fanOutEvent.workspaceId}
+              and cast(${requeueProject.lastUpdateAt} as text) = ${cycleKey}
+              and ${requeueProject.leadUserId} = ${candidate.leadUserId}
+              and ${overdueProjectCondition(dueBefore, requeueProject)}
+          )`,
+        ) as SQL,
+        now,
+        recipients: sql`select ${candidate.leadUserId}`,
+        workspaceId: candidate.workspaceId,
+      })
+      await runAtomic(db, [retry.telegram])
+      continue
+    }
     const eventId = generateId()
     const eventRow = {
       actorCredentialId: null,
@@ -476,10 +754,11 @@ export async function emitOverdueUpdateReminders(
       createdAt: now,
       id: eventId,
       issueId: null,
-      payload: JSON.stringify({
+      payload: overdueEventPayload(
         cycleKey,
-        recipientUserId: candidate.leadUserId,
-      }),
+        candidate.leadUserId,
+        candidate.workspaceId,
+      ),
       targetId: candidate.projectId,
       targetType: "project",
       type: updateOverdueActivityType,

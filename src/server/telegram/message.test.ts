@@ -13,6 +13,7 @@ import type { AppDatabase } from "@/server/commands/types"
 import { generateId } from "@/server/db/id"
 import {
   activityEvent,
+  agentDraft,
   agentRun,
   comment,
   intake,
@@ -554,6 +555,11 @@ describe("prepareTelegramMessage", () => {
     const base = await seedBase(db)
     const mine = await insertRun(db, base, base.bruno.userId)
     const theirs = await insertRun(db, base, base.owner.actor.userId)
+    // The real flow proposes a draft with the event; the projection only
+    // sends while that draft still waits (CIN-140), so both runs carry a
+    // pending draft and the check under test stays the authorship.
+    await insertDraft(db, base, mine)
+    await insertDraft(db, base, theirs)
 
     const mineId = await queue(
       db,
@@ -1006,6 +1012,67 @@ async function insertRun(
   return id
 }
 
+/** A draft on the run, pending by default: the decision that waits. */
+async function insertDraft(
+  db: AppDatabase,
+  base: Base,
+  runId: string,
+  status: string = "pending",
+): Promise<string> {
+  const id = generateId()
+  await db.insert(agentDraft).values({
+    createdAt: now,
+    id,
+    kind: "artifact.create",
+    payload: JSON.stringify({ bodyMarkdown: "# x", kind: "spec", title: "x" }),
+    runId,
+    status,
+    targetId: null,
+    targetType: null,
+    workspaceId: base.owner.workspaceId,
+  })
+  return id
+}
+
+/** An overdue project led by `leadUserId` whose cycle started at `cycleAt`. */
+async function insertOverdueProject(
+  db: AppDatabase,
+  base: Base,
+  leadUserId: string,
+  cycleAt: Date,
+): Promise<string> {
+  const created = await createProject(db, {
+    actor: base.owner.actor,
+    leadUserId,
+    name: "Rota semanal",
+    now: cycleAt,
+  })
+  await postProjectUpdate(db, {
+    actor: base.owner.actor,
+    body: "Ciclo aberto.",
+    health: "on_track",
+    now: cycleAt,
+    projectId: created.id,
+  })
+  return created.id
+}
+
+/** A `project.update_overdue` event for that cycle, as the cron writes it. */
+async function insertOverdueEvent(
+  db: AppDatabase,
+  base: Base,
+  projectId: string,
+  cycleAt: Date,
+  recipientUserId: string,
+): Promise<string> {
+  return insertEvent(db, base, {
+    payload: { cycleKey: String(cycleAt.getTime()), recipientUserId },
+    targetId: projectId,
+    targetType: "project",
+    type: "project.update_overdue",
+  })
+}
+
 async function insertEvent(
   db: AppDatabase,
   base: Base,
@@ -1032,3 +1099,34 @@ async function insertEvent(
   })
   return id
 }
+
+/**
+ * CIN-140: link and content checks for the three pending-decision kinds
+ * (eligibility of the occurrence is the consumer's resolver re-check,
+ * proven in `deliver.test.ts` and `telegram-delivery.test.ts`). Fixtures
+ * mirror the real writing commands: a pending draft under the run, an
+ * intake whose latest question is unanswered, an overdue cycle standing.
+ */
+describe("decision notices project their canonical link (CIN-140)", () => {
+  test("the overdue notice links the project while its cycle stands", async () => {
+    const db = createMemoryDb()
+    const base = await seedBase(db)
+    const projectId = await insertOverdueProject(
+      db,
+      base,
+      base.bruno.userId,
+      now,
+    )
+    const deliveryId = await queue(
+      db,
+      base,
+      await insertOverdueEvent(db, base, projectId, now, base.bruno.userId),
+    )
+    const text = (
+      await prepareTelegramMessage(db, { appUrl: APP_URL, deliveryId })
+    )?.text
+    expect(text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/projects/${projectId})`,
+    )
+  })
+})

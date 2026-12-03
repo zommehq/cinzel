@@ -63,6 +63,7 @@ import {
   setNotificationPreference,
   setTelegramNotificationPreference,
 } from "./notification-preference"
+import { emitOverdueUpdateReminders } from "./pending-decisions"
 import { createProject, setIssueProject, updateProject } from "./project"
 import { postProjectUpdate } from "./project-update"
 import { addIssueRelation, removeIssueRelation } from "./relation"
@@ -70,6 +71,7 @@ import {
   confirmTelegramConnection,
   startTelegramConnection,
 } from "./telegram-connection"
+import { telegramDecisionSuspended } from "./telegram-delivery"
 import type { AppDatabase } from "./types"
 import { createWorkspaceWithOwner, requireActor } from "./workspace"
 
@@ -2061,6 +2063,115 @@ describe("Telegram fan-out (CIN-76)", () => {
     expect(await queued(db, bruno.userId)).toHaveLength(telegramPendingCap)
   })
 
+  test("parks count toward the total ceiling only: the old cap admits, the real cap defers, a freed slot re-admits", async () => {
+    // F1 across categories: rows parked under `decision_suspended` wait
+    // for the sweep, not the consumer, so they never hold the actionable
+    // quota — a wall of parks exactly at the per-kind cap still admits a
+    // fresh alert of any category. What refuses is the total ceiling
+    // (twice the cap, parks included), and one closed park frees one slot
+    // the owed event takes through the same fan-out, never a duplicate.
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    const connectionId = await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Parked wall",
+    })
+    const [linkRow] = await db
+      .select({ authVersion: telegramConnection.authVersion })
+      .from(telegramConnection)
+      .where(eq(telegramConnection.id, connectionId))
+    const parkedRow = (eventId: string) => ({
+      authVersion: linkRow?.authVersion ?? "",
+      connectionId,
+      createdAt: now,
+      eventId,
+      id: generateId(),
+      lastError: telegramDecisionSuspended,
+      nextAttemptAt: now,
+      userId: bruno.userId,
+      workspaceId: owner.workspaceId,
+    })
+    const parkedEvent = (id: string) => ({
+      createdAt: now,
+      id,
+      issueId: issue.id,
+      payload: "{}",
+      targetId: issue.id,
+      targetType: "issue",
+      type: "issue.commented",
+      workspaceId: owner.workspaceId,
+    })
+    // The original wall: parks exactly at the per-kind cap, nothing
+    // actionable — under the old rule this starved every later alert.
+    const wall = Array.from(
+      { length: telegramPendingCap },
+      (_, index) => `parked-${index}`,
+    )
+    await db.insert(activityEvent).values(wall.map(parkedEvent))
+    await db.insert(telegramDelivery).values(wall.map(parkedRow))
+
+    // Past the park wall there is room up to the total: both fresh events
+    // are admitted through the fan-out (cross-category: the wall is parks,
+    // the alerts are comments).
+    await db
+      .insert(activityEvent)
+      .values(["owed-a", "owed-b", "owed-c"].map((id) => parkedEvent(id)))
+    const abFanOut = notificationFanOut(db, {
+      actor: { userId: owner.userId, workspaceId: owner.workspaceId },
+      events: inArray(fanOutEvent.id, ["owed-a", "owed-b"]),
+      now,
+    })
+    await runAtomic(db, [abFanOut.telegram])
+    let rows = await queued(db, bruno.userId)
+    expect(rows.filter((row) => row.eventId === "owed-a")).toHaveLength(1)
+    expect(rows.filter((row) => row.eventId === "owed-b")).toHaveLength(1)
+
+    // Two admitted rows took two total slots: bring the total exactly to
+    // the ceiling with fresh parks, then ask for the third event.
+    const wall2 = Array.from(
+      { length: telegramPendingCap - 2 },
+      (_, index) => `parked2-${index}`,
+    )
+    await db.insert(activityEvent).values(wall2.map(parkedEvent))
+    await db.insert(telegramDelivery).values(wall2.map(parkedRow))
+    const fanOut = notificationFanOut(db, {
+      actor: { userId: owner.userId, workspaceId: owner.workspaceId },
+      events: eq(fanOutEvent.id, "owed-c"),
+      now,
+    })
+    await runAtomic(db, [fanOut.telegram])
+    rows = await queued(db, bruno.userId)
+    expect(rows.filter((row) => row.eventId === "owed-c")).toHaveLength(0)
+
+    // The sweep closes one parked row (the sealed-cycle verdict): the
+    // space it frees is a total slot, and the owed event comes in through
+    // the same fan-out without duplicating anything.
+    await db
+      .update(telegramDelivery)
+      .set({ lastError: "link_ineligible", status: "failed" })
+      .where(eq(telegramDelivery.eventId, "parked-0"))
+    await runAtomic(db, [fanOut.telegram])
+    rows = await queued(db, bruno.userId)
+    expect(rows.filter((row) => row.eventId === "owed-c")).toHaveLength(1)
+    // Replay no-ops: one row per event, and no admission beyond the total.
+    await runAtomic(db, [fanOut.telegram])
+    rows = await queued(db, bruno.userId)
+    expect(rows.filter((row) => row.eventId === "owed-c")).toHaveLength(1)
+    const stillParked = await db
+      .select({ id: telegramDelivery.id })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.lastError, telegramDecisionSuspended))
+    expect(stillParked).toHaveLength(telegramPendingCap * 2 - 3)
+  })
+
   test("a lost claim queues nothing", async () => {
     const db = createMemoryDb()
     const { bruno, owner } = await seed(db)
@@ -2077,5 +2188,154 @@ describe("Telegram fan-out (CIN-76)", () => {
     })
     await runAtomic(db, [fanOut.telegram])
     expect(await queued(db, bruno.userId)).toEqual([])
+  })
+})
+
+const DAY_MS = 86_400_000
+
+/**
+ * CIN-140, AC1: the three decision switches queue through the same normal
+ * fan-out as everything else. The tests here prove the queue-side promises
+ * the consumer cannot show on its own — the channel opt-ins are
+ * independent of the Inbox, one event lands at most one row per link, and
+ * the reminder re-run dedups per occurrence. Delivery itself is proven
+ * against the real worker in `telegram/deliver.test.ts`.
+ */
+describe("decision notices queue through the normal fan-out (CIN-140)", () => {
+  async function link(db: AppDatabase, actor: WorkspaceActor) {
+    const { code } = await startTelegramConnection(db, actor, { now })
+    const { connectionId } = await confirmTelegramConnection(db, {
+      authSecret: "test-server-secret-0123456789abcdef-32",
+      chatId: "6123456789",
+      code,
+      now,
+    })
+    return connectionId
+  }
+
+  async function queued(
+    db: AppDatabase,
+    userId: string,
+  ): Promise<{ eventId: string }[]> {
+    return db
+      .select({ eventId: telegramDelivery.eventId })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.userId, userId))
+  }
+
+  test("a Telegram-only member queues the draft review with no Inbox item", async () => {
+    const db = createMemoryDb()
+    const { bruno } = await seed(db)
+    await link(db, bruno.actor)
+    await setNotificationPreference(db, bruno.actor, {
+      enabled: false,
+      event: "agent_draft_review",
+      now,
+    })
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "agent_draft_review",
+      now,
+    })
+    const run = await startAgentRun(db, bruno.actor, {
+      contextType: "none",
+      model: "test-model",
+      prompt: "Draft a spec",
+      provider: "fake",
+    })
+    await proposeDraft(db, {
+      kind: "artifact.create",
+      payload: { bodyMarkdown: "# x", kind: "spec", title: "x" },
+      run,
+    })
+
+    expect(await queued(db, bruno.userId)).toHaveLength(1)
+    expect(await rowsFor(db, bruno.userId)).toEqual([])
+    // The reverse preference set proves the other direction: Inbox on,
+    // Telegram off queues nothing.
+    const db2 = createMemoryDb()
+    const base2 = await seed(db2)
+    await link(db2, base2.bruno.actor)
+    await setTelegramNotificationPreference(db2, base2.bruno.actor, {
+      enabled: false,
+      event: "intake_clarification",
+      now,
+    })
+    const created = await createIntake(db2, {
+      actor: base2.bruno.actor,
+      teamId: base2.owner.teamId,
+      title: "Inbox only",
+    })
+    await requestIntakeClarification(db2, {
+      actor: base2.owner.actor,
+      intakeId: created.id,
+      question: "Qual prazo?",
+    })
+    expect(await rowsFor(db2, base2.bruno.userId)).toHaveLength(1)
+    expect(await queued(db2, base2.bruno.userId)).toEqual([])
+  })
+
+  test("re-running the reminder sweep does not duplicate the row of an open cycle", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor)
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now,
+    })
+    const created = await createProject(db, {
+      actor: owner.actor,
+      leadUserId: bruno.userId,
+      name: "Rota semanal",
+      now: new Date(now.getTime() - 8 * DAY_MS),
+    })
+    await postProjectUpdate(db, {
+      actor: owner.actor,
+      body: "Ciclo aberto.",
+      health: "on_track",
+      now: new Date(now.getTime() - 8 * DAY_MS),
+      projectId: created.id,
+    })
+
+    const first = await emitOverdueUpdateReminders(db, { now })
+    expect(first.emitted).toBe(1)
+    expect(await queued(db, bruno.userId)).toHaveLength(1)
+    // The sweep runs again (cron re-entry): the event and the row dedup —
+    // the same occurrence never queues twice on the same link.
+    const second = await emitOverdueUpdateReminders(db, { now })
+    expect(second.emitted).toBe(0)
+    expect(await queued(db, bruno.userId)).toHaveLength(1)
+  })
+
+  test("two eligible projects get one row each, never one shared row", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor)
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now,
+    })
+    for (const name of ["Rota A", "Rota B"]) {
+      const created = await createProject(db, {
+        actor: owner.actor,
+        leadUserId: bruno.userId,
+        name,
+        now: new Date(now.getTime() - 8 * DAY_MS),
+      })
+      await postProjectUpdate(db, {
+        actor: owner.actor,
+        body: "Ciclo aberto.",
+        health: "on_track",
+        now: new Date(now.getTime() - 8 * DAY_MS),
+        projectId: created.id,
+      })
+    }
+    const emitted = await emitOverdueUpdateReminders(db, { now })
+    expect(emitted.emitted).toBe(2)
+    const rows = await queued(db, bruno.userId)
+    expect(rows).toHaveLength(2)
+    expect(new Set(rows.map((row) => row.eventId)).size).toBe(2)
   })
 })

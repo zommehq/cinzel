@@ -1,3 +1,4 @@
+import { createRequire } from "node:module"
 import {
   type Browser,
   expect,
@@ -6,6 +7,23 @@ import {
   type Route,
   test,
 } from "@playwright/test"
+import { and, asc, eq } from "drizzle-orm"
+import type { WorkspaceRole } from "@/lib/roles"
+import type { WorkspaceActor } from "@/server/commands/actor"
+import { setTelegramNotificationPreference } from "@/server/commands/notification-preference"
+import {
+  confirmTelegramConnection,
+  disconnectTelegramConnection,
+  startTelegramConnection,
+} from "@/server/commands/telegram-connection"
+import type { AppDatabase } from "@/server/commands/types"
+import * as schema from "@/server/db/schema"
+import type { AppEnv } from "@/server/env"
+import {
+  runTelegramTick,
+  type TelegramTickResult,
+} from "@/server/telegram-cron"
+import { resolveE2eDatabaseUrl } from "./helpers/local-database"
 
 const password = "Cinzel#2026!"
 
@@ -43,13 +61,17 @@ async function activateAccount(page: Page, name: string, email: string) {
 
 async function createWorkspace(page: Page, name: string) {
   await expect(page).toHaveURL(/\/onboarding$/)
+  const submit = page.getByRole("button", { name: "Continuar" })
+  await expect(submit).toBeEnabled()
   await page.getByRole("textbox", { name: "Nome do workspace" }).fill(name)
-  await page.getByRole("button", { name: "Continuar" }).click()
-  await expect(page).toHaveURL(/\/issues$/)
+  await submit.click()
+  await expect(page).toHaveURL(/\/[^/]+\/issues$/)
 }
 
 async function inviteMember(page: Page, email: string) {
-  await gotoHydrated(page, "/settings/members")
+  const settings = new URL(page.url())
+  settings.searchParams.set("settings", "members")
+  await gotoHydrated(page, settings.href)
   const panel = page.locator("section", {
     has: page.getByRole("heading", { name: "Membros" }),
   })
@@ -163,7 +185,7 @@ async function setupPair(browser: Browser, ana: Page) {
   await activateAccount(bia, "Bia", biaEmail)
   await expect(bia).toHaveURL(/\/issues$/)
   const issueUrl = await createIssue(bia, "Issue da Bia")
-  return { bia, biaContext, issueUrl }
+  return { bia, biaContext, biaEmail, issueUrl }
 }
 
 /**
@@ -983,5 +1005,295 @@ test("fila de decisões pagina; falha de página alerta e o clique seguinte recu
     await expect(queue).toHaveAttribute("data-row-count", "100")
   } finally {
     await biaContext.close()
+  }
+})
+
+// ─── CIN-140: prova navegador do link de decisão entregue ────────────────────
+//
+// The browser owns the product path (intake, pedido de esclarecimento,
+// resposta, navegação pelo link); the only simulation is the Bot API
+// transport behind `runTelegramTick({ fetchImpl, ... })`. The synthetic bot
+// pair lives solely in the fixture's `AppEnv`, so this spec runs on the
+// regular CI shard where the dev server itself stays without Telegram.
+
+const require = createRequire(import.meta.url)
+
+interface LibsqlModule {
+  createClient: (options: { timeout: number; url: string }) => {
+    close: () => void
+  }
+}
+
+interface DrizzleModule {
+  drizzle: (client: unknown, config: { schema: typeof schema }) => AppDatabase
+}
+
+// The dev server fills this exact secret when the environment has none
+// (scripts/e2e.ts); an exported `BETTER_AUTH_SECRET` is seen by both
+// processes, so the cipher opens alike here as in settings.e2e.test.ts.
+const proofAuthSecret =
+  process.env.BETTER_AUTH_SECRET ?? "cinzel-e2e-secret-min-32-chars-local-only"
+const PROOF_BOT_ID = "7721345678"
+const PROOF_BOT_TOKEN = `${PROOF_BOT_ID}:proof-secret_abc`
+const PROOF_BOT_USERNAME = "cinzel_proof_bot"
+const PROOF_CHAT_ID = "6987654321"
+
+/**
+ * The fake Bot API transport: records every call and answers the two
+ * expected methods (an empty update page, an accepted send). Any other
+ * destination is rejected here — nothing falls through to a real fetch.
+ */
+function fakeBotTransport() {
+  const calls: Array<{ body: Record<string, unknown>; method: string }> = []
+  const fetchImpl = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input)
+    const method = url.slice(url.lastIndexOf("/") + 1)
+    let body: Record<string, unknown> = {}
+    try {
+      body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
+    } catch {
+      // An unparseable body stays `{}`; the link assertions catch it.
+    }
+    calls.push({ body, method })
+    if (
+      !url.startsWith(`https://api.telegram.org/bot${PROOF_BOT_TOKEN}/`) ||
+      (method !== "getUpdates" && method !== "sendMessage")
+    ) {
+      throw new Error(`destino nao previsto: ${method}`)
+    }
+    const result = method === "getUpdates" ? [] : { message_id: calls.length }
+    return new Response(JSON.stringify({ ok: true, result }), {
+      headers: { "content-type": "application/json" },
+      status: 200,
+    })
+  }) as unknown as typeof fetch
+  return { calls, fetchImpl }
+}
+
+/** One intake through the page's own form; returns its id and url. */
+async function createIntake(page: Page, title: string) {
+  await page.getByTestId("sidebar-team-intakes").first().click()
+  await page.getByRole("link", { name: "Novo intake" }).first().click()
+  const titleField = page.getByRole("textbox", { name: "Título" })
+  const submit = page.getByTestId("intake-submit")
+  await expect(async () => {
+    await titleField.fill(title)
+    await expect(submit).toBeEnabled({ timeout: 2_000 })
+  }).toPass({ timeout: 20_000 })
+  await page
+    .getByRole("textbox", { name: "Contexto" })
+    .fill("Contexto da prova do link.")
+  await page
+    .getByRole("textbox", { name: "Resultado esperado" })
+    .fill("O link entregue abre a decisão.")
+  await submit.click()
+  await expect(page).toHaveURL(/\/intakes\/[0-9a-f-]+/)
+  const url = page.url()
+  const id = new URL(url).pathname.split("/").at(-1) ?? ""
+  return { id, title, url }
+}
+
+/** Ana asks on the intake through the page; it enters the waiting state. */
+async function askClarification(page: Page, intakeUrl: string) {
+  await gotoHydrated(page, intakeUrl)
+  await page
+    .getByRole("textbox", { name: "Pergunta" })
+    .fill("Qual resultado a equipe espera?")
+  await page.getByRole("button", { name: "Pedir esclarecimento" }).click()
+  await expect(page.getByTestId("intake-status")).toHaveText(
+    "Precisa de informação",
+  )
+}
+
+test("Telegram só envia decisões pendentes", async ({ browser, page: ana }) => {
+  test.setTimeout(180_000)
+  const { bia, biaContext, biaEmail } = await setupPair(browser, ana)
+  // Unchecked casts: the libsql client ships no types under this spec's
+  // tsconfig (same pattern as settings.e2e.test.ts).
+  const { createClient } = require("@libsql/client") as LibsqlModule
+  const orm = require("drizzle-orm/libsql") as DrizzleModule
+  // timeout: a fixture writes while the dev server's own connection holds
+  // short write locks (sessions, activity) on the same file — wait for them.
+  const client = createClient({
+    timeout: 5_000,
+    url: resolveE2eDatabaseUrl(),
+  })
+  const db = orm.drizzle(client, { schema })
+  let telegramActor: WorkspaceActor | undefined
+  try {
+    // Bia's real actor, read from the server's own database.
+    const [member] = await db
+      .select({
+        role: schema.workspaceMembership.role,
+        userId: schema.user.id,
+        workspaceId: schema.workspaceMembership.workspaceId,
+      })
+      .from(schema.workspaceMembership)
+      .innerJoin(
+        schema.user,
+        eq(schema.user.id, schema.workspaceMembership.userId),
+      )
+      .where(eq(schema.user.email, biaEmail))
+    if (!member) throw new Error("membresia da Bia ausente no banco do e2e")
+    const actor: WorkspaceActor = {
+      email: biaEmail,
+      kind: "human",
+      role: member.role as WorkspaceRole,
+      userId: member.userId,
+      workspaceId: member.workspaceId,
+    }
+    // Vínculo e preferência pelos comandos reais, em chat sintético.
+    const { code, connectionId } = await startTelegramConnection(db, actor, {})
+    telegramActor = actor
+    await confirmTelegramConnection(db, {
+      authSecret: proofAuthSecret,
+      chatId: PROOF_CHAT_ID,
+      code,
+    })
+    await setTelegramNotificationPreference(db, actor, {
+      enabled: true,
+      event: "intake_clarification",
+    })
+
+    // Two clarification requests, both queued for the same synthetic chat.
+    const pending = await createIntake(bia, "Decisão ainda pendente")
+    const resolved = await createIntake(bia, "Decisão respondida antes do cron")
+    await askClarification(ana, pending.url)
+    await askClarification(ana, resolved.url)
+
+    // Both occurrences are queued BEFORE the answer, for Bia alone.
+    const readDeliveries = () =>
+      db
+        .select({
+          eventId: schema.telegramDelivery.eventId,
+          id: schema.telegramDelivery.id,
+          status: schema.telegramDelivery.status,
+          targetId: schema.activityEvent.targetId,
+        })
+        .from(schema.telegramDelivery)
+        .innerJoin(
+          schema.activityEvent,
+          and(
+            eq(schema.activityEvent.id, schema.telegramDelivery.eventId),
+            eq(
+              schema.activityEvent.workspaceId,
+              schema.telegramDelivery.workspaceId,
+            ),
+          ),
+        )
+        .where(eq(schema.telegramDelivery.connectionId, connectionId))
+        .orderBy(asc(schema.telegramDelivery.id))
+    const queued = await readDeliveries()
+    expect(queued).toHaveLength(2)
+    expect(queued).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ status: "pending", targetId: pending.id }),
+        expect.objectContaining({ status: "pending", targetId: resolved.id }),
+      ]),
+    )
+
+    // Bia answers the second intake through the real controls; its queue
+    // row stays behind, so the cron decides what goes to the transport.
+    await gotoHydrated(bia, resolved.url)
+    await bia
+      .getByRole("textbox", { name: "Resposta" })
+      .fill("A equipe já respondeu por aqui.")
+    await bia.getByRole("button", { name: "Registrar resposta" }).click()
+    await expect(bia.getByTestId("intake-clarification")).toContainText(
+      "A equipe já respondeu por aqui.",
+    )
+    expect(await readDeliveries()).toEqual(queued)
+
+    // The tick runs the real commands over this database with a synthetic
+    // AppEnv; origin = the browser's own server, so the delivered link must
+    // point back here. Same chat for both rows: one send fits each batch, so
+    // three deterministic ticks (past the gate cooldown) drain both.
+    const origin = new URL(bia.url()).origin
+    const env = {
+      APP_URL: origin,
+      BETTER_AUTH_SECRET: proofAuthSecret,
+      ENV: "test",
+      TELEGRAM_BOT_TOKEN: PROOF_BOT_TOKEN,
+      TELEGRAM_BOT_USERNAME: PROOF_BOT_USERNAME,
+    } as unknown as AppEnv
+    const transport = fakeBotTransport()
+    let clockMs = Date.now()
+    const ticks: TelegramTickResult[] = []
+    for (let round = 0; round < 3; round += 1) {
+      ticks.push(
+        await runTelegramTick({
+          db: () => db,
+          env,
+          fetchImpl: transport.fetchImpl,
+          now: () => new Date(clockMs),
+        }),
+      )
+      clockMs += 2_000
+    }
+    const tickSummaries = ticks
+      .map((tick) =>
+        tick.status === "ran" ? JSON.stringify(tick.delivery) : tick.status,
+      )
+      .join(" | ")
+    console.log(`cin140-prova ticks: ${tickSummaries}`)
+
+    const sends = transport.calls.filter(
+      (call) => call.method === "sendMessage",
+    )
+    // The Bot API carried the chat id as JSON; compare it as text.
+    for (const send of sends) {
+      expect(String(send.body.chat_id)).toBe(PROOF_CHAT_ID)
+      expect(send.body.parse_mode).toBe("MarkdownV2")
+    }
+    const links = sends.flatMap((send) =>
+      Array.from(
+        String(send.body.text).matchAll(/\]\(([^)]+)\)/g),
+        ([, href]) => href ?? "",
+      ),
+    )
+    // O vermelho discriminante mora aqui: no base, a ocorrência resolvida
+    // segue para o transporte e esta asserção falha com o link capturado.
+    const resolvedLinks = links.filter((link) => link.includes(resolved.id))
+    expect(
+      resolvedLinks,
+      `a ocorrência resolvida seguiu para o transporte: ${resolvedLinks.join(", ")} — ticks: ${tickSummaries}`,
+    ).toEqual([])
+    expect(sends).toHaveLength(1)
+    const expectedLink = new URL(new URL(pending.url).pathname, origin).href
+    expect(links).toEqual([expectedLink])
+
+    // O destinatário real navega pelo link canônico recebido.
+    const [delivered] = links
+    if (!delivered) throw new Error("aviso sem link")
+    await gotoHydrated(bia, delivered)
+    await expect(bia.getByTestId("intakes-detail")).toBeVisible()
+    await expect(bia.locator('[data-slot="page-header"]')).toContainText(
+      pending.title,
+    )
+    await expect(bia.getByTestId("intake-status")).toHaveText(
+      "Precisa de informação",
+    )
+    await expect(bia.getByRole("textbox", { name: "Resposta" })).toBeVisible()
+
+    // The decisions queue holds exactly the delivered occurrence, and the
+    // queue itself closed the answered one without a send.
+    await gotoHydrated(bia, "/inbox?tab=decisions")
+    await expect(bia.getByTestId("pending-decision-row")).toHaveCount(1)
+    await expect(bia.getByTestId("pending-decision-row")).toContainText(
+      pending.title,
+    )
+    expect(await readDeliveries()).toEqual(
+      queued.map((row) => ({
+        ...row,
+        status: row.targetId === pending.id ? "succeeded" : "failed",
+      })),
+    )
+  } finally {
+    try {
+      if (telegramActor) await disconnectTelegramConnection(db, telegramActor)
+    } finally {
+      client.close()
+      await biaContext.close()
+    }
   }
 })
