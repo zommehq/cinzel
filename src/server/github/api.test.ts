@@ -741,6 +741,28 @@ describe("checks summary", () => {
     },
   )
 
+  it.each([
+    { declared: "failure", items: ["failure", "pending"], expected: "failed" },
+    { declared: "failure", items: ["pending", "failure"], expected: "failed" },
+    { declared: "pending", items: ["pending", "success"], expected: "pending" },
+    { declared: "pending", items: ["success", "pending"], expected: "pending" },
+    { declared: "pending", items: ["failure", "pending"], expected: "unknown" },
+  ])(
+    "checks legacy precedence for $items with a declared $declared status",
+    async ({ declared, items, expected }) => {
+      await expect(
+        summary({
+          status: jsonResponse(200, {
+            state: declared,
+            sha: HEAD_SHA,
+            total_count: items.length,
+            statuses: items.map((state) => ({ state })),
+          }),
+        }),
+      ).resolves.toEqual({ state: expected })
+    },
+  )
+
   it("refuses a green from a check run tied to another head (F3)", async () => {
     const transport = scenarioFetch({
       runs: () =>
