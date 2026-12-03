@@ -500,6 +500,53 @@ describe("linkGithubPr", () => {
     expect(await eventTypes(db, created.id)).toEqual([GITHUB_PR_LINKED_EVENT])
   })
 
+  test("confirming an unavailable PR creates a fresh occurrence without returning the old CI", async () => {
+    const { created, db, owner } = await seed()
+    const args = {
+      actor: owner.actor,
+      issueId: created.id,
+      ...stubs(),
+      url: URL_A,
+    }
+    const first = await linkGithubPr(db, { ...args, now: NOW })
+    await db
+      .update(issueGithubPr)
+      .set({
+        checkState: "succeeded",
+        failStreak: 3,
+        headSha: "a".repeat(40),
+        lastReadAt: NOW,
+        prState: "open",
+      })
+      .where(eq(issueGithubPr.id, first.id))
+    const read = {
+      actor: args.actor,
+      issueId: args.issueId,
+      readGrant: args.readGrant,
+      now: LATER,
+    }
+    await expect(loadGithubPrLink(db, read)).resolves.toEqual({
+      availability: "unavailable",
+      linkId: first.id,
+    })
+
+    const confirmed = await linkGithubPr(db, { ...args, now: LATER })
+    expect(confirmed.id).not.toBe(first.id)
+    expect(confirmed).toMatchObject({
+      availability: "available",
+      checkState: null,
+      headSha: null,
+      nextReadAt: LATER,
+      quality: "awaiting",
+    })
+    await expect(loadGithubPrLink(db, read)).resolves.toEqual(confirmed)
+    expect(await linkRows(db)).toHaveLength(1)
+    expect(await eventTypes(db, created.id)).toEqual([
+      GITHUB_PR_LINKED_EVENT,
+      GITHUB_PR_LINKED_EVENT,
+    ])
+  })
+
   test("a concurrent identical link converges on one row and one event", async () => {
     const { created, db, owner } = await seed()
     // A full second link lands between this command's reads and its batch:

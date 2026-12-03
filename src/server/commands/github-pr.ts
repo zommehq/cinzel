@@ -24,7 +24,7 @@
 // DELETE beside issue and workspace — a B that replaced the observed A turns
 // the removal into a conflict instead of destroying B.
 
-import { and, eq, exists, isNull, not, type SQL } from "drizzle-orm"
+import { and, eq, exists, isNull, lt, not, type SQL } from "drizzle-orm"
 import {
   type GithubCiState,
   type GithubPrRef,
@@ -244,12 +244,14 @@ async function loadLinkRow(
   return rows[0] ?? null
 }
 
-function sameCanonicalLink(
+function reusableLink(
   row: typeof issueGithubPr.$inferSelect,
   grant: GithubRepoGrant,
   ref: GithubPrRef,
 ): boolean {
   return (
+    row.availability === "available" &&
+    row.failStreak < GITHUB_PR_FAIL_LIMIT &&
     row.installationId === grant.installationId &&
     row.repositoryId === grant.repositoryId &&
     row.prNumber === ref.number
@@ -362,11 +364,7 @@ export async function linkGithubPr(
   }
 
   const existing = await loadLinkRow(db, actor.workspaceId, current.id)
-  if (
-    existing &&
-    existing.availability === "available" &&
-    sameCanonicalLink(existing, grant, ref)
-  ) {
+  if (existing && reusableLink(existing, grant, ref)) {
     // Reading the existing link can also overlap a membership change.
     await requireCurrentWriteAccess(db, actor, current.id)
     return linkView(existing, qualityNow)
@@ -418,14 +416,15 @@ export async function linkGithubPr(
             // A row already carrying exactly this available link is not
             // cleared: the insert below then hits the unique index and the
             // whole batch (event included) rolls back onto the idempotent
-            // answer. A same-link row persisted as `revoked` is cleared —
-            // re-linking under a live grant starts a fresh clean row.
+            // answer. An unavailable link is cleared on confirmation, so the
+            // expired snapshot cannot be returned by the write path.
             not(
               and(
                 eq(issueGithubPr.installationId, grant.installationId),
                 eq(issueGithubPr.repositoryId, grant.repositoryId),
                 eq(issueGithubPr.prNumber, ref.number),
                 eq(issueGithubPr.availability, "available"),
+                lt(issueGithubPr.failStreak, GITHUB_PR_FAIL_LIMIT),
               ) as SQL,
             ),
           ),
@@ -447,11 +446,7 @@ export async function linkGithubPr(
         // event included. If it landed exactly what was asked, the retry
         // converges on it; a different state is a real conflict.
         const raced = await loadLinkRow(db, actor.workspaceId, current.id)
-        if (
-          raced &&
-          raced.availability === "available" &&
-          sameCanonicalLink(raced, grant, ref)
-        ) {
+        if (raced && reusableLink(raced, grant, ref)) {
           // The batch rolled back whole: this call wrote nothing, so the
           // winner's link is only returned to a still-authorized actor.
           await requireCurrentWriteAccess(db, actor, current.id)
@@ -475,11 +470,7 @@ export async function linkGithubPr(
     // attempts), which is why this is the read rule.
     await requireCurrentReadAccess(db, actor, current.id)
     const after = await loadLinkRow(db, actor.workspaceId, current.id)
-    if (
-      after &&
-      after.availability === "available" &&
-      sameCanonicalLink(after, grant, ref)
-    ) {
+    if (after && reusableLink(after, grant, ref)) {
       return linkView(after, qualityNow)
     }
   }
