@@ -53,6 +53,50 @@ async function createProject(page: Page, name: string) {
   await expect(page).toHaveURL(/\/projects\/[0-9a-f-]+$/)
 }
 
+/** Matches the `/_serverFn/<id>` call of one server function by its name. */
+function isServerFnCall(name: string) {
+  return (url: URL) => {
+    if (!url.pathname.startsWith("/_serverFn/")) return false
+    const id = url.pathname.split("/")[2] ?? ""
+    return Buffer.from(id.replace(/-/g, "+").replace(/_/g, "/"), "base64")
+      .toString("utf8")
+      .includes(name)
+  }
+}
+
+/**
+ * Pulls one string field out of a TanStack Start server-function response:
+ * the envelope keeps keys (`k`) and values (`v`) in parallel slots, so a
+ * plain `"field":"value"` regex never matches the serialized body.
+ */
+function fieldFromServerFnResponse(text: string, field: string): string | null {
+  let root: unknown
+  try {
+    root = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const stack: unknown[] = [root]
+  while (stack.length > 0) {
+    const node = stack.pop()
+    if (Array.isArray(node)) {
+      stack.push(...node)
+      continue
+    }
+    if (!node || typeof node !== "object") continue
+    const record = node as Record<string, unknown>
+    for (const value of Object.values(record)) stack.push(value)
+    const keys = record.k
+    const values = record.v
+    if (!Array.isArray(keys) || !Array.isArray(values)) continue
+    const index = keys.indexOf(field)
+    if (index < 0) continue
+    const slot = values[index] as { s?: unknown } | undefined
+    if (typeof slot?.s === "string") return slot.s
+  }
+  return null
+}
+
 async function postUpdate(page: Page, input: { body: string; health: string }) {
   await page.locator("#post-update-button").click()
   await page.locator("#project-update-health").click()
@@ -299,6 +343,185 @@ test("o modal abre à vista com a página rolada e o envio fica visível com tex
   await expect(dialog.locator("#project-update-submit")).toBeInViewport({
     ratio: 1,
   })
+})
+
+test("o solicitante encontra a decisão concorrente explicada e chega à trilha", async ({
+  page,
+}) => {
+  test.setTimeout(180_000)
+  await signUpWithWorkspace(page)
+  await createProject(page, "Corrida semanal")
+  const projectUrl = page.url()
+  await postUpdate(page, { body: "Base publicada.", health: "No caminho" })
+
+  // Deterministic gate for the race: the generation POST runs for real on
+  // the server, but its response is held at the browser edge until the
+  // reviewer (a second page) decides. The requester therefore navigates
+  // over a draft that is already applied or rejected.
+  const gates: { promise: Promise<void>; resolve: () => void }[] = []
+  const runs: string[] = []
+  const holdGeneration = async (route: Route) => {
+    const response = await route.fetch()
+    const text = await response.text()
+    const runId = fieldFromServerFnResponse(text, "runId")
+    if (!runId) {
+      throw new Error(
+        `generation response carries no runId: ${text.slice(0, 300)}`,
+      )
+    }
+    runs.push(runId)
+    let resolve!: () => void
+    const promise = new Promise<void>((done) => {
+      resolve = done
+    })
+    gates.push({ promise, resolve })
+    await promise
+    await route.fulfill({ response })
+  }
+  const isGeneration = isServerFnCall("generateWeeklyProjectUpdateFn")
+  await page.route("**/_serverFn/**", (route) => {
+    if (
+      route.request().method() === "POST" &&
+      isGeneration(new URL(route.request().url()))
+    ) {
+      void holdGeneration(route)
+      return
+    }
+    void route.continue()
+  })
+  const reviewer = await page.context().newPage()
+  const draft = page.getByTestId("assistant-draft")
+  const updates = page.locator("[data-project-updates] [data-project-update]")
+  const generateButton = page.getByRole("button", {
+    name: "Gerar rascunho semanal",
+  })
+
+  // First race: the approval lands before the requester navigates.
+  await generateButton.click()
+  await expect.poll(() => gates.length).toBe(1)
+  await gotoHydrated(reviewer, `/assistant/runs/${runs[0]}`)
+  const reviewerDraft = reviewer.getByTestId("assistant-draft")
+  await expect(reviewerDraft).toContainText("Pendente")
+  await reviewerDraft
+    .getByRole("button", { name: "Aplicar", exact: true })
+    .click()
+  await expect(reviewerDraft).toContainText("Aplicado.")
+  gates[0]?.resolve()
+  await expect(page).toHaveURL(new RegExp(`/assistant/runs/${runs[0]}$`))
+  await expect(draft.getByText("já foi aprovado na revisão")).toBeVisible()
+  await expect(
+    draft.getByText(/Decisão registrada por Piloto em /),
+  ).toBeVisible()
+  // The applied card keeps the existing record link and reason surface,
+  // and carries the direct trail link alongside it.
+  await expect(
+    draft.getByRole("link", { name: "Abrir registro" }),
+  ).toBeVisible()
+  const appliedTrail = draft.getByRole("link", {
+    name: "Ver a atividade do projeto",
+  })
+  await expect(appliedTrail).toBeVisible()
+
+  // The explanation survives a reload of the run page.
+  await gotoHydrated(page, page.url())
+  await expect(draft.getByText("já foi aprovado na revisão")).toBeVisible()
+  await expect(appliedTrail).toBeVisible()
+
+  // The trail of the approval: the link opens the activity tab, where the
+  // applied event carries the run link of this very run.
+  await appliedTrail.click()
+  await expect(page).toHaveURL(/[?&]tab=activity$/)
+  await expect(page.getByTestId("project-tab-activity")).toHaveAttribute(
+    "aria-selected",
+    "true",
+  )
+  await expect(
+    page
+      .getByTestId("project-activity-row")
+      .filter({ hasText: "aprovou um rascunho da IA" })
+      .getByRole("link", { name: "Ver execução" }),
+  ).toHaveAttribute("href", new RegExp(`/assistant/runs/${runs[0]}$`))
+
+  // The deep link survives a reload: the trail tab stays open.
+  await gotoHydrated(page, page.url())
+  await expect(page.getByTestId("project-tab-activity")).toHaveAttribute(
+    "aria-selected",
+    "true",
+  )
+
+  // The existing milestone filter keeps its precedence over the tab link.
+  await gotoHydrated(page, `${projectUrl}?milestone=inexistente&tab=activity`)
+  await expect(page.getByTestId("project-tab-issues")).toHaveAttribute(
+    "aria-selected",
+    "true",
+  )
+
+  // Second race: the rejection lands before navigation, and the card
+  // offers the same trail of the decision.
+  await gotoHydrated(page, projectUrl)
+  await generateButton.click()
+  await expect.poll(() => gates.length).toBe(2)
+  await gotoHydrated(reviewer, `/assistant/runs/${runs[1]}`)
+  await reviewerDraft
+    .getByRole("button", { name: "Rejeitar", exact: true })
+    .click()
+  await reviewerDraft
+    .getByRole("button", { name: "Confirmar rejeição" })
+    .click()
+  await expect(reviewerDraft).toContainText("Rejeitado")
+  gates[1]?.resolve()
+  await expect(page).toHaveURL(new RegExp(`/assistant/runs/${runs[1]}$`))
+  await expect(draft.getByText("já foi rejeitado na revisão")).toBeVisible()
+  const rejectedTrail = draft.getByRole("link", {
+    name: "Ver a atividade do projeto",
+  })
+  await expect(rejectedTrail).toBeVisible()
+  await rejectedTrail.click()
+  await expect(page).toHaveURL(/[?&]tab=activity$/)
+  await expect(
+    page
+      .getByTestId("project-activity-row")
+      .filter({ hasText: "rejeitou um rascunho da IA" })
+      .getByRole("link", { name: "Ver execução" }),
+  ).toHaveAttribute("href", new RegExp(`/assistant/runs/${runs[1]}$`))
+
+  // Exactly one publication, checked back on the overview tab: the
+  // approval posted the weekly body once, the rejection posted nothing
+  // alongside the manual base update.
+  await page.getByTestId("project-tab-overview").click()
+  await expect(updates).toHaveCount(2)
+  await expect(updates.filter({ hasText: "Base publicada." })).toHaveCount(1)
+  await expect(
+    updates.filter({ hasText: "Resumo semanal para revisão." }),
+  ).toHaveCount(1)
+
+  // Retry after a real generation failure through the server path: the
+  // stale page clicks generate on a project another page just closed, so
+  // the refusal arrives as the real server error, and the action is
+  // retryable once the project reopens.
+  await page.unroute("**/_serverFn/**")
+  // Page A stays on the project screen as it was loaded while the project
+  // was open; closing it on the reviewer's page makes the next click fail
+  // with the real server refusal, and the button stays actionable.
+  await gotoHydrated(reviewer, projectUrl)
+  await reviewer.locator("#project-status").click()
+  await reviewer.getByRole("option", { name: "Concluído" }).click()
+  await waitForProjectSave(reviewer)
+  await generateButton.click()
+  await expect(page.getByRole("alert")).toHaveText(
+    "Projeto concluído ou cancelado não recebe updates",
+  )
+  await expect(generateButton).toBeEnabled()
+
+  await reviewer.locator("#project-status").click()
+  await reviewer.getByRole("option", { name: "Pausado" }).click()
+  await waitForProjectSave(reviewer)
+  await gotoHydrated(page, projectUrl)
+  await generateButton.click()
+  await expect(page).toHaveURL(/\/assistant\/runs\/[0-9a-f-]+$/)
+  await expect(draft).toContainText("Pendente")
+
+  await reviewer.close()
 })
 
 test("revisa o rascunho semanal antes de publicar o update", async ({

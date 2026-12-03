@@ -655,6 +655,15 @@ export const en: Dictionary = {
     title: "Title",
     weekly: {
       body: "Update text",
+      decided: {
+        applied:
+          "The weekly draft was already approved in review. The update was published.",
+        at: "Decision recorded on {{ when }}.",
+        atBy: "Decision recorded by {{ name }} on {{ when }}.",
+        rejected:
+          "The weekly draft was already rejected in review. Nothing was published.",
+        trail: "View the project activity",
+      },
       health: "Suggested health",
       missing: "Missing data: {{ fields }}",
       missingField: {

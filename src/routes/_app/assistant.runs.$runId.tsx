@@ -16,6 +16,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Markdown } from "@/components/ui/markdown"
 import { useI18n } from "@/lib/i18n/context"
 import { useHydrated } from "@/lib/use-hydrated"
+import { WEEKLY_UPDATE_DRAFT_KIND } from "@/lib/weekly-update-fields"
 import { getAgentRunFn, listMembersFn } from "@/server/fns"
 
 const appRoute = getRouteApi("/_app")
@@ -90,8 +91,19 @@ export const Route = createFileRoute("/_app/assistant/runs/$runId")({
       listMembersFn().catch(() => []),
     ])
     const requester = members.find((member) => member.id === run.actorUserId)
+    // The author of a decided weekly draft, resolved from the same member
+    // data already loaded: a decided draft whose member is unknown renders
+    // the moment only, never an invented name.
+    const decidedByNames: Record<string, string> = {}
+    for (const draft of run.drafts) {
+      if (draft.kind !== WEEKLY_UPDATE_DRAFT_KIND || !draft.decidedByUserId)
+        continue
+      const member = members.find((row) => row.id === draft.decidedByUserId)
+      if (member) decidedByNames[draft.id] = member.name
+    }
     return {
       currentArtifacts: await loadDraftArtifacts(run.drafts),
+      decidedByNames,
       requesterName: requester?.name ?? null,
       run,
     }
@@ -270,6 +282,7 @@ function AssistantRunPage() {
         <DraftReview
           contextLabel={contextLabel}
           currentArtifacts={data.currentArtifacts}
+          decidedByNames={data.decidedByNames}
           drafts={data.run.drafts}
           onRefresh={async () => {
             await router.invalidate({ sync: true })
