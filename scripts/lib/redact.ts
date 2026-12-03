@@ -23,6 +23,9 @@ export const secretEnvNames = [
   "CINZEL_ROOT_TOKEN",
   "ATTACHMENTS_S3_ACCESS_KEY_ID",
   "ATTACHMENTS_S3_SECRET_ACCESS_KEY",
+  // CIN-89: the vault supplies this one to the worker; if the operator's own
+  // environment carries the value, installer output must still mask it.
+  "COLLAB_LIVE_RPC_SECRET",
 ] as const
 
 export type SecretEnvName = (typeof secretEnvNames)[number]

@@ -2633,6 +2633,7 @@ export const updateArtifactFn = createServerFn({ method: "POST" })
       .object({
         artifactId: z.string(),
         bodyMarkdown: z.string().optional(),
+        expectedBodyMarkdownHash: z.string().length(64).optional(),
         expectedVersion: z.number().optional(),
         fields: z.record(z.string(), z.unknown()).optional(),
         kind: z.enum(ARTIFACT_KINDS).optional(),

@@ -13,6 +13,8 @@ const keys = [
   "AUTH_EMAIL_FROM",
   "AUTH_SIGNUP",
   "AUTH_IP_HEADERS",
+  "COLLAB_LIVE_RPC_SECRET",
+  "COLLAB_LIVE_RPC_URL",
   "PLANNER_MCP_API_KEY",
   "CINZEL_MCP_API_KEY",
   "ROOT_TOKEN",
@@ -103,6 +105,8 @@ describe("env.node", () => {
       BETTER_AUTH_SECRET: "secret-value",
       CLOUDFLARE_ACCOUNT_ID: undefined,
       CLOUDFLARE_EMAIL_API_TOKEN: undefined,
+      COLLAB_LIVE_RPC_SECRET: undefined,
+      COLLAB_LIVE_RPC_URL: undefined,
       DATABASE_AUTH_TOKEN: "token-value",
       DATABASE_URL: "libsql://db.example",
       ENV: "production",
@@ -151,6 +155,45 @@ describe("env.node", () => {
 
     process.env.CINZEL_ROOT_TOKEN = "short"
     expect(getEnv().CINZEL_ROOT_TOKEN).toBe("short")
+  })
+
+  test("leaves the live-room bridge unset without its variables", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+
+    const env = getEnv()
+    expect(env.COLLAB_LIVE_RPC_SECRET).toBeUndefined()
+    expect(env.COLLAB_LIVE_RPC_URL).toBeUndefined()
+  })
+
+  test("passes the live-room secret and hub URL through after trimming", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+    process.env.COLLAB_LIVE_RPC_SECRET = `  ${"s".repeat(32)}  `
+    process.env.COLLAB_LIVE_RPC_URL = " http://127.0.0.1:3001 "
+
+    expect(getEnv().COLLAB_LIVE_RPC_SECRET).toBe("s".repeat(32))
+    expect(getEnv().COLLAB_LIVE_RPC_URL).toBe("http://127.0.0.1:3001")
+  })
+
+  test("refuses a short live-room secret by name and does not echo it", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+    process.env.COLLAB_LIVE_RPC_SECRET = "too-short-bridge-secret"
+
+    expect(() => getEnv()).toThrow("COLLAB_LIVE_RPC_SECRET")
+    try {
+      getEnv()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      expect(message).not.toContain("too-short-bridge-secret")
+    }
   })
 
   test("does not warn in local or test runtimes", () => {

@@ -6,12 +6,14 @@ import {
   projectUpdateBodyMax,
   projectUpdateHealths,
 } from "@/lib/project-fields"
+import type { LiveRoomProjectMetadata } from "@/server/collab/live-room-rpc"
 import {
   archiveProject,
   createProject,
   getProject,
   listProjectIssues,
   listProjects,
+  normalizeProjectDescription,
   restoreProject,
   trashProject,
   unarchiveProject,
@@ -21,7 +23,12 @@ import {
   listProjectUpdates,
   postProjectUpdate,
 } from "@/server/commands/project-update"
-import type { McpTool } from "../types"
+import {
+  liveRoomReadOverride,
+  liveRoomWriteBaseHash,
+  liveRoomWriteOverride,
+  type McpTool,
+} from "../types"
 import { projectPlanningDateInput, tool } from "./shared"
 import { urlField } from "./urls"
 
@@ -127,7 +134,7 @@ export const PROJECT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Returns { project, issues? } for one project: the same fields as a list_projects row (priority, start date, target date, health, initiativeId, initiativeName, issue counts) plus archivedAt, deletedAt, deletedByUserId, liveIssueCount (all issues with no deletedAt, including archived issues; use it as expectedIssueCount for trash_project) and latestUpdate (body, health, author, createdAt). The project includes `descriptionHash`, a lowercase SHA-256 hex hash of the stored description; pass it as expectedDescriptionHash to update_project to reject a stale save. The `issues` field (issues linked to the project) is only present when the key also has issues:read; otherwise it is omitted. Project ids come from list_projects. NOT_FOUND errors.project.notFound: the id is not in this workspace.",
+      "Returns { project, issues? } for one project: the same fields as a list_projects row (priority, start date, target date, health, initiativeId, initiativeName, issue counts) plus archivedAt, deletedAt, deletedByUserId, liveIssueCount (all issues with no deletedAt, including archived issues; use it as expectedIssueCount for trash_project) and latestUpdate (body, health, author, createdAt). The project includes `descriptionHash`, a lowercase SHA-256 hex hash of the description this response reports; pass it as expectedDescriptionHash to update_project to reject a stale save. While the project description is open in a collaborative room and the server has the live read enabled, `description` and `descriptionHash` carry the live room content and its hash, not the stored checkpoint (which lags live edits); every other field still comes from the database, and a live read that is refused or times out fails the call with FORBIDDEN errors.workspace.forbidden or TIMEOUT instead of silently answering with the stale checkpoint. The `issues` field (issues linked to the project) is only present when the key also has issues:read; otherwise it is omitted. Project ids come from list_projects. NOT_FOUND errors.project.notFound: the id is not in this workspace.",
     id: "get_project",
     input: z
       .object({
@@ -140,9 +147,16 @@ export const PROJECT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
         actor,
         projectId: input.projectId,
       })
+      // The live-room read runs only after the command authorized the
+      // target (a foreign or unknown id never reaches the hub): it replaces
+      // the description text and its hash together, and nothing else.
+      const live = await liveRoomReadOverride(ctx, "project", project.id)
       const detail = {
         ...project,
         ...urlField(ctx.appUrl, "project", project.id, ctx.workspaceSlug),
+        ...(live
+          ? { description: live.content, descriptionHash: live.contentHash }
+          : {}),
       }
       // The tool lives under workspace:read; issue data stays behind
       // issues:read, the same boundary that hides get_issue/list_issues.
@@ -280,7 +294,7 @@ export const PROJECT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Updates a project's status, lead, primary team, name, description, priority or dates and returns the project detail object directly (the get_project project fields: id, name, status, lead, primary team, dates, health, latestUpdate and the rest), without the { project } wrapper, issues or url. Every field but projectId is optional: omit it to keep it unchanged, or send null to clear leadUserId, primaryTeamId, startDate or targetDate. When changing description, expectedDescriptionHash is the lowercase SHA-256 hex `descriptionHash` from get_project; if omitted the check is skipped and a newer save can be overwritten. A stale hash returns CONFLICT errors.common.staleContent and records no change. Dates are YYYY-MM-DD (2000-01-01 up to today (UTC) + 20 years) and the resulting start must fall on or before the resulting target. health is never settable here: use post_project_update. Initiative links use link_initiative_project. Project ids come from list_projects. Errors: VALIDATION errors.project.startDateAfterTarget, errors.project.leadNotMember, errors.project.statusInvalid, CONFLICT errors.common.conflict (a concurrent edit won: retry) or errors.common.staleContent; NOT_FOUND errors.project.notFound, errors.team.notFound.",
+      "Updates a project's status, lead, primary team, name, description, priority or dates and returns the project detail object directly (the get_project project fields: id, name, status, lead, primary team, dates, health, latestUpdate and the rest), without the { project } wrapper, issues or url. Every field but projectId is optional: omit it to keep it unchanged, or send null to clear leadUserId, primaryTeamId, startDate or targetDate. When changing description, expectedDescriptionHash is the lowercase SHA-256 hex `descriptionHash` from get_project; if omitted the check is skipped and a newer save can be overwritten. A stale hash returns CONFLICT errors.common.staleContent and records no change. While the description is open in a collaborative room and the server has the live write enabled, the new description, its base and every other accepted field go to the room in one write and the room's applied response comes back: the base is then required (send the descriptionHash get_project reports, which carries the live text), an omitted or stale base is refused with CONFLICT errors.common.staleContent, a refused room write fails the call with FORBIDDEN errors.workspace.forbidden and records no database change, and a TIMEOUT fails the call without any further write here but may still have applied in the room (the answer can be lost after the commit): re-read the record with get_project before retrying. The hub confirming no live room keeps the database behavior described here. Dates are YYYY-MM-DD (2000-01-01 up to today (UTC) + 20 years) and the resulting start must fall on or before the resulting target. health is never settable here: use post_project_update. Initiative links use link_initiative_project. Project ids come from list_projects. Errors: VALIDATION errors.project.startDateAfterTarget, errors.project.leadNotMember, errors.project.statusInvalid, CONFLICT errors.common.conflict (a concurrent edit won: retry) or errors.common.staleContent; NOT_FOUND errors.project.notFound, errors.team.notFound.",
     id: "update_project",
     input: z
       .object({
@@ -297,7 +311,7 @@ export const PROJECT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
           .length(64)
           .optional()
           .describe(
-            "Lowercase SHA-256 hex descriptionHash returned by get_project for the version being edited; used only when description is supplied, otherwise ignored. When omitted, skips stale-content checking and a newer save can be overwritten; a stale value returns CONFLICT errors.common.staleContent",
+            "Lowercase SHA-256 hex descriptionHash returned by get_project for the version being edited; used only when description is supplied, otherwise ignored. When omitted, skips stale-content checking and a newer save can be overwritten; a stale value returns CONFLICT errors.common.staleContent. While a collaborative room holds the description this base is required: the write goes to the room, and an omitted or malformed hash reaches it as no base and conflicts",
           ),
         leadUserId: z
           .string()
@@ -349,20 +363,54 @@ export const PROJECT_TOOLS: ReadonlyArray<McpTool<unknown>> = [
           ),
       })
       .strict(),
-    run: ({ actor, db }, input) =>
-      updateProject(db, {
-        actor,
-        description: input.description,
-        expectedDescriptionHash: input.expectedDescriptionHash,
-        leadUserId: input.leadUserId,
-        name: input.name,
-        primaryTeamId: input.primaryTeamId,
-        projectId: input.projectId,
-        priority: input.priority,
-        startDate: input.startDate,
-        status: input.status,
-        targetDate: input.targetDate,
-      }),
+    run: async (ctx, input) => {
+      const canonical = () =>
+        updateProject(ctx.db, {
+          actor: ctx.actor,
+          description: input.description,
+          expectedDescriptionHash: input.expectedDescriptionHash,
+          leadUserId: input.leadUserId,
+          name: input.name,
+          primaryTeamId: input.primaryTeamId,
+          projectId: input.projectId,
+          priority: input.priority,
+          startDate: input.startDate,
+          status: input.status,
+          targetDate: input.targetDate,
+        })
+      // Only a text change takes the room path: a metadata-only update
+      // follows the existing command, and without a configured writer (or
+      // with the hub confirming no room) the command runs as always.
+      if (input.description === undefined) return canonical()
+      const metadata: LiveRoomProjectMetadata = {
+        ...(input.leadUserId !== undefined
+          ? { leadUserId: input.leadUserId }
+          : {}),
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.primaryTeamId !== undefined
+          ? { primaryTeamId: input.primaryTeamId }
+          : {}),
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        ...(input.startDate !== undefined
+          ? { startDate: input.startDate }
+          : {}),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.targetDate !== undefined
+          ? { targetDate: input.targetDate }
+          : {}),
+      }
+      return liveRoomWriteOverride(
+        ctx,
+        "project",
+        input.projectId,
+        {
+          baseHash: liveRoomWriteBaseHash(input.expectedDescriptionHash),
+          content: normalizeProjectDescription(input.description),
+          metadata,
+        },
+        canonical,
+      )
+    },
     scope: "projects:write",
     title: "Update project",
   }),
