@@ -160,6 +160,11 @@ const storageFieldTable: Record<string, Record<string, StoredField>> = {
   "issue.deleted": { projectId: "id" },
   "issue.due_date_changed": { from: "dateOrEmpty", to: "dateOrEmpty" },
   "issue.estimate_changed": { from: "estimateOrEmpty", to: "estimateOrEmpty" },
+  // The GitHub PR link trail (CIN-139) is deliberately payload-free: the url,
+  // the repository name and every GitHub field stay out of the audit, and a
+  // replacement is readable from the sequence of events on the issue.
+  "issue.github_pr_linked": {},
+  "issue.github_pr_unlinked": {},
   "issue.labels_changed": { added: "idCsv", removed: "idCsv" },
   // A mention (DJA-441) names where it was written (`source`, and the
   // comment or issue id as `sourceId`) and the event of that write

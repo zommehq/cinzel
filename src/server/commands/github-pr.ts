@@ -1,0 +1,492 @@
+// Domain commands for the GitHub pull-request link of an issue (CIN-139).
+// The link row and its audit trail are written here; the GitHub API call is
+// the caller's job, injected twice: `readGrant` answers whether the
+// workspace is allowed to see a repository at all (returning the installation
+// and the stable repository id the real adapter will fetch with), and
+// `verify` confirms the pull request exists and reports what the provider
+// sees. Neither touches this module's audit: the trail names only the issue,
+// never the URL, the repository, the installation or any token.
+//
+// Order of a link is part of the contract: issue authorized → grant resolved
+// → PR verified → atomic guarded write. An issue of another workspace and an
+// ungranted repository are refused before `verify` is ever called, so an
+// attacker cannot use the command to probe GitHub through a repository the
+// workspace has no claim on. The guarded write repeats the issue and
+// membership checks inside the batch (the event doubles as the claim), so an
+// authorization pulled between the external call and the write loses the
+// write and leaves no trace.
+
+import { and, eq, exists, isNull, not, type SQL } from "drizzle-orm"
+import {
+  type GithubCiState,
+  type GithubPrRef,
+  type GithubPrState,
+  parseGithubPrUrl,
+} from "@/lib/github-pr"
+import { generateId } from "@/server/db/id"
+import {
+  activityEvent,
+  issue,
+  issueGithubPr,
+  workspaceMembership,
+} from "@/server/db/schema"
+import {
+  insertWhen,
+  isUniqueViolation,
+  runAtomic,
+} from "@/server/db/transaction"
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+} from "@/server/errors"
+import { assertWorkspaceWrite, type WorkspaceActor } from "./actor"
+import {
+  assertIssueNotDeleted,
+  claimEvent,
+  loadIssueInWorkspace,
+} from "./issue"
+import type { AppDatabase } from "./types"
+
+/** Event types of the link trail. The payload is always empty. */
+export const GITHUB_PR_LINKED_EVENT = "issue.github_pr_linked"
+export const GITHUB_PR_UNLINKED_EVENT = "issue.github_pr_unlinked"
+
+/** Retries of the guarded batch, like the issue property writes. */
+const mutationAttempts = 3
+
+/**
+ * What the workspace is allowed to see, read fresh by the caller from its
+ * configuration: the GitHub App installation that may reach the repository
+ * and the stable (`node_id`-shaped) repository id the fetch must confirm
+ * against. Opaque strings here: this module only compares them.
+ */
+export type GithubRepoGrant = {
+  installationId: string
+  repositoryId: string
+}
+
+/**
+ * Reads the workspace's grant for one `owner/repo`. `null` means no
+ * permission (the repository is not allowed, whatever the URL said). Called
+ * with the parsed halves of the URL and the actor's workspace, never the raw
+ * input. The future configuration slice owns what makes a grant; this module
+ * only asks.
+ */
+export type GithubPrGrantReader = (input: {
+  owner: string
+  repo: string
+  workspaceId: string
+}) => Promise<GithubRepoGrant | null>
+
+/**
+ * What the provider reports about the ref being linked: the stable id of the
+ * repository that answered and the number it carries there. A link lands only
+ * when both match what the caller already committed to (the grant's
+ * repository, the URL's number); anything else is refused without a write.
+ * `null` is "no such pull request" — never thrown as prose.
+ */
+export type GithubPrVerdict = {
+  prNumber: number
+  repositoryId: string
+}
+
+export type GithubPrVerifier = (input: {
+  grant: GithubRepoGrant
+  ref: GithubPrRef
+}) => Promise<GithubPrVerdict | null>
+
+/**
+ * The link as an authorized read sees it while the grant holds. The cache
+ * columns are the scheduler's last good read; `lastReadAt` is the read
+ * quality marker (the runtime phase fixes the freshness window). Every
+ * string here is one this module or the scheduler wrote — never the raw
+ * user input.
+ */
+export type GithubPrLinkView = {
+  availability: "available"
+  canonicalUrl: string
+  checkState: GithubCiState | null
+  headSha: string | null
+  /** The opaque identity of this link occurrence (schema comment). */
+  id: string
+  lastReadAt: Date | null
+  nextReadAt: Date | null
+  prNumber: number
+  prState: GithubPrState | null
+}
+
+/**
+ * What `loadGithubPrLink` answers: no link at all, the live link, or the
+ * `unavailable` state — a row exists but its grant is gone, diverged or was
+ * persisted as revoked, and nothing of it (url, number, cache) is revealed.
+ * The `linkId` stays: an actor who can edit the issue can still remove the
+ * stale link, which is the point of keeping the row.
+ */
+export type GithubPrProjection =
+  | GithubPrLinkView
+  | { availability: "unavailable"; linkId: string }
+  | null
+
+/**
+ * The write-time membership check: the actor's own membership row, repeated
+ * inside every guarded batch. All three workspace roles may write issues, so
+ * row existence is exactly the write right; a removed member loses it with
+ * the row, whatever the session's cached role said.
+ */
+function memberWriteGuard(db: AppDatabase, actor: WorkspaceActor): SQL {
+  return exists(
+    db
+      .select({ id: workspaceMembership.id })
+      .from(workspaceMembership)
+      .where(
+        and(
+          eq(workspaceMembership.userId, actor.userId),
+          eq(workspaceMembership.workspaceId, actor.workspaceId),
+        ),
+      ),
+  )
+}
+
+async function isMember(
+  db: AppDatabase,
+  actor: WorkspaceActor,
+): Promise<boolean> {
+  const rows = await db
+    .select({ id: workspaceMembership.id })
+    .from(workspaceMembership)
+    .where(
+      and(
+        eq(workspaceMembership.userId, actor.userId),
+        eq(workspaceMembership.workspaceId, actor.workspaceId),
+      ),
+    )
+    .limit(1)
+  return rows.length === 1
+}
+
+async function loadLinkRow(
+  db: AppDatabase,
+  workspaceId: string,
+  issueId: string,
+) {
+  const rows = await db
+    .select()
+    .from(issueGithubPr)
+    .where(
+      and(
+        eq(issueGithubPr.issueId, issueId),
+        eq(issueGithubPr.workspaceId, workspaceId),
+      ),
+    )
+    .limit(1)
+  return rows[0] ?? null
+}
+
+function sameCanonicalLink(
+  row: typeof issueGithubPr.$inferSelect,
+  grant: GithubRepoGrant,
+  ref: GithubPrRef,
+): boolean {
+  return (
+    row.installationId === grant.installationId &&
+    row.repositoryId === grant.repositoryId &&
+    row.prNumber === ref.number
+  )
+}
+
+function linkView(row: typeof issueGithubPr.$inferSelect): GithubPrLinkView {
+  return {
+    availability: "available",
+    canonicalUrl: row.prUrl,
+    checkState: row.checkState,
+    headSha: row.headSha,
+    id: row.id,
+    lastReadAt: row.lastReadAt,
+    nextReadAt: row.nextReadAt,
+    prNumber: row.prNumber,
+    prState: row.prState,
+  }
+}
+
+/** The stored URL is canonical by CHECK and by construction here; a parse
+ * failure means a row written outside these commands and reads as hidden. */
+function refOfStoredUrl(prUrl: string): GithubPrRef | null {
+  return parseGithubPrUrl(prUrl)
+}
+
+/**
+ * Links (or re-links) the issue to the pull request the URL names. A first
+ * link, a replacement (another PR, or the same PR through another grant) and
+ * the re-confirmation of a link whose access was persisted as revoked all
+ * write a fresh row: new opaque id, empty cache, `available`. Repeating the
+ * exact same canonical link against an available row is idempotent: nothing
+ * is written and no event lands.
+ */
+export async function linkGithubPr(
+  db: AppDatabase,
+  input: {
+    actor: WorkspaceActor
+    issueId: string
+    /** Injected instant: the link row and its due time carry it. */
+    now?: Date
+    readGrant: GithubPrGrantReader
+    url: string
+    verify: GithubPrVerifier
+  },
+): Promise<GithubPrLinkView> {
+  const actor = assertWorkspaceWrite(input.actor)
+  // The URL gate runs before anything reads or calls out: a malformed URL
+  // never reaches the grant table, the verifier or the issue row.
+  const ref = parseGithubPrUrl(input.url)
+  if (!ref) throw new ValidationError("errors.githubPr.urlInvalid")
+  const current = await loadIssueInWorkspace(db, actor, input.issueId)
+  assertIssueNotDeleted(current)
+  const grant = await input.readGrant({
+    owner: ref.owner,
+    repo: ref.repo,
+    workspaceId: actor.workspaceId,
+  })
+  if (!grant) throw new NotFoundError("errors.githubPr.repoNotGranted")
+  const verdict = await input.verify({ grant, ref })
+  if (!verdict) throw new NotFoundError("errors.githubPr.notFound")
+  if (
+    verdict.repositoryId !== grant.repositoryId ||
+    verdict.prNumber !== ref.number
+  ) {
+    // An answer about another repository or another pull request proves
+    // nothing about this link; no write is even attempted.
+    throw new ValidationError("errors.githubPr.refMismatch")
+  }
+
+  const existing = await loadLinkRow(db, actor.workspaceId, current.id)
+  if (
+    existing &&
+    existing.availability === "available" &&
+    sameCanonicalLink(existing, grant, ref)
+  ) {
+    return linkView(existing)
+  }
+
+  for (let attempt = 0; attempt < mutationAttempts; attempt += 1) {
+    // Stamped per attempt: a retry that lands after a concurrent write also
+    // sorts after it in the trail.
+    const now = input.now ?? new Date()
+    const claim = claimEvent(
+      db,
+      { actor, issueId: current.id, now, type: GITHUB_PR_LINKED_EVENT },
+      issue,
+      and(
+        eq(issue.id, current.id),
+        eq(issue.workspaceId, actor.workspaceId),
+        isNull(issue.deletedAt),
+        memberWriteGuard(db, actor),
+      ) as SQL,
+    )
+    // Column order follows the table definition (`insertWhen` maps
+    // positionally). The cache starts empty and the first read is due at the
+    // link instant — the documented initial transition.
+    const row = {
+      availability: "available" as const,
+      checkState: null,
+      createdAt: now,
+      headSha: null,
+      id: generateId(),
+      installationId: grant.installationId,
+      issueId: current.id,
+      lastReadAt: null,
+      nextReadAt: now,
+      prNumber: ref.number,
+      prState: null,
+      prUrl: ref.url,
+      repositoryId: grant.repositoryId,
+      workspaceId: actor.workspaceId,
+    }
+    try {
+      await runAtomic(db, [
+        claim.insert,
+        db.delete(issueGithubPr).where(
+          and(
+            eq(issueGithubPr.issueId, current.id),
+            eq(issueGithubPr.workspaceId, actor.workspaceId),
+            claim.claimed,
+            // A row already carrying exactly this available link is not
+            // cleared: the insert below then hits the unique index and the
+            // whole batch (event included) rolls back onto the idempotent
+            // answer. A same-link row persisted as `revoked` is cleared —
+            // re-linking under a live grant starts a fresh clean row.
+            not(
+              and(
+                eq(issueGithubPr.installationId, grant.installationId),
+                eq(issueGithubPr.repositoryId, grant.repositoryId),
+                eq(issueGithubPr.prNumber, ref.number),
+                eq(issueGithubPr.availability, "available"),
+              ) as SQL,
+            ),
+          ),
+        ),
+        insertWhen(
+          db,
+          issueGithubPr,
+          row,
+          activityEvent,
+          eq(activityEvent.id, claim.id),
+        ),
+        ...claim.notify,
+      ])
+    } catch (error) {
+      // The driver names the table and column, never the index, so the
+      // match is on the constraint text alone.
+      if (isUniqueViolation(error)) {
+        // A concurrent link won the race and rolled this whole batch back,
+        // event included. If it landed exactly what was asked, the retry
+        // converges on it; a different state is a real conflict.
+        const raced = await loadLinkRow(db, actor.workspaceId, current.id)
+        if (
+          raced &&
+          raced.availability === "available" &&
+          sameCanonicalLink(raced, grant, ref)
+        ) {
+          return linkView(raced)
+        }
+        throw new ConflictError()
+      }
+      throw error
+    }
+    const won = await db
+      .select({ id: activityEvent.id })
+      .from(activityEvent)
+      .where(eq(activityEvent.id, claim.id))
+      .limit(1)
+    if (won.length === 1) return linkView(row)
+    // The claim lost: the issue left the workspace, was trashed, or the
+    // actor stopped being a member between the external call and the batch.
+    const after = await loadLinkRow(db, actor.workspaceId, current.id)
+    if (
+      after &&
+      after.availability === "available" &&
+      sameCanonicalLink(after, grant, ref)
+    ) {
+      return linkView(after)
+    }
+    await loadIssueInWorkspace(db, actor, current.id)
+    if (!(await isMember(db, actor))) {
+      throw new ForbiddenError("errors.workspace.forbidden")
+    }
+  }
+  throw new ConflictError()
+}
+
+/**
+ * Removes the issue's link, if it has one. Same policy as the issue's own
+ * writes, and it works on an `unavailable` link too — removing the stale
+ * row is exactly what an actor who can edit the issue is allowed to do when
+ * the grant is gone. Removing nothing is a no-op: no event, no error.
+ */
+export async function removeGithubPrLink(
+  db: AppDatabase,
+  input: {
+    actor: WorkspaceActor
+    issueId: string
+    now?: Date
+  },
+): Promise<void> {
+  const actor = assertWorkspaceWrite(input.actor)
+  const current = await loadIssueInWorkspace(db, actor, input.issueId)
+  assertIssueNotDeleted(current)
+  const existing = await loadLinkRow(db, actor.workspaceId, current.id)
+  if (!existing) return
+
+  for (let attempt = 0; attempt < mutationAttempts; attempt += 1) {
+    const now = input.now ?? new Date()
+    const claim = claimEvent(
+      db,
+      { actor, issueId: current.id, now, type: GITHUB_PR_UNLINKED_EVENT },
+      issue,
+      and(
+        eq(issue.id, current.id),
+        eq(issue.workspaceId, actor.workspaceId),
+        isNull(issue.deletedAt),
+        memberWriteGuard(db, actor),
+        exists(
+          db
+            .select({ id: issueGithubPr.id })
+            .from(issueGithubPr)
+            .where(
+              and(
+                eq(issueGithubPr.issueId, current.id),
+                eq(issueGithubPr.workspaceId, actor.workspaceId),
+              ),
+            ),
+        ),
+      ) as SQL,
+    )
+    await runAtomic(db, [
+      claim.insert,
+      db
+        .delete(issueGithubPr)
+        .where(
+          and(
+            eq(issueGithubPr.issueId, current.id),
+            eq(issueGithubPr.workspaceId, actor.workspaceId),
+            claim.claimed,
+          ),
+        ),
+      ...claim.notify,
+    ])
+    const won = await db
+      .select({ id: activityEvent.id })
+      .from(activityEvent)
+      .where(eq(activityEvent.id, claim.id))
+      .limit(1)
+    if (won.length === 1) return
+    // The claim lost. A concurrent removal already took the row: the
+    // caller's intent holds and its event was theirs to write.
+    if (!(await loadLinkRow(db, actor.workspaceId, current.id))) return
+    await loadIssueInWorkspace(db, actor, current.id)
+    if (!(await isMember(db, actor))) {
+      throw new ForbiddenError("errors.workspace.forbidden")
+    }
+  }
+  throw new ConflictError()
+}
+
+/**
+ * The link of an issue as one authorized read. The stored grant is re-checked
+ * through `readGrant` on every read: a withdrawn or diverged grant, or a
+ * persisted `revoked`, hides the whole link (url, number, cache) behind the
+ * `unavailable` state. While the grant holds, the cached fields survive
+ * exactly as the scheduler left them — the read side keeps the last good
+ * snapshot and exposes `lastReadAt` so the consumer can judge its quality.
+ */
+export async function loadGithubPrLink(
+  db: AppDatabase,
+  input: {
+    actor: WorkspaceActor
+    issueId: string
+    readGrant: GithubPrGrantReader
+  },
+): Promise<GithubPrProjection> {
+  const current = await loadIssueInWorkspace(db, input.actor, input.issueId)
+  const row = await loadLinkRow(db, input.actor.workspaceId, current.id)
+  if (!row) return null
+  const ref = refOfStoredUrl(row.prUrl)
+  const grant = ref
+    ? await input.readGrant({
+        owner: ref.owner,
+        repo: ref.repo,
+        workspaceId: row.workspaceId,
+      })
+    : null
+  if (
+    !ref ||
+    row.availability !== "available" ||
+    !grant ||
+    grant.installationId !== row.installationId ||
+    grant.repositoryId !== row.repositoryId
+  ) {
+    return { availability: "unavailable", linkId: row.id }
+  }
+  return linkView(row)
+}

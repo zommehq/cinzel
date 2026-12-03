@@ -24,6 +24,8 @@ export const ptBR = {
     descriptionChanged: "alterou a descrição",
     dueDateChanged: "alterou o prazo",
     estimateChanged: "alterou a estimativa",
+    githubPrLinked: "vinculou um pull request do GitHub",
+    githubPrUnlinked: "removeu o vínculo do pull request do GitHub",
     labelsChanged: "alterou as labels",
     milestoneChanged: "alterou o milestone",
     milestoneCompleted: "concluiu o milestone",
@@ -821,6 +823,13 @@ export const ptBR = {
       snoozeMustBeFuture: "Escolha uma data válida no futuro.",
       teamRequired: "Escolha o time",
       textTooLong: "O texto pode ter até 200.000 caracteres.",
+    },
+    githubPr: {
+      notFound: "Pull request não encontrado no repositório.",
+      refMismatch: "A resposta do GitHub não confirma este pull request.",
+      repoNotGranted: "Repositório não conectado a este workspace.",
+      urlInvalid:
+        "Informe a URL de um pull request do GitHub em https://github.com/<dono>/<repositório>/pull/<número>.",
     },
     issue: {
       projectDeleted: "Restaure o projeto antes de restaurar esta issue.",

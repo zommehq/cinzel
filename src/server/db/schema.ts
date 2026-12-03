@@ -19,6 +19,7 @@ import {
   ATTACHMENT_STATUSES,
   ATTACHMENT_TARGET_TYPES,
 } from "@/lib/attachment-fields"
+import { githubCiStates, githubPrStates } from "@/lib/github-pr"
 import { INTAKE_ORIGINS, INTAKE_STATUSES } from "@/lib/intake-fields"
 import { ISSUE_SUBSCRIPTION_STATES } from "@/lib/issue-subscription-fields"
 import {
@@ -1925,5 +1926,55 @@ export const telegramDeliveryGate = sqliteTable(
       "telegram_delivery_gate_limits_check",
       sql`(length(${table.botId}) between 1 and 20) and (${table.leaseOwner} is null or length(${table.leaseOwner}) between 1 and 64)`,
     ),
+  ],
+)
+
+// The GitHub pull-request link of an issue (CIN-139): at most one active
+// link per issue (`issue_github_pr_issue_uq`), identified by the row's own
+// opaque `id`. A replacement deletes the row and inserts a fresh one in the
+// same batch, so every new link carries a new identity and an empty cache —
+// a scheduler still reading the old row cannot revive it. `prUrl` is the
+// canonical form rebuilt by `src/lib/github-pr.ts`, never the pasted input;
+// `installationId` + `repositoryId` pin the link to the workspace grant
+// checked at write time. `availability` turns to 'revoked' when a scheduler
+// read learns access was cut; a read also re-checks the live grant and hides
+// everything below it when the grant is gone. The rest is the scheduler's
+// cache, empty on insert (initial transition: 'available', every cache field
+// null, `nextReadAt` at the link instant, so the first read is due at once):
+// PR state, head SHA, the aggregated check state, the last successful read
+// and when the next one is due. Installation lease and cooldown belong to
+// the scheduling slice. No token or GitHub payload field lives here.
+export const issueGithubPr = sqliteTable(
+  "issue_github_pr",
+  {
+    availability: text("availability", { enum: ["available", "revoked"] })
+      .notNull()
+      .default("available"),
+    checkState: text("checkState", { enum: githubCiStates }),
+    createdAt: integer("createdAt", { mode: "timestamp_ms" }).notNull(),
+    headSha: text("headSha"),
+    id: text("id").primaryKey(),
+    installationId: text("installationId").notNull(),
+    issueId: text("issueId")
+      .notNull()
+      .references(() => issue.id, { onDelete: "cascade" }),
+    lastReadAt: integer("lastReadAt", { mode: "timestamp_ms" }),
+    nextReadAt: integer("nextReadAt", { mode: "timestamp_ms" }),
+    prNumber: integer("prNumber").notNull(),
+    prState: text("prState", { enum: githubPrStates }),
+    prUrl: text("prUrl").notNull(),
+    repositoryId: text("repositoryId").notNull(),
+    workspaceId: text("workspaceId")
+      .notNull()
+      .references(() => workspace.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    check(
+      "issue_github_pr_limits_check",
+      sql`${table.installationId} not glob '*[^0-9]*' and length(${table.installationId}) between 1 and 20 and substr(${table.installationId}, 1, 1) <> '0' and length(${table.repositoryId}) between 1 and 64 and ${table.prNumber} >= 1 and length(${table.prUrl}) between 20 and 256 and ${table.prUrl} glob 'https://github.com/*' and (${table.prState} is null or ${table.prState} in ('open', 'closed', 'merged')) and (${table.checkState} is null or ${table.checkState} in ('none', 'pending', 'failed', 'succeeded', 'neutral', 'unknown')) and ${table.availability} in ('available', 'revoked') and (${table.headSha} is null or (length(${table.headSha}) = 40 and ${table.headSha} not glob '*[^0-9a-f]*'))`,
+    ),
+    uniqueIndex("issue_github_pr_issue_uq").on(table.issueId),
+    index("issue_github_pr_workspace_id_idx").on(table.workspaceId),
+    index("issue_github_pr_due_idx").on(table.availability, table.nextReadAt),
   ],
 )

@@ -26,6 +26,8 @@ export const en: Dictionary = {
     descriptionChanged: "changed the description",
     dueDateChanged: "changed the due date",
     estimateChanged: "changed the estimate",
+    githubPrLinked: "linked a GitHub pull request",
+    githubPrUnlinked: "removed the GitHub pull request link",
     labelsChanged: "changed the labels",
     milestoneChanged: "changed the milestone",
     milestoneCompleted: "completed the milestone",
@@ -822,6 +824,13 @@ export const en: Dictionary = {
       snoozeMustBeFuture: "Choose a valid future date.",
       teamRequired: "Choose a team",
       textTooLong: "Text can have up to 200,000 characters.",
+    },
+    githubPr: {
+      notFound: "Pull request not found in that repository.",
+      refMismatch: "The GitHub answer does not confirm this pull request.",
+      repoNotGranted: "That repository is not connected to this workspace.",
+      urlInvalid:
+        "Provide a GitHub pull request URL in the form https://github.com/<owner>/<repo>/pull/<number>.",
     },
     issue: {
       projectDeleted: "Restore the project before restoring this issue.",
