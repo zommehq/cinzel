@@ -186,6 +186,52 @@ test("an authorized EdgeR tick persists PR and CI for the actual link", async ()
   expect(fetchImpl).toHaveBeenCalledTimes(4)
 })
 
+test("EdgeR reports a sanitized refresh failure and retries on the next tick", async () => {
+  const { db, env, link } = await fixture()
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
+  const getDatabase = vi
+    .fn(() => db)
+    .mockImplementationOnce(() => {
+      throw new Error("private-synthetic-database-detail")
+    })
+  const fetchImpl = vi.fn(async (input: Parameters<typeof fetch>[0]) =>
+    syntheticResponse(input),
+  )
+  const deps = {
+    edgerBundle: true,
+    env: () => env,
+    fetchImpl: fetchImpl as typeof fetch,
+    getDatabase,
+    now: () => now,
+  }
+
+  try {
+    const failure = await handleGithubPrCronRequest(cronRequest(), deps)
+    expect(failure.status).toBe(500)
+    expect(failure.headers.get("cache-control")).toBe("no-store")
+    expect(await failure.json()).toEqual({ status: "error" })
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      "cinzel github PR refresh failed",
+    )
+    expect(fetchImpl).not.toHaveBeenCalled()
+
+    const resumed = await handleGithubPrCronRequest(cronRequest(), deps)
+    expect(resumed.status).toBe(200)
+    const [saved] = await db
+      .select()
+      .from(issueGithubPr)
+      .where(eq(issueGithubPr.id, link.id))
+    expect(saved).toMatchObject({
+      prState: "open",
+      checkState: "succeeded",
+      headSha,
+    })
+    expect(fetchImpl).toHaveBeenCalledTimes(4)
+  } finally {
+    warning.mockRestore()
+  }
+})
+
 test("Node schedules the same tick without piling up an interval that fires mid-refresh", async () => {
   const { db, env, link } = await fixture()
   const getDatabase = vi.fn(() => db)

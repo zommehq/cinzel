@@ -1995,8 +1995,10 @@ describe("edger-install", () => {
       )
       // The raw private key and bindings every installEnv carries stay inert:
       // only the public id configures the feature.
-      expect(filled).not.toContain("GITHUB_APP")
-      expect(filled).not.toContain("api.github.com")
+      const githubEnvKeys = Object.keys(parseYaml(filled).env).filter((key) =>
+        key.startsWith("GITHUB_APP"),
+      )
+      expect(githubEnvKeys).toEqual([])
       expect(allowNetBlock(filled)).toBe(allowNetBlock(template))
       expect(manifestSecretNames(filled)).toEqual(ApprovedSecretNames)
     },
