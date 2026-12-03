@@ -11,7 +11,10 @@ import {
   listNotifications,
   notificationListMax,
 } from "@/server/commands/notification"
-import { getNotificationPreferences } from "@/server/commands/notification-preference"
+import {
+  getNotificationPreferences,
+  getTelegramNotificationPreferences,
+} from "@/server/commands/notification-preference"
 import { getPreferences } from "@/server/commands/preference"
 import {
   cycleBurnup,
@@ -28,6 +31,7 @@ import {
   listWorkspaceActivity,
 } from "@/server/commands/workspace-activity"
 import type { McpTool } from "../types"
+import { notificationChannelInput } from "./personal"
 import { emptyInput, tool } from "./shared"
 import { urlField } from "./urls"
 
@@ -211,10 +215,17 @@ export const READS_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Returns which inbox notifications the caller receives in this workspace: one boolean per kind (assigned, commented, status_changed, project_update, initiative_update); kinds without a stored choice are on. Change one with set_notification_preference. Personal data: a key reads only the rows of the user who owns it.",
+      "Returns which notifications the caller receives on one channel in this workspace: one boolean per event (assigned, commented, status_changed, mentioned, issue_updates, project_update, initiative_update, agent_draft_review, intake_clarification, project_update_overdue). channel inbox (the default when omitted): events without a stored choice are on. channel telegram: the Telegram-side choices of the same events, independent of the inbox and opt-in per event (events without a stored choice are off); readable even before a chat is linked — the confirmed link is required to deliver, not to choose. Change one with set_notification_preference using the same channel. Personal data: a key reads only the rows of the user who owns it.",
     id: "get_notification_preferences",
-    input: emptyInput,
-    run: ({ actor, db }) => getNotificationPreferences(db, actor),
+    input: z
+      .object({
+        channel: notificationChannelInput,
+      })
+      .strict(),
+    run: ({ actor, db }, input) =>
+      input.channel === "telegram"
+        ? getTelegramNotificationPreferences(db, actor)
+        : getNotificationPreferences(db, actor),
     scope: "workspace:read",
     title: "Get notification preferences",
   }),

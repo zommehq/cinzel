@@ -1,7 +1,7 @@
 /**
- * Inbox events a member can turn off. Cinzel only has the inbox channel.
- * Stored on `user_preference` as `notification.<event>` = `"on"` | `"off"`.
- * A missing row means on (`notificationPreferenceDefault`).
+ * Notification events shared by the Inbox and Telegram channels.
+ * The Inbox stores `notification.<event>` in `user_preference` and defaults
+ * to on. Telegram stores separate opt-ins under `telegram.<event>`.
  *
  * The fan-out in `commands/notification.ts` gates only the activity types
  * listed in `notificationActivityTypes`. Every other `activity_event` type
@@ -93,6 +93,42 @@ export function notificationEventForActivityType(
     }
   }
   return null
+}
+
+/**
+ * Channels a member can be reached on (CIN-76 adds the second). Keys are
+ * stored per channel: the inbox keeps the historical `notification.<event>`
+ * prefix; every other channel prefixes its own name, so one row per
+ * (channel, event) and never a shared value.
+ */
+export const notificationChannels = ["inbox", "telegram"] as const
+export type NotificationChannel = (typeof notificationChannels)[number]
+
+export function channelNotificationPreferenceKey(
+  channel: NotificationChannel,
+  event: NotificationEvent,
+): string {
+  return channel === "inbox"
+    ? notificationPreferenceKey(event)
+    : `telegram.${event}`
+}
+
+export type TelegramNotificationPreferences = Record<NotificationEvent, boolean>
+
+/** Telegram is opt-in (CIN-76): absent is off, and only `"on"` turns on. */
+export function defaultTelegramNotificationPreferences(): TelegramNotificationPreferences {
+  return {
+    agent_draft_review: false,
+    assigned: false,
+    commented: false,
+    initiative_update: false,
+    intake_clarification: false,
+    issue_updates: false,
+    mentioned: false,
+    project_update: false,
+    project_update_overdue: false,
+    status_changed: false,
+  }
 }
 
 export function defaultNotificationPreferences(): NotificationPreferences {

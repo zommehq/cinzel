@@ -923,6 +923,13 @@ export const en: Dictionary = {
       notFound: "Update not found",
       projectClosed: "A completed or canceled project takes no updates",
     },
+    telegramConnection: {
+      botUnavailable: "The Telegram bot is not configured on this server",
+      chatIdInvalid: "Invalid chat identifier",
+      codeInvalid: "Invalid, expired or already used link code",
+      humanOnly: "The Telegram link requires a human session",
+      membershipRequired: "You are no longer a member of this workspace",
+    },
     team: {
       invalidColor: "Invalid team color",
       invalidIcon: "Invalid team icon",
@@ -2197,6 +2204,24 @@ export const en: Dictionary = {
       statusChanged: "Status changes",
       statusChangedHint: "When the status of an issue you follow changes.",
       subtitle: "Which events land in your inbox.",
+      telegram: "Telegram",
+      telegramCodeExpired:
+        "The link expired before it was confirmed. Generate a new link.",
+      telegramConnect: "Connect to Telegram",
+      telegramConnected: "Account connected.",
+      telegramDescription:
+        "Get the events marked below on Telegram, in a private chat.",
+      telegramDisconnect: "Disconnect",
+      telegramDisconnected: "Account disconnected.",
+      telegramLinkOnce:
+        "The link was single-use and already shown. Generate another to open Telegram.",
+      telegramOpen: "Open Telegram",
+      telegramOptIn:
+        "Every event needs its own opt-in; nothing is sent while the account is not connected.",
+      telegramPending: "Open Telegram to confirm the link.",
+      telegramRegenerate: "Generate a new link",
+      telegramSwitchAria: "{{ event }} (Telegram)",
+      telegramUnavailable: "The Telegram bot is not configured on this server.",
     },
   },
   skills: {

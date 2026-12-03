@@ -29,6 +29,8 @@ const keys = [
   "AI_MODEL",
   "AI_TRANSCRIPTION_MODEL",
   "AI_PROVIDER",
+  "TELEGRAM_BOT_USERNAME",
+  "TELEGRAM_BOT_TOKEN",
   "NODE_ENV",
   "VITEST",
   "VITEST_POOL_ID",
@@ -113,11 +115,33 @@ describe("env.node", () => {
       CINZEL_MCP_API_KEY: "cinzel-mcp-key",
       OPENCODE_CINZEL_API_KEY: "cinzel-ai-key",
       CINZEL_ROOT_TOKEN: undefined,
+      TELEGRAM_BOT_TOKEN: undefined,
+      TELEGRAM_BOT_USERNAME: undefined,
       TRUSTED_ORIGINS: "https://cinzel.example",
     })
 
     process.env.ENV = "local"
     expect(getEnv().ENV).toBe("local")
+  })
+
+  test("reads the Telegram bot settings trimmed and undefined when blank", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+
+    process.env.TELEGRAM_BOT_USERNAME = " cinzel_demo_bot "
+    process.env.TELEGRAM_BOT_TOKEN = " 123456:token-value "
+    expect(getEnv()).toMatchObject({
+      TELEGRAM_BOT_TOKEN: "123456:token-value",
+      TELEGRAM_BOT_USERNAME: "cinzel_demo_bot",
+    })
+
+    process.env.TELEGRAM_BOT_USERNAME = "   "
+    expect(getEnv()).toMatchObject({
+      TELEGRAM_BOT_TOKEN: "123456:token-value",
+      TELEGRAM_BOT_USERNAME: undefined,
+    })
   })
 
   test("passes AUTH_SIGNUP through and refuses unknown values", () => {

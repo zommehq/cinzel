@@ -26,15 +26,22 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
+import { normalizeTelegramBotUsername } from "../src/lib/telegram-bot-username"
 import { resolveBlobLocation } from "../src/server/blob/config"
+import {
+  CLIENT_SECRET_PATTERNS,
+  configuredNeedles,
+  scanForSecrets,
+} from "./check-client-secrets"
 import { buildChildEnv } from "./lib/child-env"
 import {
   assertManifestSecrets,
   assertNoSecretEnvCollision,
   BridgeSecretName,
   manifestSecretNames,
+  TelegramSecretName,
 } from "./lib/edger-manifest"
 import { type RedactEnv, redactSecrets } from "./lib/redact"
 
@@ -60,6 +67,7 @@ const ENV_KEYS = [
   "AUTH_SIGNUP",
   "COLLAB_ENABLED",
   "COLLAB_LIVE_RPC_URL",
+  "TELEGRAM_BOT_USERNAME",
   "OPENCODE_CINZEL_API_KEY",
   "AI_API_KEY",
   "AI_GATEWAY_API_KEY",
@@ -94,6 +102,7 @@ const OPTIONAL_ENV = [
   "AUTH_SIGNUP",
   "COLLAB_ENABLED",
   "COLLAB_LIVE_RPC_URL",
+  "TELEGRAM_BOT_USERNAME",
   "AI_BASE_URL",
   "AI_CHAT_BASE_URL",
   "AI_CHAT_MODELS",
@@ -269,6 +278,25 @@ function hubBridge(value: string): { destination: string; origin: string } {
   }
 }
 
+/**
+ * CIN-76: the operator-configured public bot username. The rule lives in
+ * `src/lib/telegram-bot-username.ts`, shared with the settings section and
+ * the runtime scheduler: one ASCII segment of letters, digits and
+ * underscores, 5–32 characters, starting with a letter — the shape Telegram
+ * itself issues, so `@`, URLs, slashes, inner spaces and any YAML structure
+ * are refused. Surrounding blanks are tolerated and dropped, whatever
+ * spelling the fill reaches. The error names the option, never the value.
+ */
+function botUsername(value: string): string {
+  const name = normalizeTelegramBotUsername(value)
+  if (name === null) {
+    throw new Error(
+      "TELEGRAM_BOT_USERNAME must be 5 to 32 ASCII letters, digits or underscores, starting with a letter",
+    )
+  }
+  return name
+}
+
 /** The one `allowNet:` item spelling that grants `destination`, or null. */
 function manifestGrantDestination(
   template: string,
@@ -286,11 +314,15 @@ function manifestGrantDestination(
   ) {
     throw new Error("manifest template is missing allowNet")
   }
+  // A self-hosted template may indent its items differently: join the list
+  // at the indentation of its own items, never at a fixed two spaces.
+  let indent = ""
   for (let index = header + 1; index < lines.length; index++) {
     const line = lines[index] ?? ""
     if (/^\S/.test(line) && !line.startsWith("#")) break
     const item = /^\s+-\s+(.+?)\s*$/.exec(line)?.[1]
     if (!item) continue
+    if (indent === "") indent = /^[ \t]+/.exec(line)?.[0] ?? "  "
     const scalar = item
       .replace(/\s+#.*$/, "")
       .trim()
@@ -298,7 +330,7 @@ function manifestGrantDestination(
     if ([destination, `"${destination}"`, `'${destination}'`].includes(scalar))
       return template
   }
-  lines.splice(header + 1, 0, `  - ${yamlQuote(destination)}`)
+  lines.splice(header + 1, 0, `${indent || "  "}- ${yamlQuote(destination)}`)
   return lines.join("\n")
 }
 
@@ -309,15 +341,19 @@ function manifestGrantSecret(template: string, name: string): string {
   const header = lines.findIndex((line) => /^secrets:[ \t]*$/.test(line))
   if (header === -1) throw new Error("manifest template is missing secrets")
   let last = header
+  // Same rule as the grant insertion: the new declaration joins the block
+  // at the indentation of its existing items.
+  let indent = "  "
   for (let index = header + 1; index < lines.length; index++) {
     const line = lines[index] ?? ""
     if (/^[^ \t]/.test(line) && !line.startsWith("#")) break
-    const declared = /^[ \t]+-[ \t]+([A-Z_][A-Z0-9_]*)[ \t]*$/.exec(line)?.[1]
-    if (!declared) continue
-    if (declared === name) return template
+    const declared = /^([ \t]+)-[ \t]+([A-Z_][A-Z0-9_]*)[ \t]*$/u.exec(line)
+    if (!declared?.[2]) continue
+    if (declared[2] === name) return template
+    indent = declared[1] ?? indent
     last = index
   }
-  lines.splice(last + 1, 0, `  - ${name}`)
+  lines.splice(last + 1, 0, `${indent}- ${name}`)
   return lines.join("\n")
 }
 
@@ -349,6 +385,13 @@ export function collectInstallEnv(env: RedactEnv): Map<EnvKey, string> {
       throw new Error("COLLAB_LIVE_RPC_URL requires COLLAB_ENABLED=true")
     }
     values.set("COLLAB_LIVE_RPC_URL", hubBridge(liveRpcUrl).origin)
+  }
+  // CIN-76: the public bot username only; the token is a vault name and never
+  // reaches the installer, so its raw presence in the environment configures
+  // nothing here.
+  const botName = values.get("TELEGRAM_BOT_USERNAME")
+  if (botName !== undefined) {
+    values.set("TELEGRAM_BOT_USERNAME", botUsername(botName))
   }
   if (values.get("ENV") === "production") {
     const databaseUrl = values.get("DATABASE_URL") ?? ""
@@ -515,8 +558,20 @@ export function fillManifest(
     }
     bridge = hubBridge(liveRpcUrl)
   }
+  // CIN-76: the map may come from a direct caller, so the fill re-validates
+  // the bot username and refuses any other shape. The token value is never
+  // read here: the vault holds it, the manifest only carries the name.
+  const botNameValue = envValues.get("TELEGRAM_BOT_USERNAME")
+  let bot: string | undefined
+  if (botNameValue !== undefined && botNameValue !== "") {
+    bot = botUsername(botNameValue)
+  }
   assertNoSecretEnvCollision(template)
-  assertManifestSecrets(template, bridge ? "allowed" : "forbidden")
+  assertManifestSecrets(
+    template,
+    bridge ? "allowed" : "forbidden",
+    bot ? "allowed" : "forbidden",
+  )
   const secretNames = new Set(manifestSecretNames(template))
   const lines = template.replaceAll("\r\n", "\n").split("\n")
   const out: string[] = []
@@ -550,9 +605,14 @@ export function fillManifest(
       out.push("env:")
       for (const key of ENV_KEYS) {
         if (secretNames.has(key)) continue
-        // The hub origin is emitted canonical, whatever spelling the map holds.
+        // The hub origin and the bot name are emitted canonical, whatever
+        // spelling the map holds.
         const value =
-          key === "COLLAB_LIVE_RPC_URL" ? bridge?.origin : envValues.get(key)
+          key === "COLLAB_LIVE_RPC_URL"
+            ? bridge?.origin
+            : key === "TELEGRAM_BOT_USERNAME"
+              ? bot
+              : envValues.get(key)
         if (!value) continue
         out.push(`  ${key}: ${yamlQuote(value)}`)
       }
@@ -573,8 +633,18 @@ export function fillManifest(
     filled = manifestGrantDestination(filled, bridge.destination)
     filled = manifestGrantSecret(filled, BridgeSecretName)
   }
+  if (bot) {
+    // CIN-76: same mechanism — one exact grant for the Telegram API and the
+    // vault name once. The token value never comes from the installer.
+    filled = manifestGrantDestination(filled, "api.telegram.org:443")
+    filled = manifestGrantSecret(filled, TelegramSecretName)
+  }
   assertNoSecretEnvCollision(filled)
-  assertManifestSecrets(filled, bridge ? "required" : "forbidden")
+  assertManifestSecrets(
+    filled,
+    bridge ? "required" : "forbidden",
+    bot ? "required" : "forbidden",
+  )
   return filled
 }
 
@@ -658,16 +728,38 @@ export function createInstallPackage(options: PackageOptions): InstallPackage {
   }
 }
 
+/**
+ * The `build:edger` entry, spawned as the script itself under the `bun`
+ * that PATH resolves (the same binary the operator's `bun run
+ * edger:install` used; the test workers of this repo are Node, so
+ * `process.execPath` would not name a runtime that can load the script).
+ * Bun auto-loads `.env` from the working directory for every script it
+ * runs, and `--no-env-file` keeps that reload from pulling vault-shaped
+ * values back into the build process after the filtered `env` left them
+ * out. The build script guards its own subprocesses the same way.
+ * `--directory-only` makes the child deliver the output directory without
+ * a ZIP of its own: the scan below inspects the assets first, and only
+ * `createInstallPackage` compresses, so a rejected asset leaves no ZIP on
+ * disk. The flag carries no configuration value.
+ */
 function runBuild(repoRoot: string, env: RedactEnv): void {
-  const built = spawnSync(process.execPath, ["run", "build:edger"], {
-    cwd: repoRoot,
-    env: buildChildEnv(env) as NodeJS.ProcessEnv,
-    stdio: "inherit",
-  })
+  const built = spawnSync(
+    "bun",
+    [
+      "--no-env-file",
+      join(repoRoot, "scripts/build-edger.ts"),
+      "--directory-only",
+    ],
+    {
+      cwd: repoRoot,
+      env: buildChildEnv(env) as NodeJS.ProcessEnv,
+      stdio: "inherit",
+    },
+  )
   if (built.error) {
-    throw new Error(`bun run build:edger failed: ${built.error.message}`)
+    throw new Error(`build:edger failed: ${built.error.message}`)
   }
-  if (built.status !== 0) throw new Error("bun run build:edger failed")
+  if (built.status !== 0) throw new Error("build:edger failed")
 }
 
 function readJsonString(body: string, key: string): string | undefined {
@@ -798,6 +890,30 @@ export async function installEdger(options: InstallRunOptions): Promise<void> {
   if (options.build) runBuild(options.repoRoot ?? root, options.env)
   if (!existsSync(join(options.artifactDir, "manifest.yaml"))) {
     throw new Error("missing dist/edger/manifest.yaml. Run without --no-build.")
+  }
+  // The client scan runs in this process, on the values this process' own
+  // config loader resolved and the caller handed in `options.env` (under
+  // `bun run edger:install` that is Bun's dotenv loader, so quotes,
+  // comments and expansion are already applied; a partial dotenv re-parse
+  // would drift from it). The build child runs on the allowlisted
+  // environment and sees no configured values, so this scan — before the
+  // package is zipped or sent — is what keeps a configured value out of
+  // the uploaded artifact. Matches are reported by file path only.
+  const clientDir = join(options.artifactDir, "client")
+  if (existsSync(clientDir)) {
+    const leaked = scanForSecrets(
+      clientDir,
+      configuredNeedles(options.env),
+      CLIENT_SECRET_PATTERNS,
+    )
+    if (leaked.length > 0) {
+      const from = options.repoRoot ?? root
+      throw new Error(
+        `Client bundle contains a configured secret: ${leaked
+          .map((path) => relative(from, path))
+          .join(", ")}`,
+      )
+    }
   }
 
   let pkg: InstallPackage | undefined

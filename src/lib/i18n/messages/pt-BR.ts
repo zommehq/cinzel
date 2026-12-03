@@ -924,6 +924,13 @@ export const ptBR = {
       notFound: "Update não encontrado",
       projectClosed: "Projeto concluído ou cancelado não recebe updates",
     },
+    telegramConnection: {
+      botUnavailable: "O bot do Telegram não está configurado neste servidor",
+      chatIdInvalid: "Identificador de chat inválido",
+      codeInvalid: "Código de vínculo inválido, vencido ou já utilizado",
+      humanOnly: "O vínculo do Telegram exige uma sessão humana",
+      membershipRequired: "Você não é mais membro deste workspace",
+    },
     team: {
       invalidColor: "Cor do time inválida",
       invalidIcon: "Ícone do time inválido",
@@ -2202,6 +2209,25 @@ export const ptBR = {
       statusChangedHint:
         "Quando o status de uma issue que você acompanha muda.",
       subtitle: "Quais eventos entram na sua caixa de entrada.",
+      telegram: "Telegram",
+      telegramCodeExpired:
+        "O link expirou antes da confirmação. Gere um novo link.",
+      telegramConnect: "Conectar ao Telegram",
+      telegramConnected: "Conta conectada.",
+      telegramDescription:
+        "Receba no Telegram, em conversa privada, os eventos marcados abaixo.",
+      telegramDisconnect: "Desconectar",
+      telegramDisconnected: "Conta desconectada.",
+      telegramLinkOnce:
+        "O link é de uso único e já foi exibido. Gere outro para abrir o Telegram.",
+      telegramOpen: "Abrir o Telegram",
+      telegramOptIn:
+        "Cada evento exige opt-in próprio; nada é enviado sem a conta conectada.",
+      telegramPending: "Abra o Telegram para confirmar o vínculo.",
+      telegramRegenerate: "Gerar novo link",
+      telegramSwitchAria: "{{ event }} (Telegram)",
+      telegramUnavailable:
+        "O bot do Telegram não está configurado neste servidor.",
     },
   },
   skills: {

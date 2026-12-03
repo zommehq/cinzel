@@ -59,6 +59,7 @@ import { Route as AppViewsIndexRouteImport } from './routes/_app/views.index'
 import { Route as AppViewsViewIdRouteImport } from './routes/_app/views.$viewId'
 import { Route as InternalAttachmentsGcRouteImport } from './routes/[_]internal.attachments.gc'
 import { Route as InternalPendingDecisionsScanRouteImport } from './routes/[_]internal.pending-decisions.scan'
+import { Route as InternalTelegramTickRouteImport } from './routes/[_]internal.telegram.tick'
 import { Route as InternalWebhooksDeliverRouteImport } from './routes/[_]internal.webhooks.deliver'
 import { Route as AppAssistantRunsRunIdRouteImport } from './routes/_app/assistant.runs.$runId'
 
@@ -312,6 +313,11 @@ const InternalPendingDecisionsScanRoute =
     path: '/_internal/pending-decisions/scan',
     getParentRoute: () => rootRouteImport,
   } as any)
+const InternalTelegramTickRoute = InternalTelegramTickRouteImport.update({
+  id: '/_internal/telegram/tick',
+  path: '/_internal/telegram/tick',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const InternalWebhooksDeliverRoute = InternalWebhooksDeliverRouteImport.update({
   id: '/_internal/webhooks/deliver',
   path: '/_internal/webhooks/deliver',
@@ -364,6 +370,7 @@ export interface FileRoutesByFullPath {
   '/views/$viewId': typeof AppViewsViewIdRoute
   '/_internal/attachments/gc': typeof InternalAttachmentsGcRoute
   '/_internal/pending-decisions/scan': typeof InternalPendingDecisionsScanRoute
+  '/_internal/telegram/tick': typeof InternalTelegramTickRoute
   '/_internal/webhooks/deliver': typeof InternalWebhooksDeliverRoute
   '/assistant/': typeof AppAssistantIndexRoute
   '/cycles/': typeof AppCyclesIndexRoute
@@ -408,6 +415,7 @@ export interface FileRoutesByTo {
   '/views/$viewId': typeof AppViewsViewIdRoute
   '/_internal/attachments/gc': typeof InternalAttachmentsGcRoute
   '/_internal/pending-decisions/scan': typeof InternalPendingDecisionsScanRoute
+  '/_internal/telegram/tick': typeof InternalTelegramTickRoute
   '/_internal/webhooks/deliver': typeof InternalWebhooksDeliverRoute
   '/assistant': typeof AppAssistantIndexRoute
   '/cycles': typeof AppCyclesIndexRoute
@@ -463,6 +471,7 @@ export interface FileRoutesById {
   '/_app/views/$viewId': typeof AppViewsViewIdRoute
   '/_internal/attachments/gc': typeof InternalAttachmentsGcRoute
   '/_internal/pending-decisions/scan': typeof InternalPendingDecisionsScanRoute
+  '/_internal/telegram/tick': typeof InternalTelegramTickRoute
   '/_internal/webhooks/deliver': typeof InternalWebhooksDeliverRoute
   '/_app/assistant/': typeof AppAssistantIndexRoute
   '/_app/cycles/': typeof AppCyclesIndexRoute
@@ -517,6 +526,7 @@ export interface FileRouteTypes {
     | '/views/$viewId'
     | '/_internal/attachments/gc'
     | '/_internal/pending-decisions/scan'
+    | '/_internal/telegram/tick'
     | '/_internal/webhooks/deliver'
     | '/assistant/'
     | '/cycles/'
@@ -561,6 +571,7 @@ export interface FileRouteTypes {
     | '/views/$viewId'
     | '/_internal/attachments/gc'
     | '/_internal/pending-decisions/scan'
+    | '/_internal/telegram/tick'
     | '/_internal/webhooks/deliver'
     | '/assistant'
     | '/cycles'
@@ -615,6 +626,7 @@ export interface FileRouteTypes {
     | '/_app/views/$viewId'
     | '/_internal/attachments/gc'
     | '/_internal/pending-decisions/scan'
+    | '/_internal/telegram/tick'
     | '/_internal/webhooks/deliver'
     | '/_app/assistant/'
     | '/_app/cycles/'
@@ -641,6 +653,7 @@ export interface RootRouteChildren {
   AttachmentsIndexRoute: typeof AttachmentsIndexRoute
   InternalAttachmentsGcRoute: typeof InternalAttachmentsGcRoute
   InternalPendingDecisionsScanRoute: typeof InternalPendingDecisionsScanRoute
+  InternalTelegramTickRoute: typeof InternalTelegramTickRoute
   InternalWebhooksDeliverRoute: typeof InternalWebhooksDeliverRoute
 }
 
@@ -996,6 +1009,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof InternalPendingDecisionsScanRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/_internal/telegram/tick': {
+      id: '/_internal/telegram/tick'
+      path: '/_internal/telegram/tick'
+      fullPath: '/_internal/telegram/tick'
+      preLoaderRoute: typeof InternalTelegramTickRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/_internal/webhooks/deliver': {
       id: '/_internal/webhooks/deliver'
       path: '/_internal/webhooks/deliver'
@@ -1199,6 +1219,7 @@ const rootRouteChildren: RootRouteChildren = {
   AttachmentsIndexRoute: AttachmentsIndexRoute,
   InternalAttachmentsGcRoute: InternalAttachmentsGcRoute,
   InternalPendingDecisionsScanRoute: InternalPendingDecisionsScanRoute,
+  InternalTelegramTickRoute: InternalTelegramTickRoute,
   InternalWebhooksDeliverRoute: InternalWebhooksDeliverRoute,
 }
 export const routeTree = rootRouteImport

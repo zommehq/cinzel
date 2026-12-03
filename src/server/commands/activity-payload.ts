@@ -151,6 +151,12 @@ const storageFieldTable: Record<string, Record<string, StoredField>> = {
     previousAssigneeUserId: "idOrEmpty",
   },
   "issue.cycle_changed": { from: "idOrEmpty", to: "idOrEmpty" },
+  // A comment keeps its text out of the trail, but the comment event pins
+  // the generated comment id (CIN-76): a surface that re-reads the snippet
+  // reads that exact comment, never "the newest one". The body stays on the
+  // comment row alone (empty once deleted), and the public projection below
+  // keeps answering {} — the id is storage-side evidence, not feed text.
+  "issue.commented": { commentId: "id" },
   "issue.deleted": { projectId: "id" },
   "issue.due_date_changed": { from: "dateOrEmpty", to: "dateOrEmpty" },
   "issue.estimate_changed": { from: "estimateOrEmpty", to: "estimateOrEmpty" },

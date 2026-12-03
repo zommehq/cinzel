@@ -6,7 +6,9 @@ import { ValidationError } from "@/server/errors"
 import { createMemoryDb, seedMember, seedOwner } from "@/server/test/memory-db"
 import {
   getNotificationPreferences,
+  getTelegramNotificationPreferences,
   setNotificationPreference,
+  setTelegramNotificationPreference,
 } from "./notification-preference"
 import { getPreferences, setPreference } from "./preference"
 import { createWorkspaceWithOwner } from "./workspace"
@@ -189,5 +191,148 @@ describe("notification preferences", () => {
       workspaceId: actor.workspaceId,
     })
     expect(await getNotificationPreferences(db, actor)).toEqual(allOn)
+  })
+})
+
+const allTelegramOff = {
+  agent_draft_review: false,
+  assigned: false,
+  commented: false,
+  initiative_update: false,
+  intake_clarification: false,
+  issue_updates: false,
+  mentioned: false,
+  project_update: false,
+  project_update_overdue: false,
+  status_changed: false,
+}
+
+describe("telegram notification preferences", () => {
+  test('are opt-in: absent is off, only "on" turns on', async () => {
+    const db = createMemoryDb()
+    const { actor } = await seedOwner(db, { now })
+    expect(await getTelegramNotificationPreferences(db, actor)).toEqual(
+      allTelegramOff,
+    )
+
+    const stored = await setTelegramNotificationPreference(db, actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    expect(stored).toEqual({ enabled: true, event: "commented" })
+    expect(await getTelegramNotificationPreferences(db, actor)).toEqual({
+      ...allTelegramOff,
+      commented: true,
+    })
+    const rows = await db.select().from(userPreference)
+    expect(rows).toEqual([
+      expect.objectContaining({
+        key: "telegram.commented",
+        userId: actor.userId,
+        value: "on",
+        workspaceId: actor.workspaceId,
+      }),
+    ])
+
+    await setTelegramNotificationPreference(db, actor, {
+      enabled: false,
+      event: "commented",
+      now,
+    })
+    expect(await getTelegramNotificationPreferences(db, actor)).toEqual(
+      allTelegramOff,
+    )
+  })
+
+  test("an unknown stored value reads as off (legacy or garbage)", async () => {
+    const db = createMemoryDb()
+    const { actor } = await seedOwner(db, { now })
+    await db.insert(userPreference).values({
+      key: "telegram.assigned",
+      updatedAt: now,
+      userId: actor.userId,
+      value: "maybe",
+      workspaceId: actor.workspaceId,
+    })
+    expect(await getTelegramNotificationPreferences(db, actor)).toEqual(
+      allTelegramOff,
+    )
+  })
+
+  test("the channels keep separate keys and do not leak into each other", async () => {
+    const db = createMemoryDb()
+    const { actor } = await seedOwner(db, { now })
+    await setNotificationPreference(db, actor, {
+      enabled: false,
+      event: "assigned",
+      now,
+    })
+    await setTelegramNotificationPreference(db, actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    // The inbox keeps its meaning (absent on, stored off) and a telegram
+    // row is not an inbox key.
+    expect(await getNotificationPreferences(db, actor)).toEqual({
+      ...allOn,
+      assigned: false,
+    })
+    expect(await getTelegramNotificationPreferences(db, actor)).toEqual({
+      ...allTelegramOff,
+      commented: true,
+    })
+    // The telegram choice persists for a member with no link at all.
+    expect(await getTelegramNotificationPreferences(db, actor)).toMatchObject({
+      commented: true,
+    })
+  })
+
+  test("is scoped to the actor and the workspace", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db, { now })
+    const second = await createWorkspaceWithOwner(db, {
+      now,
+      teamKey: "OTH",
+      teamName: "Other",
+      userId: owner.userId,
+      workspaceName: "Other Co",
+    })
+    const ownerThere = {
+      ...owner.actor,
+      role: "owner" as const,
+      workspaceId: second.workspaceId,
+    }
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "mentioned",
+      now,
+    })
+    expect(await getTelegramNotificationPreferences(db, ownerThere)).toEqual(
+      allTelegramOff,
+    )
+  })
+
+  test("rejects an unknown event or a non-boolean and writes nothing", async () => {
+    const db = createMemoryDb()
+    const { actor } = await seedOwner(db, { now })
+    await expect(
+      setTelegramNotificationPreference(db, actor, {
+        enabled: true,
+        event: "mention",
+      }),
+    ).rejects.toMatchObject({
+      key: "errors.notificationPreference.eventInvalid",
+    })
+    await expect(
+      setTelegramNotificationPreference(db, actor, {
+        enabled: "on" as unknown as boolean,
+        event: "assigned",
+      }),
+    ).rejects.toMatchObject({
+      key: "errors.notificationPreference.valueInvalid",
+    })
+    expect(await db.select().from(userPreference)).toHaveLength(0)
   })
 })

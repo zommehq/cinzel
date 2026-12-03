@@ -16,7 +16,11 @@ import {
   issueSearchQueryMax,
 } from "@/lib/issue-query"
 import { LIVE_SCOPE_TYPES, type LivePollInput } from "@/lib/live-fields"
-import { notificationEvents } from "@/lib/notification-fields"
+import {
+  notificationChannels,
+  notificationEvents,
+  type TelegramNotificationPreferences,
+} from "@/lib/notification-fields"
 import { projectProgressSeriesBatchMax } from "@/lib/progress-fields"
 import {
   WEBHOOK_EVENT_TYPES,
@@ -191,7 +195,9 @@ import {
 } from "@/server/commands/notification"
 import {
   getNotificationPreferences,
+  getTelegramNotificationPreferences,
   setNotificationPreference,
+  setTelegramNotificationPreference,
 } from "@/server/commands/notification-preference"
 import {
   listPendingDecisions,
@@ -240,6 +246,12 @@ import {
   moveTeamToWorkspace,
   previewTeamWorkspaceMove,
 } from "@/server/commands/team-workspace-move"
+import {
+  disconnectTelegramConnection,
+  getTelegramConnectionStatus,
+  startTelegramConnection,
+  type TelegramConnectionStatus,
+} from "@/server/commands/telegram-connection"
 import {
   createView,
   deleteView,
@@ -293,6 +305,7 @@ import {
   requireWorkspaceMember,
   setActiveWorkspaceCookie,
 } from "@/server/session"
+import { telegramRuntimeConfig } from "@/server/telegram/config"
 
 /** Deduplicated and capped before validation: the command never sees more than `issueLabelsMax` ids. */
 const labelIdList = z
@@ -2486,6 +2499,8 @@ export const setNotificationPreferenceFn = createServerFn({ method: "POST" })
   .validator(
     z
       .object({
+        // Absent is the inbox, the historical single channel.
+        channel: z.enum(notificationChannels).optional(),
         enabled: z.boolean(),
         event: z.enum(notificationEvents),
       })
@@ -2493,8 +2508,152 @@ export const setNotificationPreferenceFn = createServerFn({ method: "POST" })
   )
   .handler(async ({ data }) => {
     const { actor } = await requireWorkspaceMember()
+    const { channel = "inbox", ...input } = data
+    const db = getDb(getEnv())
     try {
-      return await setNotificationPreference(getDb(getEnv()), actor, data)
+      return await (channel === "telegram"
+        ? setTelegramNotificationPreference(db, actor, input)
+        : setNotificationPreference(db, actor, input))
+    } catch (error) {
+      asAppError(error)
+    }
+  })
+
+/**
+ * Telegram link (CIN-76): the instance's bot, configured by the operator
+ * with `TELEGRAM_BOT_USERNAME` and `TELEGRAM_BOT_TOKEN` (both optional).
+ * The section validates the configuration through the scheduler's own check
+ * (`telegramRuntimeConfig`): the installer's username rule, the exact token
+ * shape the Bot API adapter format-checks (public decimal id, no leading
+ * zero, base64url secret part) and the chat secret. The section and the
+ * scheduler therefore agree on every input: a token half-typed at the
+ * operator's terminal reads unavailable here and `off` on the tick, never
+ * available-and-off, and starting a link refuses to write a challenge the
+ * runtime would never confirm. Without a usable configuration the section
+ * reads unavailable and starting a link refuses; disconnecting keeps
+ * working (it needs no bot). The token stays server-side and never crosses
+ * in a response.
+ */
+export interface TelegramBotConfig {
+  token: string
+  username: string
+}
+
+export function telegramBotConfig(
+  env: Pick<
+    AppEnv,
+    "BETTER_AUTH_SECRET" | "TELEGRAM_BOT_TOKEN" | "TELEGRAM_BOT_USERNAME"
+  >,
+): TelegramBotConfig | null {
+  // One validation for the settings handlers and the tick: what the
+  // scheduler will run on is exactly what the section offers to link with.
+  const config = telegramRuntimeConfig(env)
+  if (config === null) {
+    return null
+  }
+  return { token: config.token, username: config.username }
+}
+
+/** The official deep-link form (core.telegram.org/bots/features#deep-linking). */
+export function telegramDeepLink(config: TelegramBotConfig, code: string) {
+  return `https://t.me/${config.username}?start=${code}`
+}
+
+export interface TelegramNotificationsView {
+  available: boolean
+  expiresAt: Date | null
+  /**
+   * The opaque reference of the pending challenge (null outside "pending").
+   * The UI ties its one-shot link to it: a read naming another generation
+   * means the link was superseded, e.g. by a second tab of the same session.
+   * It is a salted, truncated second hash of the stored digest — it reveals
+   * no code, digest, connection id, token or chat material.
+   */
+  generation: string | null
+  preferences: TelegramNotificationPreferences
+  state: TelegramConnectionStatus["state"]
+}
+
+function telegramNotificationsView(
+  available: boolean,
+  preferences: TelegramNotificationPreferences,
+  status: TelegramConnectionStatus,
+): TelegramNotificationsView {
+  // Only these fields cross the wire: the connection's identity, the chat
+  // cipher and the start code never leave the server, and the status
+  // command only ever discloses the expiry and the opaque generation
+  // reference of a pending link.
+  return {
+    available,
+    expiresAt: status.expiresAt,
+    generation: status.generation,
+    preferences,
+    state: status.state,
+  }
+}
+
+/** One read for the whole Telegram section: link state and channel opt-ins. */
+export const getTelegramNotificationsFn = createServerFn({ method: "GET" })
+  .validator(z.object({}).strict())
+  .handler(async () => {
+    const { actor } = await requireWorkspaceMember()
+    const env = getEnv()
+    const db = getDb(env)
+    const [preferences, status] = await Promise.all([
+      getTelegramNotificationPreferences(db, actor),
+      getTelegramConnectionStatus(db, actor),
+    ])
+    return telegramNotificationsView(
+      telegramBotConfig(env) !== null,
+      preferences,
+      status,
+    )
+  })
+
+/**
+ * Begins the member's own link and hands the fresh deep link back once, to
+ * this response only: nothing persists it and the section shows it while it
+ * mounts. The target is never client input — it is always the calling
+ * human membership, asserted again by the command.
+ */
+export const startTelegramConnectionFn = createServerFn({ method: "POST" })
+  .validator(z.object({}).strict())
+  .handler(async () => {
+    const { actor } = await requireWorkspaceMember()
+    const env = getEnv()
+    const config = telegramBotConfig(env)
+    if (!config) {
+      throw new ValidationError("errors.telegramConnection.botUnavailable")
+    }
+    try {
+      const { code, expiresAt, generation } = await startTelegramConnection(
+        getDb(env),
+        actor,
+        {},
+      )
+      // The plaintext code crosses only here, inside the fixed-origin link;
+      // `generation` lets the mount tie the link to this challenge without
+      // learning the code.
+      return {
+        expiresAt,
+        generation,
+        state: "pending" as const,
+        url: telegramDeepLink(config, code),
+      }
+    } catch (error) {
+      asAppError(error)
+    }
+  })
+
+/** Drops the member's link; works even after the bot goes unconfigured. */
+export const disconnectTelegramConnectionFn = createServerFn({
+  method: "POST",
+})
+  .validator(z.object({}).strict())
+  .handler(async () => {
+    const { actor } = await requireWorkspaceMember()
+    try {
+      return await disconnectTelegramConnection(getDb(getEnv()), actor)
     } catch (error) {
       asAppError(error)
     }

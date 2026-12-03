@@ -26,6 +26,10 @@ export const secretEnvNames = [
   // CIN-89: the vault supplies this one to the worker; if the operator's own
   // environment carries the value, installer output must still mask it.
   "COLLAB_LIVE_RPC_SECRET",
+  // CIN-76: same rule for the Telegram bot token — the vault carries it to
+  // the worker, and a value the operator's environment happens to hold must
+  // never surface in installer or subprocess logs.
+  "TELEGRAM_BOT_TOKEN",
 ] as const
 
 export type SecretEnvName = (typeof secretEnvNames)[number]

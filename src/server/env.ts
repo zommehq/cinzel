@@ -59,6 +59,14 @@ export interface AppEnv extends BlobEnv {
    */
   CINZEL_ROOT_TOKEN?: string
   /**
+   * Telegram bot (CIN-76): one bot per instance, both settings optional.
+   * Without both, or with a username the deep link cannot carry, the
+   * settings section reads unavailable and starting a link is refused.
+   * The token never leaves the server.
+   */
+  TELEGRAM_BOT_USERNAME?: string
+  TELEGRAM_BOT_TOKEN?: string
+  /**
    * Hosts a local webhook endpoint may target, `ENV=local` only (DJA-612):
    * a comma list of `host` (any port) or `host:port`, compared lowercase,
    * with `localhost`/`127.0.0.1` always allowed. Ignored outside

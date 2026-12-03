@@ -814,10 +814,10 @@ export async function moveIssuesToTeam(
     )
     // One fan-out for the whole batch instead of one per event: the same
     // audience and the same issue_updates preference (the event type is in
-    // notificationActivityTypes), with three statements (inbox insert,
-    // prune, webhook outbox) instead of three per event. The predicate
-    // names this attempt's own event ids, so a lost claim inserts no event
-    // and notifies no one.
+    // notificationActivityTypes), with four statements (inbox insert,
+    // prune, webhook outbox, Telegram queue) instead of four per event.
+    // The predicate names this attempt's own event ids, so a lost claim
+    // inserts no event and notifies no one.
     const moveFanOut = notificationFanOut(db, {
       actor,
       events: inArray(
@@ -2572,6 +2572,9 @@ export async function addComment(
     actor,
     issueId: current.id,
     now,
+    // The generated comment id, so a later reader re-reads this comment
+    // itself (CIN-76); the body stays on the comment row alone.
+    payload: { commentId: id },
     type: "issue.commented",
   })
   const fanOut = notificationFanOutForEvent(db, {
@@ -2611,7 +2614,13 @@ export async function addComment(
     ).returning({ id: comment.id }),
     activityWhen(
       db,
-      { actor, issueId: current.id, now, type: "issue.commented" },
+      {
+        actor,
+        issueId: current.id,
+        now,
+        payload: { commentId: id },
+        type: "issue.commented",
+      },
       issue,
       alive,
       // The fan-out conditions on this exact event id, so the event that

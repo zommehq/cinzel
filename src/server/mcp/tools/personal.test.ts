@@ -381,6 +381,113 @@ describe("personal tools: preferences", () => {
       }).success,
     ).toBe(false)
   })
+
+  test("set_notification_preference channel telegram writes only the channel key, opt-in", async () => {
+    const { actor, db } = await seedAgent(["preferences:write"])
+    const result = parseText(
+      await runTool(
+        byId("set_notification_preference"),
+        { actor, db },
+        {
+          channel: "telegram",
+          enabled: true,
+          event: "assigned",
+        },
+      ),
+    )
+    expect(result).toEqual({ enabled: true, event: "assigned" })
+    const row = notNull(
+      await db.query.userPreference.findFirst({
+        where: eq(userPreference.key, "telegram.assigned"),
+      }),
+      "telegram preference row",
+    )
+    expect(row.value).toBe("on")
+    // Key ownership: the row belongs to the key's user and workspace.
+    expect(row.userId).toBe(actor.userId)
+    expect(row.workspaceId).toBe(actor.workspaceId)
+    // Independent channels: the same event on the inbox has no row, so the
+    // inbox keeps its historical on-by-default answer.
+    expect(
+      await db.query.userPreference.findFirst({
+        where: eq(userPreference.key, "notification.assigned"),
+      }),
+    ).toBeUndefined()
+    // Self-only: another member of the same workspace has none of these rows.
+    const member = await seedMember(db, {
+      role: "member",
+      workspaceId: actor.workspaceId,
+    })
+    expect(
+      await db.query.userPreference.findMany({
+        where: eq(userPreference.userId, member.userId),
+      }),
+    ).toEqual([])
+  })
+
+  test("set_notification_preference channel inbox keeps the historical key and shape", async () => {
+    const { actor, db } = await seedAgent(["preferences:write"])
+    const result = parseText(
+      await runTool(
+        byId("set_notification_preference"),
+        { actor, db },
+        {
+          channel: "inbox",
+          enabled: false,
+          event: "commented",
+        },
+      ),
+    )
+    expect(result).toEqual({ enabled: false, event: "commented" })
+    const row = notNull(
+      await db.query.userPreference.findFirst({
+        where: eq(userPreference.key, "notification.commented"),
+      }),
+      "inbox preference row",
+    )
+    expect(row.value).toBe("off")
+    // The telegram side stays untouched by an inbox write.
+    expect(
+      await db.query.userPreference.findFirst({
+        where: eq(userPreference.key, "telegram.commented"),
+      }),
+    ).toBeUndefined()
+  })
+
+  test("set_notification_preference refuses a channel outside the closed enum", async () => {
+    const input = byId("set_notification_preference").input
+    for (const channel of ["sms", "Telegram", " telegram", "", "EMAIL"]) {
+      expect(
+        input.safeParse({
+          channel,
+          enabled: true,
+          event: "assigned",
+        }).success,
+      ).toBe(false)
+    }
+    for (const channel of ["inbox", "telegram"]) {
+      expect(
+        input.safeParse({
+          channel,
+          enabled: true,
+          event: "assigned",
+        }).success,
+      ).toBe(true)
+    }
+    // Omitted channel stays the historical inbox call (back-compat).
+    expect(input.safeParse({ enabled: true, event: "assigned" }).success).toBe(
+      true,
+    )
+    // The object stays strict: no chat id, link code or connection field.
+    expect(
+      input.safeParse({
+        chatId: "1",
+        channel: "telegram",
+        enabled: true,
+        event: "assigned",
+      }).success,
+    ).toBe(false)
+  })
 })
 
 describe("personal tools: scope gates", () => {

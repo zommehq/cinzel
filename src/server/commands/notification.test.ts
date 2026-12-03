@@ -1,5 +1,6 @@
-import { eq } from "drizzle-orm"
+import { eq, inArray } from "drizzle-orm"
 import { describe, expect, test } from "vitest"
+import { formatMention } from "@/lib/mentions"
 import {
   notificationEvents,
   notificationPreferenceKey,
@@ -10,6 +11,8 @@ import {
   agentRun,
   issueSubscription,
   notification,
+  telegramConnection,
+  telegramDelivery,
   user,
   userPreference,
   workspaceMembership,
@@ -42,23 +45,31 @@ import { removeMember } from "./membership"
 import {
   countUnread,
   deleteNotifications,
+  fanOutEvent,
   getNotification,
   listNotifications,
   markAllRead,
   markNotificationsRead,
   markNotificationsUnread,
   type NotificationCursor,
+  notificationFanOut,
   notificationFanOutForEvent,
   notificationIdsMax,
   notificationsPerUserMax,
+  telegramPendingCap,
 } from "./notification"
 import {
   getNotificationPreferences,
   setNotificationPreference,
+  setTelegramNotificationPreference,
 } from "./notification-preference"
 import { createProject, setIssueProject, updateProject } from "./project"
 import { postProjectUpdate } from "./project-update"
 import { addIssueRelation, removeIssueRelation } from "./relation"
+import {
+  confirmTelegramConnection,
+  startTelegramConnection,
+} from "./telegram-connection"
 import type { AppDatabase } from "./types"
 import { createWorkspaceWithOwner, requireActor } from "./workspace"
 
@@ -954,9 +965,17 @@ describe("notification preferences gate the fan-out", () => {
     const preferenceStatements = queries.filter((query) =>
       query.toLowerCase().includes("user_preference"),
     )
-    expect(preferenceStatements).toHaveLength(1)
-    expect(preferenceStatements[0]?.toLowerCase()).toContain("insert")
-    expect(preferenceStatements[0]?.toLowerCase()).toContain("notification")
+    // Two statements read preferences, one per channel (CIN-76): the inbox
+    // insert and the Telegram queue insert. Still one per fan-out side.
+    expect(preferenceStatements).toHaveLength(2)
+    const lower = preferenceStatements.map((query) => query.toLowerCase())
+    expect(lower.every((query) => query.includes("insert"))).toBe(true)
+    expect(
+      lower.some((query) => query.includes('insert into "notification"')),
+    ).toBe(true)
+    expect(
+      lower.some((query) => query.includes('insert into "telegram_delivery"')),
+    ).toBe(true)
     expect(
       (await inbox(db, bruno.actor)).filter(
         (row) => row.event.type === "issue.commented",
@@ -988,27 +1007,38 @@ describe("notification preferences gate the fan-out", () => {
     ).toHaveLength(1)
   })
 
-  test("the preference check stays inside the two fan-out statements", () => {
+  test("the preference checks stay inside the fan-out statements", () => {
     const db = createMemoryDb()
     const fanOut = notificationFanOutForEvent(db, {
       actor: { userId: "user", workspaceId: "workspace" },
       eventId: "event",
       now,
     })
-    // The inbox pair plus the webhook outbox (DJA-383), spread in that order.
+    // The inbox pair plus the webhook outbox (DJA-383) and the Telegram
+    // queue (CIN-76), spread in that order.
     expect(Object.keys(fanOut)).toEqual([
       "insert",
       "prune",
       "statements",
+      "telegram",
       "webhooks",
     ])
     expect(fanOut.statements).toEqual([
       fanOut.insert,
       fanOut.prune,
       fanOut.webhooks,
+      fanOut.telegram,
     ])
     expect(fanOut.webhooks.toSQL().sql.toLowerCase()).not.toContain(
       "user_preference",
+    )
+    const telegramSql = fanOut.telegram.toSQL()
+    expect(telegramSql.sql.toLowerCase()).toContain("user_preference")
+    expect(telegramSql.sql.toLowerCase()).toContain(
+      'insert into "telegram_delivery"',
+    )
+    expect(telegramSql.params).toEqual(
+      expect.arrayContaining(["telegram.commented", "on"]),
     )
     const compiled = fanOut.insert.toSQL()
     const sqlText = compiled.sql.toLowerCase()
@@ -1560,5 +1590,492 @@ describe("decision link targets (CIN-133)", () => {
     expect(row?.event.type).toBe("intake.clarification_requested")
     // The intake lives in this workspace, but it is not Carla's: no target.
     expect(row?.decisionTarget).toBeNull()
+  })
+})
+
+describe("Telegram fan-out (CIN-76)", () => {
+  const authSecret = "test-server-secret-0123456789abcdef-32"
+
+  /** Confirms the actor's link once, the human path; returns the link id. */
+  async function link(db: AppDatabase, actor: WorkspaceActor, chatId: string) {
+    const { code } = await startTelegramConnection(db, actor, { now })
+    const confirmed = await confirmTelegramConnection(db, {
+      authSecret,
+      chatId,
+      code,
+      now,
+    })
+    return confirmed.connectionId
+  }
+
+  /** The recipient's queued deliveries with their event type. */
+  async function queued(
+    db: AppDatabase,
+    userId: string,
+  ): Promise<{ connectionId: string; eventId: string; type: string }[]> {
+    return db
+      .select({
+        connectionId: telegramDelivery.connectionId,
+        eventId: telegramDelivery.eventId,
+        type: activityEvent.type,
+      })
+      .from(telegramDelivery)
+      .innerJoin(activityEvent, eq(activityEvent.id, telegramDelivery.eventId))
+      .where(eq(telegramDelivery.userId, userId))
+      .orderBy(activityEvent.id)
+  }
+
+  test("a comment queues Telegram for a linked member who opted into that event", async () => {
+    const db = createMemoryDb()
+    const { bruno, carla, owner } = await seed(db)
+    const connectionId = await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    await link(db, carla.actor, "6123456790")
+    await setTelegramNotificationPreference(db, carla.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Queued",
+    })
+    await addComment(db, {
+      actor: owner.actor,
+      body: "you chose this channel",
+      issueId: issue.id,
+      now,
+    })
+
+    expect(await queued(db, bruno.userId)).toEqual([
+      { connectionId, eventId: expect.any(String), type: "issue.commented" },
+    ])
+    // Carla opted in and is linked, but has no tie to the issue: the
+    // audience is the inbox's rule and the channel keeps it.
+    expect(await queued(db, carla.userId)).toEqual([])
+    // The actor's own write never queues their own notice.
+    expect(await queued(db, owner.userId)).toEqual([])
+  })
+
+  test("in the audience, one member can be inbox-only and another Telegram-only", async () => {
+    const db = createMemoryDb()
+    const { bruno, carla, owner } = await seed(db)
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "One channel each",
+    })
+    await assignIssue(db, {
+      actor: owner.actor,
+      assigneeUserId: carla.userId,
+      issueId: issue.id,
+      now,
+    })
+    // Bruno: inbox off, Telegram on, linked.
+    await setNotificationPreference(db, bruno.actor, {
+      enabled: false,
+      event: "commented",
+      now,
+    })
+    await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    // Carla: inbox on, Telegram on, but never linked.
+    await setTelegramNotificationPreference(db, carla.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+
+    await addComment(db, {
+      actor: owner.actor,
+      body: "two recipients, two channels",
+      issueId: issue.id,
+      now,
+    })
+
+    expect(
+      (await inbox(db, bruno.actor)).filter(
+        (row) => row.event.type === "issue.commented",
+      ),
+    ).toEqual([])
+    expect((await queued(db, bruno.userId)).map((row) => row.type)).toEqual([
+      "issue.commented",
+    ])
+    expect(
+      (await inbox(db, carla.actor)).filter(
+        (row) => row.event.type === "issue.commented",
+      ),
+    ).toHaveLength(1)
+    expect(await queued(db, carla.userId)).toEqual([])
+  })
+
+  test("a linked member without the event opt-in, and an explicit off, queue nothing", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: false,
+      event: "commented",
+      now,
+    })
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Opted out",
+    })
+    await addComment(db, {
+      actor: owner.actor,
+      body: "off means off",
+      issueId: issue.id,
+      now,
+    })
+    expect(await queued(db, bruno.userId)).toEqual([])
+    // The inbox, independent of the channel choice, still notifies.
+    expect(
+      (await inbox(db, bruno.actor)).filter(
+        (row) => row.event.type === "issue.commented",
+      ),
+    ).toHaveLength(1)
+  })
+
+  test("a mention queued on Telegram replaces the plain event on that channel", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor, "6123456789")
+    for (const event of ["commented", "mentioned"] as const) {
+      await setTelegramNotificationPreference(db, bruno.actor, {
+        enabled: true,
+        event,
+        now,
+      })
+    }
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Mentioned",
+    })
+    await addComment(db, {
+      actor: owner.actor,
+      body: `ping ${formatMention({ name: "Bruno", userId: bruno.userId })}`,
+      issueId: issue.id,
+      now,
+    })
+
+    // One notice per person and per action, on this channel: the mention.
+    expect((await queued(db, bruno.userId)).map((row) => row.type)).toEqual([
+      "issue.mentioned",
+    ])
+  })
+
+  test("a mention kept off Telegram leaves the plain comment queued", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: false,
+      event: "mentioned",
+      now,
+    })
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "No mention channel",
+    })
+    await addComment(db, {
+      actor: owner.actor,
+      body: `ping ${formatMention({ name: "Bruno", userId: bruno.userId })}`,
+      issueId: issue.id,
+      now,
+    })
+
+    // The mention lands no queue row (opt-in off), so the comment's own
+    // notice proceeds: the same per-action dedup as the inbox.
+    expect((await queued(db, bruno.userId)).map((row) => row.type)).toEqual([
+      "issue.commented",
+    ])
+  })
+
+  test("an event with no channel category is never queued", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor, "6123456789")
+    for (const event of notificationEvents) {
+      await setTelegramNotificationPreference(db, bruno.actor, {
+        enabled: true,
+        event,
+        now,
+      })
+    }
+    const project = await createProject(db, {
+      actor: owner.actor,
+      leadUserId: bruno.userId,
+      name: "Led",
+      now,
+    })
+    await updateProject(db, {
+      actor: owner.actor,
+      now,
+      priority: "high",
+      projectId: project.id,
+    })
+
+    // The inbox keeps the category-less event; the channel has no switch to
+    // have opted into, so the queue stays empty.
+    expect((await inbox(db, bruno.actor)).map((row) => row.event.type)).toEqual(
+      ["project.priority_changed"],
+    )
+    expect(await queued(db, bruno.userId)).toEqual([])
+  })
+
+  test("a directed notice is queued on its own switch, and the human actor is not", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "intake_clarification",
+      now,
+    })
+    const intake = await createIntake(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Weekly export",
+    })
+    await requestIntakeClarification(db, {
+      actor: owner.actor,
+      intakeId: intake.id,
+      now,
+      question: "Which metrics?",
+    })
+
+    expect((await queued(db, bruno.userId)).map((row) => row.type)).toEqual([
+      "intake.clarification_requested",
+    ])
+    expect(await queued(db, owner.userId)).toEqual([])
+  })
+
+  test("the row pins the link and the current authorization version, and holds no personal data", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    const connectionId = await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Pinned",
+    })
+    await addComment(db, {
+      actor: owner.actor,
+      body: "pin the authorization",
+      issueId: issue.id,
+      now,
+    })
+
+    const [row] = await db
+      .select()
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.userId, bruno.userId))
+    expect(row).toBeDefined()
+    const [linkRow] = await db
+      .select()
+      .from(telegramConnection)
+      .where(eq(telegramConnection.id, connectionId))
+    expect(row?.authVersion).toBe(linkRow?.authVersion)
+    expect(row?.authVersion).toMatch(/^[0-9a-f]{32}$/)
+    expect(row?.connectionId).toBe(connectionId)
+    expect(row?.status).toBe("pending")
+    expect(row?.attempts).toBe(0)
+    expect(row?.nextAttemptAt).toEqual(now)
+    // The queue holds claim/retry bookkeeping and ids, nothing else: no
+    // chat id, no ciphertext, no payload, no message text.
+    expect(Object.keys(row ?? {}).sort()).toEqual([
+      "attempts",
+      "authVersion",
+      "connectionId",
+      "createdAt",
+      "deliveredAt",
+      "eventId",
+      "id",
+      "lastAttemptAt",
+      "lastError",
+      "leaseUntil",
+      "nextAttemptAt",
+      "status",
+      "userId",
+      "workspaceId",
+    ])
+    const serialized = JSON.stringify(row)
+    expect(serialized).not.toContain("6123456789")
+    expect(serialized).not.toContain(linkRow?.chatIdCipher ?? "__never__")
+  })
+
+  test("each workspace queues only its own events through its own link", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    const hereLink = await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    const second = await createWorkspaceWithOwner(db, {
+      now,
+      teamKey: "OTH",
+      teamName: "Other",
+      userId: bruno.userId,
+      workspaceName: "Bruno Co",
+    })
+    const brunoThere: WorkspaceActor = {
+      ...bruno.actor,
+      role: "owner",
+      workspaceId: second.workspaceId,
+    }
+    await link(db, brunoThere, "6123456790")
+    await setTelegramNotificationPreference(db, brunoThere, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Here",
+    })
+    await addComment(db, {
+      actor: owner.actor,
+      body: "only here",
+      issueId: issue.id,
+      now,
+    })
+
+    const rows = await db
+      .select()
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.userId, bruno.userId))
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.workspaceId).toBe(owner.workspaceId)
+    expect(rows[0]?.connectionId).toBe(hereLink)
+  })
+
+  test("the backlog cap fits only what remains, in batch, and a replay takes no room", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    const connectionId = await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Deep backlog",
+    })
+    const [linkRow] = await db
+      .select({ authVersion: telegramConnection.authVersion })
+      .from(telegramConnection)
+      .where(eq(telegramConnection.id, connectionId))
+    const backfill = Array.from(
+      { length: telegramPendingCap - 1 },
+      (_, index) => `cap-${index}`,
+    )
+    await db.insert(activityEvent).values(
+      backfill.map((id) => ({
+        createdAt: now,
+        id,
+        issueId: issue.id,
+        payload: "{}",
+        targetId: issue.id,
+        targetType: "issue",
+        type: "issue.commented",
+        workspaceId: owner.workspaceId,
+      })),
+    )
+    await db.insert(telegramDelivery).values(
+      backfill.map((eventId) => ({
+        authVersion: linkRow?.authVersion ?? "",
+        connectionId,
+        createdAt: now,
+        eventId,
+        id: generateId(),
+        nextAttemptAt: now,
+        userId: bruno.userId,
+        workspaceId: owner.workspaceId,
+      })),
+    )
+
+    // Two fresh events in one batch: only the 1000th row fits.
+    await db.insert(activityEvent).values(
+      ["cap-a", "cap-b"].map((id) => ({
+        createdAt: now,
+        id,
+        issueId: issue.id,
+        payload: "{}",
+        targetId: issue.id,
+        targetType: "issue",
+        type: "issue.commented",
+        workspaceId: owner.workspaceId,
+      })),
+    )
+    const fanOut = notificationFanOut(db, {
+      actor: { userId: owner.userId, workspaceId: owner.workspaceId },
+      events: inArray(fanOutEvent.id, ["cap-a", "cap-b"]),
+      now,
+    })
+    await runAtomic(db, [fanOut.telegram])
+
+    const rows = await queued(db, bruno.userId)
+    expect(rows).toHaveLength(telegramPendingCap)
+    expect(rows.some((row) => row.eventId === "cap-a")).toBe(true)
+    expect(rows.some((row) => row.eventId === "cap-b")).toBe(false)
+
+    // Replaying the batch adds no row and takes no room under the cap.
+    await runAtomic(db, [fanOut.telegram])
+    expect(await queued(db, bruno.userId)).toHaveLength(telegramPendingCap)
+  })
+
+  test("a lost claim queues nothing", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    const fanOut = notificationFanOutForEvent(db, {
+      actor: { userId: owner.userId, workspaceId: owner.workspaceId },
+      eventId: "never-written",
+      now,
+    })
+    await runAtomic(db, [fanOut.telegram])
+    expect(await queued(db, bruno.userId)).toEqual([])
   })
 })

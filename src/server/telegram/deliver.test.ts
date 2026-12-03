@@ -1,0 +1,1371 @@
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { eq } from "drizzle-orm"
+import { describe, expect, test } from "vitest"
+import type { WorkspaceActor } from "@/server/commands/actor"
+import { setTelegramNotificationPreference } from "@/server/commands/notification-preference"
+import {
+  confirmTelegramConnection,
+  startTelegramConnection,
+} from "@/server/commands/telegram-connection"
+import type { AppDatabase } from "@/server/commands/types"
+import { generateId } from "@/server/db/id"
+import {
+  activityEvent,
+  telegramConnection,
+  telegramDelivery,
+  telegramDeliveryGate,
+} from "@/server/db/schema"
+import {
+  createFileDb,
+  createMemoryDb,
+  seedMember,
+  seedOwner,
+} from "@/server/test/memory-db"
+import {
+  createTelegramBotApi,
+  type TelegramBotApi,
+  TelegramInputError,
+  TelegramRejectedError,
+  TelegramRetryableError,
+  TelegramTransportError,
+} from "./bot-api"
+import { deliverDueTelegram, type TelegramPrepareMessage } from "./deliver"
+
+/**
+ * The delivery worker over a synthetic SQLite and a fake Bot API: what a
+ * batch sends, what it refuses to send, how it settles and pauses the queue,
+ * and what it says about itself (counts only). The projection is injected —
+ * the real one is a parallel slice — but eligibility runs through the real
+ * `resolveTelegramDelivery` against the real fixture link.
+ */
+
+const NOW = new Date("2026-12-02T12:00:00Z")
+const authSecret = "test-server-secret-0123456789abcdef-32"
+const BOT_ID = "7123456789"
+const APP_URL = "https://cinzel.example"
+const CHAT_A = "6123456789"
+const CHAT_B = "9876543210"
+
+interface Link {
+  actor: WorkspaceActor
+  authVersion: string
+  connectionId: string
+  userId: string
+  workspaceId: string
+}
+
+/** A member of `workspaceId` with the commented switch on and a live link. */
+async function seedLinked(
+  db: AppDatabase,
+  input: { chatId: string; name: string; workspaceId: string },
+): Promise<Link> {
+  const member = await seedMember(db, {
+    name: input.name,
+    now: NOW,
+    role: "member",
+    workspaceId: input.workspaceId,
+  })
+  await setTelegramNotificationPreference(db, member.actor, {
+    enabled: true,
+    event: "commented",
+    now: NOW,
+  })
+  const { code } = await startTelegramConnection(db, member.actor, { now: NOW })
+  await confirmTelegramConnection(db, {
+    authSecret,
+    chatId: input.chatId,
+    code,
+    now: NOW,
+  })
+  const [row] = await db
+    .select({
+      authVersion: telegramConnection.authVersion,
+      connectionId: telegramConnection.id,
+    })
+    .from(telegramConnection)
+    .where(eq(telegramConnection.userId, member.userId))
+  return {
+    actor: member.actor,
+    authVersion: row?.authVersion ?? "",
+    connectionId: row?.connectionId ?? "",
+    userId: member.userId,
+    workspaceId: input.workspaceId,
+  }
+}
+
+let eventSeq = 0
+
+/** One due queue row for the link, pinned to a hand-written event. */
+async function queue(
+  db: AppDatabase,
+  link: Link,
+  options?: { nextAttemptAt?: Date },
+): Promise<string> {
+  eventSeq += 1
+  const eventId = `ev-${eventSeq}`
+  await db.insert(activityEvent).values({
+    createdAt: NOW,
+    id: eventId,
+    payload: "{}",
+    targetId: link.workspaceId,
+    targetType: "workspace",
+    type: "issue.commented",
+    workspaceId: link.workspaceId,
+  })
+  const deliveryId = generateId()
+  await db.insert(telegramDelivery).values({
+    authVersion: link.authVersion,
+    connectionId: link.connectionId,
+    createdAt: NOW,
+    eventId,
+    id: deliveryId,
+    nextAttemptAt: options?.nextAttemptAt ?? NOW,
+    userId: link.userId,
+    workspaceId: link.workspaceId,
+  })
+  return deliveryId
+}
+
+type SendBehavior = (chatId: string, index: number) => void | Promise<void>
+
+function makeBot(behavior?: SendBehavior): {
+  bot: Pick<TelegramBotApi, "sendMessage">
+  calls: { chatId: string; text: string }[]
+} {
+  const calls: { chatId: string; text: string }[] = []
+  return {
+    bot: {
+      async sendMessage(input) {
+        const index = calls.length
+        calls.push({ ...input })
+        await behavior?.(input.chatId, index)
+      },
+    },
+    calls,
+  }
+}
+
+const project: TelegramPrepareMessage = async (_db, context) => ({
+  text: `msg ${context.deliveryId}`,
+})
+
+/**
+ * Wraps `db` so the Nth resolver SELECT — the one whose field list carries
+ * `cipher`, what `resolveTelegramDelivery` really issues — rejects once with
+ * a synthetic outage before reading anything. Every other call, writes
+ * included, runs on the real database; `seen` counts resolver reads so a
+ * test proves which of the two lookups failed.
+ */
+function failResolverSelect(
+  db: AppDatabase,
+  failOn: number,
+): { db: AppDatabase; seen: () => number } {
+  let seenCount = 0
+  let armed = true
+  const proxy = new Proxy(db, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target)
+      if (prop !== "select" || typeof value !== "function") {
+        return typeof value === "function"
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value
+      }
+      return (spec?: Record<string, unknown>) => {
+        if (spec !== undefined && "cipher" in spec) {
+          seenCount += 1
+          if (armed && seenCount === failOn) {
+            armed = false
+            throw new Error("synthetic read outage")
+          }
+        }
+        return (value as (s?: unknown) => unknown).call(target, spec)
+      }
+    },
+  })
+  return { db: proxy, seen: () => seenCount }
+}
+
+type UpdateChain = {
+  set: (patch: Record<string, unknown>) => UpdateChain
+  where: (...args: unknown[]) => UpdateChain
+  returning: (...args: unknown[]) => UpdateChain
+} & PromiseLike<unknown>
+
+/**
+ * Wraps `db` so the first `failures` writes of `nextBatchAt` to the gate
+ * that carry no `returning` — the 429 deferral and the release, exactly —
+ * reject with a synthetic outage instead of touching the database. The
+ * lease-taking gate claim (`returning`) and every row write run normally.
+ */
+function failGateFloorWrites(db: AppDatabase, failures: number): AppDatabase {
+  let armed = failures
+  return new Proxy(db, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target)
+      if (prop !== "update" || typeof value !== "function") {
+        return typeof value === "function"
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value
+      }
+      const update = (value as (table: unknown) => UpdateChain).bind(target)
+      return (table: unknown) => {
+        let chain = update(table)
+        if (table !== telegramDeliveryGate) return chain
+        let setsFloor = false
+        let returns = false
+        const wrapped = {
+          set: (patch: Record<string, unknown>) => {
+            if ("nextBatchAt" in patch) setsFloor = true
+            chain = chain.set(patch)
+            return wrapped
+          },
+          where: (...args: unknown[]) => {
+            chain = chain.where(...args)
+            return wrapped
+          },
+          returning: (...args: unknown[]) => {
+            returns = true
+            chain = chain.returning(...args)
+            return wrapped
+          },
+          // biome-ignore lint/suspicious/noThenProperty: intentional thenable, this wrapper must await like the drizzle builder it stands in for
+          then: (
+            onOk?: (value: unknown) => unknown,
+            onErr?: (error: unknown) => unknown,
+          ) => {
+            if (armed > 0 && setsFloor && !returns) {
+              armed -= 1
+              return Promise.reject(
+                new Error("synthetic gate write outage"),
+              ).then(onOk, onErr)
+            }
+            return (chain as PromiseLike<unknown>).then(onOk, onErr)
+          },
+          catch: (onErr?: (error: unknown) => unknown) =>
+            (
+              wrapped.then as (
+                onOk?: (value: unknown) => unknown,
+                onErr?: (error: unknown) => unknown,
+              ) => Promise<unknown>
+            )(undefined, onErr),
+        } as unknown as UpdateChain
+        return wrapped
+      }
+    },
+  }) as unknown as AppDatabase
+}
+
+/**
+ * Sends `count` batches where the transport always fails, each at the
+ * instant the row becomes due, and returns the instant the row is next
+ * due. The row lands on `attempts = count`, one short of the limit when
+ * `count` is `telegramMaxAttempts - 1`.
+ */
+async function burnAttempts(
+  db: AppDatabase,
+  deliveryId: string,
+  count: number,
+): Promise<Date> {
+  const { bot } = makeBot(() => {
+    throw new TelegramTransportError()
+  })
+  let now = NOW
+  for (let index = 0; index < count; index += 1) {
+    const result = await deliver(db, bot, { now })
+    expect(result.retried).toBe(1)
+    const row = await rowState(db, deliveryId)
+    now = row?.nextAttemptAt as Date
+  }
+  return now
+}
+
+function deliver(
+  db: AppDatabase,
+  bot: Pick<TelegramBotApi, "sendMessage">,
+  options?: {
+    clock?: () => number
+    now?: Date
+    prepareMessage?: TelegramPrepareMessage
+  },
+) {
+  return deliverDueTelegram(db, {
+    appUrl: APP_URL,
+    authSecret,
+    bot,
+    botId: BOT_ID,
+    prepareMessage: options?.prepareMessage ?? project,
+    now: options?.now ?? NOW,
+    // A fixed frozen clock by default: elapsed time only moves in the tests
+    // that script it, so anchoring and deadlines stay deterministic.
+    clock: options?.clock ?? (() => 0),
+  })
+}
+
+async function rowState(db: AppDatabase, deliveryId: string) {
+  const [row] = await db
+    .select({
+      attempts: telegramDelivery.attempts,
+      deliveredAt: telegramDelivery.deliveredAt,
+      lastAttemptAt: telegramDelivery.lastAttemptAt,
+      lastError: telegramDelivery.lastError,
+      leaseUntil: telegramDelivery.leaseUntil,
+      nextAttemptAt: telegramDelivery.nextAttemptAt,
+      status: telegramDelivery.status,
+    })
+    .from(telegramDelivery)
+    .where(eq(telegramDelivery.id, deliveryId))
+  return row
+}
+
+async function gateState(db: AppDatabase) {
+  const [row] = await db
+    .select({
+      botId: telegramDeliveryGate.botId,
+      leaseOwner: telegramDeliveryGate.leaseOwner,
+      leaseUntil: telegramDeliveryGate.leaseUntil,
+      nextBatchAt: telegramDeliveryGate.nextBatchAt,
+    })
+    .from(telegramDeliveryGate)
+  return row
+}
+
+/** A workspace with one linked member; returns the owner and the link. */
+async function seedWorld(db: AppDatabase, chatId = CHAT_A) {
+  const owner = await seedOwner(db, { now: NOW })
+  const link = await seedLinked(db, {
+    chatId,
+    name: "Bruno",
+    workspaceId: owner.workspaceId,
+  })
+  return { link, owner }
+}
+
+describe("telegram delivery worker", () => {
+  test("a due row goes out once and settles as succeeded, counts only", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const seen: { appUrl: string; deliveryId: string }[] = []
+    const { bot, calls } = makeBot()
+
+    const result = await deliver(db, bot, {
+      prepareMessage: async (dbArg, context) => {
+        seen.push(context)
+        return project(dbArg, context)
+      },
+    })
+
+    expect(result).toEqual({
+      claimed: 1,
+      deferred: 0,
+      discarded: 0,
+      failed: 0,
+      outcome: "ran",
+      retried: 0,
+      succeeded: 1,
+    })
+    expect(Object.keys(result).sort()).toEqual([
+      "claimed",
+      "deferred",
+      "discarded",
+      "failed",
+      "outcome",
+      "retried",
+      "succeeded",
+    ])
+    expect(calls).toEqual([{ chatId: CHAT_A, text: `msg ${deliveryId}` }])
+    // The projection gets the app url and the delivery id, nothing else.
+    expect(seen).toEqual([{ appUrl: APP_URL, deliveryId }])
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("succeeded")
+    expect(row?.attempts).toBe(1)
+    expect(row?.lastError).toBeNull()
+    expect(row?.deliveredAt).toEqual(NOW)
+    expect(row?.lastAttemptAt).toEqual(NOW)
+    expect(row?.leaseUntil).toBeNull()
+    // The gate came back released, with the cooldown after the last attempt.
+    const gate = await gateState(db)
+    expect(gate?.leaseOwner).toBeNull()
+    expect(gate?.leaseUntil).toBeNull()
+    expect(gate?.nextBatchAt).toEqual(new Date(NOW.getTime() + 1_000))
+  })
+
+  test("a later tick finds nothing due and never re-sends a recorded success", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    await queue(db, link)
+    const { bot, calls } = makeBot()
+    await deliver(db, bot)
+    expect(calls).toHaveLength(1)
+
+    const again = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 1_000),
+    })
+    expect(again.outcome).toBe("idle")
+    expect(again.succeeded).toBe(0)
+    expect(calls).toHaveLength(1)
+  })
+
+  test("cooldown: a call right after a sending batch is busy, one second later it runs", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    await queue(db, link)
+    const { bot } = makeBot()
+    await deliver(db, bot)
+
+    const rightAway = await deliver(db, bot)
+    expect(rightAway.outcome).toBe("busy")
+    // The busy answer is the cooldown itself, not a held lease.
+    const gate = await gateState(db)
+    expect(gate?.leaseUntil).toBeNull()
+    expect(gate?.nextBatchAt).toEqual(new Date(NOW.getTime() + 1_000))
+  })
+
+  test("a transport failure consumes an attempt and comes back on the ladder", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot, calls } = makeBot((_chat, index) => {
+      if (index === 0) throw new TelegramTransportError()
+    })
+
+    const first = await deliver(db, bot)
+    expect(first).toMatchObject({ failed: 0, retried: 1, succeeded: 0 })
+    let row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("pending")
+    expect(row?.attempts).toBe(1)
+    expect(row?.lastError).toBe("telegram_unavailable")
+    expect(row?.nextAttemptAt).toEqual(new Date(NOW.getTime() + 30_000))
+    expect(row?.leaseUntil).toBeNull()
+
+    // Not due yet inside the backoff window.
+    const tooSoon = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 1_000),
+    })
+    expect(tooSoon.outcome).toBe("idle")
+
+    const second = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 30_000),
+    })
+    expect(second.succeeded).toBe(1)
+    expect(calls).toHaveLength(2)
+    row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("succeeded")
+    expect(row?.attempts).toBe(2)
+  })
+
+  test("a 429 waits out retry_after for the row and durably for every instance", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot } = makeBot((_chat, index) => {
+      if (index === 0) throw new TelegramRetryableError("limited", 90)
+    })
+
+    const first = await deliver(db, bot)
+    expect(first.retried).toBe(1)
+    const row = await rowState(db, deliveryId)
+    // 90 s past, not the 30 s ladder: Telegram's own floor wins.
+    expect(row?.nextAttemptAt).toEqual(new Date(NOW.getTime() + 90_000))
+    expect(row?.lastError).toBe("telegram_limited")
+    expect(row?.attempts).toBe(1)
+    // Durable: a different instance starting later still sees the pause.
+    const gate = await gateState(db)
+    expect(gate?.nextBatchAt).toEqual(new Date(NOW.getTime() + 90_000))
+    const other = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 5_000),
+    })
+    expect(other.outcome).toBe("busy")
+
+    const later = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 90_000),
+    })
+    expect(later.succeeded).toBe(1)
+  })
+
+  test("a 429 with an unreadable body stops the batch through the real adapter", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const alternate = await seedLinked(db, {
+      chatId: CHAT_B,
+      name: "Other receiver",
+      workspaceId: link.workspaceId,
+    })
+    const first = await queue(db, link, {
+      nextAttemptAt: new Date(NOW.getTime() - 1),
+    })
+    await queue(db, alternate)
+    // A confirmed 429 whose body is plain text: no envelope, no hint.
+    const transport = (async () =>
+      new Response("Too Many Requests", {
+        status: 429,
+      })) as unknown as typeof fetch
+    const fetchCalls: string[] = []
+    const countingFetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      fetchCalls.push(String(input))
+      return transport(input, init)
+    }) as unknown as typeof fetch
+    const bot = createTelegramBotApi({
+      token: "7123456:AAAAbbbbCCCCddddEEEEffff00001111abcd",
+      fetchImpl: countingFetch,
+      longPollTimeoutSeconds: 1,
+      deadlineMs: 3_000,
+    })
+
+    const result = await deliver(db, bot)
+    // One request, never a second: the batch stopped at the flood limit
+    // even though the body could not be parsed.
+    expect(fetchCalls).toHaveLength(1)
+    expect(result).toMatchObject({ deferred: 1, retried: 1, succeeded: 0 })
+    const row = await rowState(db, first)
+    expect.soft(row).toMatchObject({
+      attempts: 1,
+      lastError: "telegram_limited",
+      status: "pending",
+    })
+    // No usable envelope means no hint: the row takes the ladder's 30 s.
+    expect(row?.nextAttemptAt).toEqual(new Date(NOW.getTime() + 30_000))
+    // The bot still rests the batch cooldown, and the deferred row waits.
+    const gate = await gateState(db)
+    expect(gate?.nextBatchAt).toEqual(new Date(NOW.getTime() + 1_000))
+    const resumed = await deliver(
+      db,
+      createTelegramBotApi({
+        token: "7123456:AAAAbbbbCCCCddddEEEEffff00001111abcd",
+        fetchImpl: (async () =>
+          new Response('{"ok":true,"result":{"message_id":42}}', {
+            status: 200,
+          })) as unknown as typeof fetch,
+        longPollTimeoutSeconds: 1,
+        deadlineMs: 3_000,
+      }),
+      { now: new Date(NOW.getTime() + 30_000) },
+    )
+    expect(resumed.succeeded).toBe(2)
+  })
+
+  test("a 429 with a usable envelope still extracts its hint through the real adapter", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const bot = createTelegramBotApi({
+      token: "7123456:AAAAbbbbCCCCddddEEEEffff00001111abcd",
+      fetchImpl: (async () =>
+        new Response(
+          '{"ok":false,"error_code":429,"description":"flood https://leak.example","parameters":{"retry_after":90}}',
+          { status: 429 },
+        )) as unknown as typeof fetch,
+      longPollTimeoutSeconds: 1,
+      deadlineMs: 3_000,
+    })
+
+    await deliver(db, bot)
+    const row = await rowState(db, deliveryId)
+    expect(row?.lastError).toBe("telegram_limited")
+    expect(row?.nextAttemptAt).toEqual(new Date(NOW.getTime() + 90_000))
+    const gate = await gateState(db)
+    expect(gate?.nextBatchAt).toEqual(new Date(NOW.getTime() + 90_000))
+  })
+
+  test("a definitive refusal closes the row with a constant code and no retries", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot, calls } = makeBot(() => {
+      throw new TelegramRejectedError(403, undefined)
+    })
+
+    const result = await deliver(db, bot)
+    expect(result).toMatchObject({ failed: 1, retried: 0, succeeded: 0 })
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("failed")
+    expect(row?.attempts).toBe(1)
+    expect(row?.lastError).toBe("telegram_rejected")
+    // Not rescheduled: the row is final, the next tick has nothing to do.
+    expect(row?.nextAttemptAt).toEqual(NOW)
+    const again = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 1_000),
+    })
+    expect(again.outcome).toBe("idle")
+    expect(calls).toHaveLength(1)
+  })
+
+  test("execution failures stop at the attempt limit instead of retrying forever", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot, calls } = makeBot(() => {
+      throw new TelegramTransportError()
+    })
+
+    let now = NOW
+    let last = await deliver(db, bot, { now })
+    for (let attempt = 2; attempt <= 8; attempt += 1) {
+      expect(last).toMatchObject({ retried: 1 })
+      const row = await rowState(db, deliveryId)
+      now = (row?.nextAttemptAt as Date) ?? now
+      last = await deliver(db, bot, { now })
+    }
+    expect(last).toMatchObject({ failed: 1, retried: 0 })
+    expect(calls).toHaveLength(8)
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("failed")
+    expect(row?.attempts).toBe(8)
+
+    const after = await deliver(db, bot, {
+      now: new Date(now.getTime() + 3_600_000),
+    })
+    expect(after.outcome).toBe("idle")
+    expect(calls).toHaveLength(8)
+  })
+
+  test("a revocation between the projection and the send stops the send", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot, calls } = makeBot()
+
+    const result = await deliver(db, bot, {
+      prepareMessage: async (dbArg) => {
+        // Re-confirming to another chat rotates the authorization version:
+        // the row's pinned version is stale before the send is attempted.
+        const { code } = await startTelegramConnection(dbArg, link.actor, {
+          now: NOW,
+        })
+        await confirmTelegramConnection(dbArg, {
+          authSecret,
+          chatId: CHAT_B,
+          code,
+          now: NOW,
+        })
+        return { text: "stale by now" }
+      },
+    })
+
+    expect(result).toMatchObject({ discarded: 1, failed: 0, succeeded: 0 })
+    expect(calls).toHaveLength(0)
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("failed")
+    expect(row?.lastError).toBe("link_stale")
+    // No attempt consumed: nothing was ever sent.
+    expect(row?.attempts).toBe(0)
+  })
+
+  test("an opt-off between the projection and the send also stops the send", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot, calls } = makeBot()
+
+    await deliver(db, bot, {
+      prepareMessage: async (dbArg, context) => {
+        await setTelegramNotificationPreference(dbArg, link.actor, {
+          enabled: false,
+          event: "commented",
+          now: NOW,
+        })
+        return project(dbArg, context)
+      },
+    })
+    expect(calls).toHaveLength(0)
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("failed")
+    expect(row?.lastError).toBe("link_stale")
+  })
+
+  test("a row ineligible before the claim is discarded without a send or an attempt", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    await setTelegramNotificationPreference(db, link.actor, {
+      enabled: false,
+      event: "commented",
+      now: NOW,
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await deliver(db, bot)
+    expect(result).toMatchObject({ claimed: 0, discarded: 1 })
+    expect(calls).toHaveLength(0)
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("failed")
+    expect(row?.lastError).toBe("link_ineligible")
+    expect(row?.attempts).toBe(0)
+  })
+
+  test("a cipher that will not open closes as its own constant code", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    await db
+      .update(telegramConnection)
+      .set({ chatIdCipher: "v1.zz.zz" })
+      .where(eq(telegramConnection.id, link.connectionId))
+    const { bot, calls } = makeBot()
+
+    const result = await deliver(db, bot)
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowState(db, deliveryId)
+    expect(row?.lastError).toBe("cipher_unavailable")
+    expect(row?.status).toBe("failed")
+  })
+
+  test("a one-off read failure on the first lookup retries instead of closing", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { db: flaky, seen } = failResolverSelect(db, 1)
+    const { bot, calls } = makeBot()
+
+    const first = await deliver(flaky, bot)
+    // Nothing went out and nothing closed: a rejected SELECT is not a
+    // revocation, so the row goes back scheduled under its claim. No
+    // attempt is consumed — the outage never reached the transport.
+    expect(first).toMatchObject({ claimed: 1, discarded: 0, retried: 1 })
+    expect(calls).toHaveLength(0)
+    const row = await rowState(db, deliveryId)
+    expect.soft(row).toMatchObject({
+      attempts: 0,
+      lastError: "lookup_unavailable",
+      leaseUntil: null,
+      nextAttemptAt: new Date(NOW.getTime() + 30_000),
+      status: "pending",
+    })
+    // The failed read was the first one; the bot never saw the row.
+    expect(seen()).toBe(1)
+
+    // A later batch, with the read healthy, sends it — once.
+    const second = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 30_000),
+    })
+    expect(second.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+  })
+
+  test("a one-off read failure on the final revalidation retries; the next batch sends once", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { db: flaky, seen } = failResolverSelect(db, 2)
+    const { bot, calls } = makeBot()
+
+    const first = await deliver(flaky, bot)
+    // The projection ran; the read in front of the send failed, so the
+    // send never started and the row goes back scheduled, attempt count
+    // intact: a failed read never spends a transport try.
+    expect(first).toMatchObject({ claimed: 1, discarded: 0, retried: 1 })
+    expect(calls).toHaveLength(0)
+    const row = await rowState(db, deliveryId)
+    expect.soft(row).toMatchObject({
+      attempts: 0,
+      lastError: "lookup_unavailable",
+      status: "pending",
+    })
+    // Both required reads happened: the first passed, the second failed.
+    expect(seen()).toBe(2)
+
+    const second = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 30_000),
+    })
+    expect(second.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+  })
+
+  test("a cipher broken between the projection and the send closes as cipher_unavailable", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot, calls } = makeBot()
+
+    await deliver(db, bot, {
+      prepareMessage: async (dbArg, context) => {
+        // The first lookup opened the chat; by the final revalidation the
+        // sealed chat will not open — a cipher failure, not an outage.
+        await dbArg
+          .update(telegramConnection)
+          .set({ chatIdCipher: "v1.zz.zz" })
+          .where(eq(telegramConnection.id, link.connectionId))
+        return project(dbArg, context)
+      },
+    })
+    expect(calls).toHaveLength(0)
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("failed")
+    expect(row?.lastError).toBe("cipher_unavailable")
+    expect(row?.attempts).toBe(0)
+  })
+
+  test.each([
+    ["the first lookup", 1],
+    ["the final revalidation", 2],
+  ] as const)(
+    "a lone read outage at %s does not spend the final transport attempt",
+    async (_label, failOn) => {
+      const db = createMemoryDb()
+      const { link } = await seedWorld(db)
+      const deliveryId = await queue(db, link)
+      // Seven real transport failures leave the row one try from the limit.
+      const dueAt = await burnAttempts(db, deliveryId, 7)
+      expect((await rowState(db, deliveryId))?.attempts).toBe(7)
+
+      const { db: flaky, seen } = failResolverSelect(db, failOn)
+      const { bot, calls } = makeBot()
+      const outage = await deliver(flaky, bot, { now: dueAt })
+      // The outage batch claimed the row under its lease, never reached
+      // the transport, and left it pending with the ladder's capped pause.
+      expect(outage).toMatchObject({ claimed: 1, failed: 0, retried: 1 })
+      expect(calls).toHaveLength(0)
+      let row = await rowState(db, deliveryId)
+      expect.soft(row).toMatchObject({
+        attempts: 7,
+        lastError: "lookup_unavailable",
+        leaseUntil: null,
+        status: "pending",
+      })
+      expect(seen()).toBe(failOn)
+      // Bounded backoff: the wait is the ladder's longest delay, not
+      // forever, and the eighth slot is untouched.
+      expect(row?.nextAttemptAt).toEqual(
+        new Date(dueAt.getTime() + 12 * 3_600_000),
+      )
+
+      // Inside that wait the queue is due nowhere, so nothing starts.
+      const midWait = await deliver(db, bot, {
+        now: new Date(dueAt.getTime() + 3_600_000),
+      })
+      expect(midWait.outcome).toBe("idle")
+
+      // Read recovered: the eighth admission really sends, and the limit
+      // still closes the row on a real eighth transport failure.
+      const { bot: transportFails, calls: sent } = makeBot(() => {
+        throw new TelegramTransportError()
+      })
+      row = (await rowState(db, deliveryId)) ?? row
+      const last = await deliver(db, transportFails, {
+        now: row?.nextAttemptAt as Date,
+      })
+      expect(sent).toHaveLength(1)
+      expect(last).toMatchObject({ failed: 1, retried: 0 })
+      const final = await rowState(db, deliveryId)
+      expect(final).toMatchObject({
+        attempts: 8,
+        lastError: "telegram_unavailable",
+        status: "failed",
+      })
+    },
+  )
+
+  test("the eighth admission sends once when the read recovers", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const dueAt = await burnAttempts(db, deliveryId, 7)
+    const { db: flaky } = failResolverSelect(db, 2)
+    const { bot, calls } = makeBot()
+    await deliver(flaky, bot, { now: dueAt })
+    expect(calls).toHaveLength(0)
+    const paused = await rowState(db, deliveryId)
+    expect(paused?.attempts).toBe(7)
+
+    const { bot: healthy, calls: sent } = makeBot()
+    const recovered = await deliver(db, healthy, {
+      now: paused?.nextAttemptAt as Date,
+    })
+    expect(recovered.succeeded).toBe(1)
+    expect(sent).toHaveLength(1)
+    const row = await rowState(db, deliveryId)
+    expect(row).toMatchObject({ attempts: 8, status: "succeeded" })
+  })
+
+  test("an empty projection closes the row without a send or an attempt", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot, calls } = makeBot()
+
+    const result = await deliver(db, bot, {
+      prepareMessage: async () => null,
+    })
+    expect(result).toMatchObject({ claimed: 1, discarded: 1 })
+    expect(calls).toHaveLength(0)
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("failed")
+    expect(row?.lastError).toBe("projection_empty")
+    expect(row?.attempts).toBe(0)
+  })
+
+  test("a deterministic input refusal of the text closes the row without an attempt", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot } = makeBot(() => {
+      throw new TelegramInputError("text length")
+    })
+
+    const result = await deliver(db, bot)
+    expect(result).toMatchObject({ discarded: 1, failed: 0 })
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("failed")
+    expect(row?.lastError).toBe("telegram_input")
+    expect(row?.attempts).toBe(0)
+  })
+
+  test("one private chat gets one send per batch across two workspaces", async () => {
+    const db = createMemoryDb()
+    const first = await seedOwner(db, { now: NOW })
+    const linkA = await seedLinked(db, {
+      chatId: CHAT_A,
+      name: "Bruno",
+      workspaceId: first.workspaceId,
+    })
+    const second = await seedOwner(db, {
+      email: "two@cinzel.local",
+      name: "Acme Two",
+      now: NOW,
+    })
+    const linkB = await seedLinked(db, {
+      chatId: CHAT_A,
+      name: "Ana",
+      workspaceId: second.workspaceId,
+    })
+    const kept = await queue(db, linkA)
+    const deferred = await queue(db, linkB)
+    const { bot, calls } = makeBot()
+
+    const result = await deliver(db, bot)
+    expect(result).toMatchObject({ deferred: 1, succeeded: 1 })
+    expect(calls).toHaveLength(1)
+    // Which of the two wins the slot is the row id's tie-break; what the
+    // contract says is: one out, the other untouched, not even an attempt.
+    const states = [await rowState(db, kept), await rowState(db, deferred)]
+    expect(states.filter((row) => row?.status === "succeeded")).toHaveLength(1)
+    for (const row of states) {
+      if (row?.status === "pending") {
+        expect(row.attempts).toBe(0)
+        expect(row.nextAttemptAt).toEqual(NOW)
+        expect(row.leaseUntil).toBeNull()
+      }
+    }
+
+    const next = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 1_000),
+    })
+    expect(next.succeeded).toBe(1)
+    expect(calls).toHaveLength(2)
+    const after = [await rowState(db, kept), await rowState(db, deferred)]
+    expect(after.every((row) => row?.status === "succeeded")).toBe(true)
+  })
+
+  test("two events to the same link share the batch's one chat slot", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    await queue(db, link)
+    await queue(db, link)
+    const { bot, calls } = makeBot()
+
+    const result = await deliver(db, bot)
+    expect(result).toMatchObject({ deferred: 1, succeeded: 1 })
+    expect(calls).toHaveLength(1)
+    const next = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 1_000),
+    })
+    expect(next.succeeded).toBe(1)
+    expect(calls).toHaveLength(2)
+  })
+
+  test("a batch starts at most ten sends and the rest wait for the next one", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db, { now: NOW })
+    const links: Link[] = []
+    for (let index = 0; index < 12; index += 1) {
+      links.push(
+        await seedLinked(db, {
+          chatId: String(2_000_000_000 + index),
+          name: `Member ${index}`,
+          workspaceId: owner.workspaceId,
+        }),
+      )
+    }
+    for (const link of links) await queue(db, link)
+    const { bot, calls } = makeBot()
+
+    const result = await deliver(db, bot)
+    expect(result).toMatchObject({ claimed: 10, succeeded: 10 })
+    expect(calls).toHaveLength(10)
+    const stillPending = await db
+      .select({ id: telegramDelivery.id })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.status, "pending"))
+    expect(stillPending).toHaveLength(2)
+
+    const next = await deliver(db, bot, {
+      now: new Date(NOW.getTime() + 1_000),
+    })
+    expect(next.succeeded).toBe(2)
+    expect(calls).toHaveLength(12)
+  })
+
+  test("the batch deadline stops the rest of the batch without attempts", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const first = await queue(db, link)
+    const second = await queue(db, link)
+    const third = await queue(db, link)
+    let late = false
+    // One send goes out on budget; the answer itself marks the clock over
+    // the deadline, so every later look at it — loop head or the pre-send
+    // re-check — is late.
+    const { bot, calls } = makeBot(() => {
+      late = true
+    })
+    const clock = () => (late ? NOW.getTime() + 30_000 : NOW.getTime())
+
+    const result = await deliver(db, bot, { clock })
+    expect(result).toMatchObject({
+      claimed: 1,
+      deferred: 2,
+      discarded: 0,
+      succeeded: 1,
+    })
+    expect(calls).toHaveLength(1)
+    // Which row got the one slot is the id tie-break; what matters is that
+    // the two left behind are untouched, exactly as due.
+    const states = [
+      await rowState(db, first),
+      await rowState(db, second),
+      await rowState(db, third),
+    ]
+    expect(states.filter((row) => row?.status === "succeeded")).toHaveLength(1)
+    for (const row of states) {
+      if (row?.status === "pending") {
+        expect(row.attempts).toBe(0)
+        expect(row.nextAttemptAt).toEqual(NOW)
+        expect(row.leaseUntil).toBeNull()
+      }
+    }
+  })
+
+  test("a second instance inside the batch finds it busy and never double-sends", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    await queue(db, link)
+    const { bot, calls } = makeBot()
+    let interleaved = false
+    let concurrent: Awaited<ReturnType<typeof deliver>> | undefined
+
+    const result = await deliver(db, bot, {
+      prepareMessage: async (dbArg, context) => {
+        if (!interleaved) {
+          interleaved = true
+          concurrent = await deliver(dbArg, bot)
+        }
+        return project(dbArg, context)
+      },
+    })
+
+    expect(concurrent?.outcome).toBe("busy")
+    expect(result.outcome).toBe("ran")
+    expect(calls).toHaveLength(1)
+  })
+
+  test("an expired gate lease is taken over; a live one is not", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot } = makeBot()
+    await db.insert(telegramDeliveryGate).values({
+      botId: BOT_ID,
+      leaseOwner: "ghost",
+      leaseUntil: new Date(NOW.getTime() + 60_000),
+      nextBatchAt: new Date(0),
+    })
+
+    const held = await deliver(db, bot)
+    expect(held.outcome).toBe("busy")
+    expect((await rowState(db, deliveryId))?.status).toBe("pending")
+
+    await db
+      .update(telegramDeliveryGate)
+      .set({ leaseUntil: new Date(NOW.getTime() - 1_000) })
+      .where(eq(telegramDeliveryGate.botId, BOT_ID))
+    const resumed = await deliver(db, bot)
+    expect(resumed.succeeded).toBe(1)
+    const gate = await gateState(db)
+    expect(gate?.leaseOwner).toBeNull()
+  })
+
+  test("a batch whose gate lease was stolen leaves the new owner alone", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot, calls } = makeBot(async () => {
+      // Another instance's batch took the gate over while this one sent.
+      await db
+        .update(telegramDeliveryGate)
+        .set({
+          leaseOwner: "thief",
+          leaseUntil: new Date(NOW.getTime() + 60_000),
+          nextBatchAt: new Date(NOW.getTime() + 45_000),
+        })
+        .where(eq(telegramDeliveryGate.botId, BOT_ID))
+    })
+
+    const result = await deliver(db, bot)
+    // The send itself settled: the row lease is per row, not per gate.
+    expect(result.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+    expect((await rowState(db, deliveryId))?.status).toBe("succeeded")
+    const gate = await gateState(db)
+    expect(gate?.leaseOwner).toBe("thief")
+    expect(gate?.nextBatchAt).toEqual(new Date(NOW.getTime() + 45_000))
+  })
+
+  test("a 429 from a stolen gate does not move the new owner's pause", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const { bot } = makeBot(async () => {
+      await db
+        .update(telegramDeliveryGate)
+        .set({
+          leaseOwner: "thief",
+          leaseUntil: new Date(NOW.getTime() + 60_000),
+          nextBatchAt: new Date(NOW.getTime() + 5_000),
+        })
+        .where(eq(telegramDeliveryGate.botId, BOT_ID))
+      throw new TelegramRetryableError("limited", 30)
+    })
+
+    const result = await deliver(db, bot)
+    expect(result.retried).toBe(1)
+    const row = await rowState(db, deliveryId)
+    expect(row?.nextAttemptAt).toEqual(new Date(NOW.getTime() + 30_000))
+    expect(row?.lastError).toBe("telegram_limited")
+    // The row waits the 30 s, but the gate keeps the thief's 5 s.
+    const gate = await gateState(db)
+    expect(gate?.nextBatchAt).toEqual(new Date(NOW.getTime() + 5_000))
+  })
+
+  test("a failed gate deferral write still holds the 429 floor for the next instance", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cin76-gate-floor-"))
+    const file = join(dir, "deliver.db")
+    try {
+      const writer = createFileDb(file)
+      const reader = createFileDb(file, { skipMigrations: true })
+      try {
+        const { link } = await seedWorld(writer.db)
+        const alternate = await seedLinked(writer.db, {
+          chatId: CHAT_B,
+          name: "Other receiver",
+          workspaceId: link.workspaceId,
+        })
+        const first = await queue(writer.db, link, {
+          nextAttemptAt: new Date(NOW.getTime() - 1),
+        })
+        await queue(writer.db, alternate)
+        // The deferral write after the 429 fails once; everything else,
+        // including the release write, runs on the real database.
+        const flaky = failGateFloorWrites(writer.db, 1)
+        const { bot, calls } = makeBot(() => {
+          throw new TelegramRetryableError("limited", 90)
+        })
+
+        const result = await deliver(flaky, bot)
+        // The attempt keeps its own classification and floor: a failed
+        // gate write is not a worker_error and not the 30 s ladder.
+        expect(result).toMatchObject({ failed: 0, retried: 1 })
+        const row = await rowState(writer.db, first)
+        expect.soft(row).toMatchObject({
+          attempts: 1,
+          lastError: "telegram_limited",
+          status: "pending",
+        })
+        expect(row?.nextAttemptAt).toEqual(new Date(NOW.getTime() + 90_000))
+        // The release (a healthy write, under this batch's own lease)
+        // re-applied the received floor: the gate pauses 90 s, not the
+        // 1 s cooldown the failed deferral alone would leave.
+        const gate = await gateState(reader.db)
+        expect.soft(gate?.leaseOwner).toBeNull()
+        expect(gate?.nextBatchAt).toEqual(new Date(NOW.getTime() + 90_000))
+
+        // The second consumer, on its own handle, cannot slip in during
+        // the pause the deferral write failed to record.
+        calls.splice(0, calls.length)
+        const tooSoon = await deliver(reader.db, bot, {
+          now: new Date(NOW.getTime() + 1_000),
+        })
+        expect(tooSoon.outcome).toBe("busy")
+        expect(calls).toHaveLength(0)
+
+        // Past the floor the queue resumes and writes normally.
+        const resumed = await deliver(reader.db, makeBot().bot, {
+          now: new Date(NOW.getTime() + 90_000),
+        })
+        expect(resumed.succeeded).toBe(2)
+      } finally {
+        writer.close()
+        reader.close()
+      }
+    } finally {
+      rmSync(dir, { force: true, recursive: true })
+    }
+  })
+
+  test("when both gate writes are down the row still keeps its floor and code", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    // Deferral and release both reject; the row write is healthy.
+    const flaky = failGateFloorWrites(db, 2)
+    const { bot } = makeBot(() => {
+      throw new TelegramRetryableError("limited", 90)
+    })
+
+    const result = await deliver(flaky, bot)
+    expect(result.retried).toBe(1)
+    const row = await rowState(db, deliveryId)
+    expect.soft(row).toMatchObject({
+      attempts: 1,
+      lastError: "telegram_limited",
+      status: "pending",
+    })
+    expect(row?.nextAttemptAt).toEqual(new Date(NOW.getTime() + 90_000))
+    // Known limit of the double outage: the gate only shows the dead
+    // batch's lease, so another instance is held out until the lease
+    // expires, not by a recorded pause.
+    const gate = await gateState(db)
+    expect(gate?.leaseUntil).toEqual(new Date(NOW.getTime() + 60_000))
+  })
+
+  test("a send confirmed after the row lease was re-taken does not overwrite the new claim", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const deliveryId = await queue(db, link)
+    const thiefLease = new Date(NOW.getTime() + 120_000)
+    const { bot, calls } = makeBot(async () => {
+      // Another run took the row back after this lease aged out mid-send.
+      await db
+        .update(telegramDelivery)
+        .set({ leaseUntil: thiefLease })
+        .where(eq(telegramDelivery.id, deliveryId))
+    })
+
+    const result = await deliver(db, bot)
+    expect(calls).toHaveLength(1)
+    const row = await rowState(db, deliveryId)
+    expect(row?.status).toBe("pending")
+    expect(row?.attempts).toBe(0)
+    expect(row?.leaseUntil).toEqual(thiefLease)
+    // The aggregate still reports what the adapter answered for this run.
+    expect(result.succeeded).toBe(1)
+  })
+
+  test("a bot id that is not a decimal identity is refused before any write", async () => {
+    const db = createMemoryDb()
+    const { bot } = makeBot()
+    await expect(
+      deliverDueTelegram(db, {
+        appUrl: APP_URL,
+        authSecret,
+        bot,
+        botId: "bot-one",
+        prepareMessage: project,
+      }),
+    ).rejects.toThrow("telegram input rejected")
+    const gate = await gateState(db)
+    expect(gate).toBeUndefined()
+  })
+})
+
+/**
+ * Timing regressions reproduced from snapshot `9b83df4`: a 429 stops the
+ * batch and the durable floor counts from the response, the cooldown counts
+ * from the last attempt, and a projection that runs past the batch budget
+ * cannot start a send.
+ */
+describe("integration delivery timing", () => {
+  test("a delayed 429 pauses the rest of the batch and preserves the full pause", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const alternate = await seedLinked(db, {
+      chatId: CHAT_B,
+      name: "Other receiver",
+      workspaceId: link.workspaceId,
+    })
+    const first = await queue(db, link, {
+      nextAttemptAt: new Date(NOW.getTime() - 1),
+    })
+    const second = await queue(db, alternate)
+    let elapsed = 0
+    const { bot, calls } = makeBot((_chat, index) => {
+      if (index === 0) {
+        elapsed = 5_000
+        throw new TelegramRetryableError("limited", 90)
+      }
+    })
+    await deliver(db, bot, { clock: () => elapsed })
+    // The batch stops at the 429: the other chat never gets a send and
+    // waits, untouched, exactly as due.
+    expect.soft(calls).toHaveLength(1)
+    // 90 s counted from the late response, not from the batch start.
+    expect
+      .soft((await gateState(db))?.nextBatchAt)
+      .toEqual(new Date(NOW.getTime() + 95_000))
+    expect
+      .soft((await rowState(db, first))?.nextAttemptAt)
+      .toEqual(new Date(NOW.getTime() + 95_000))
+    expect.soft(await rowState(db, second)).toMatchObject({
+      attempts: 0,
+      status: "pending",
+    })
+  })
+
+  test("cooldown survives a delayed projection before the last send", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    await queue(db, link)
+    let elapsed = 0
+    const { bot } = makeBot()
+    await deliver(db, bot, {
+      clock: () => elapsed,
+      prepareMessage: async (db, context) => {
+        elapsed = 4_000
+        return project(db, context)
+      },
+    })
+    // The second of cooldown counts from the attempt, which started four
+    // seconds into the batch — not from the batch start.
+    expect((await gateState(db))?.nextBatchAt).toEqual(
+      new Date(NOW.getTime() + 5_000),
+    )
+  })
+
+  test("a projection ending after the batch deadline cannot start a send", async () => {
+    const db = createMemoryDb()
+    const { link } = await seedWorld(db)
+    const delivery = await queue(db, link)
+    let elapsed = 0
+    const { bot, calls } = makeBot()
+    await deliver(db, bot, {
+      clock: () => elapsed,
+      prepareMessage: async (db, context) => {
+        elapsed = 31_000
+        return project(db, context)
+      },
+    })
+    // Past the budget the row goes back exactly as found: pending, its own
+    // claim released, no attempt consumed by the late projection.
+    expect.soft(calls).toHaveLength(0)
+    expect.soft(await rowState(db, delivery)).toMatchObject({
+      attempts: 0,
+      leaseUntil: null,
+      status: "pending",
+    })
+  })
+})

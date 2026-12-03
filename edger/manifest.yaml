@@ -68,6 +68,19 @@ cron:
   - schedule: "@every 1h"
     path: /_internal/pending-decisions/scan
     method: POST
+  # CIN-76: the Telegram tick confirms pending /start links and drains the
+  # delivery queue. The EdgeR request has a default external timeout of 30 s.
+  # Within the tick, admitting a new send stops at 24 s, reserving 4 s for
+  # the last Bot API call and 2 s for persistence and the response. Database
+  # operations use the provider's own timing. The 60 s row and gate leases
+  # serialize overlapping runs. Unconfigured instances answer
+  # `off` without a query. Telegram leaves through a direct connection to the
+  # Bot API origin, bounded by the adapter's 4 s deadline: the installer
+  # grants api.telegram.org:443 in the deployed allowNet when the bot is set.
+  # The egress guard below covers webhook destinations, not this route.
+  - schedule: "@every 15s"
+    path: /_internal/telegram/tick
+    method: POST
 # DJA-612: webhook deliveries leave through the EdgeR egress guard, which
 # refuses private, cluster and metadata destinations and revalidates every
 # redirect hop (up to five). The app fails closed without the guard, so
