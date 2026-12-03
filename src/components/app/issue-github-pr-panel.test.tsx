@@ -1112,6 +1112,37 @@ test("integração desligada com o formulário aberto retira a confirmação e o
   )
 }, 30_000)
 
+test("o painel religa pelo loader depois de remover um vínculo com a integração desligada", async () => {
+  await withPanel(
+    {
+      enabled: false,
+      intervalMs: 60_000,
+      projection: { availability: "unavailable", linkId: "link-1" },
+    },
+    async (page) => {
+      await page.getByTestId("github-pr-remove").click()
+      await expect
+        .poll(() => page.evaluate(() => window.__unlinkArgs.slice()))
+        .toEqual(["link-1"])
+      await page.evaluate(() => window.__unlinkDefs[0].resolve(null))
+      await expect
+        .poll(() => page.getByTestId("github-pr-panel").count())
+        .toBe(0)
+      expect(await readCount(page, "panel")).toBe(0)
+
+      await page.evaluate(() =>
+        window.__mountPanel({ enabled: true, projection: null }),
+      )
+      await expect.poll(() => readCount(page, "panel")).toBe(1)
+      await page.evaluate(() =>
+        window.__readDefs[0].resolve({ enabled: true, link: null }),
+      )
+      await page.getByTestId("github-pr-form").waitFor()
+      expect(await page.getByTestId("github-pr-rows").count()).toBe(0)
+    },
+  )
+}, 30_000)
+
 test("vínculo indisponível aceita URL colada e confirma sem remoção prévia", async () => {
   // Mutation captured: gating the form on `projection === null` only (F5's
   // defect) leaves no button to open it over an unavailable link; sending

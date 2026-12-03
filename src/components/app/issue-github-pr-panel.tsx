@@ -203,10 +203,11 @@ export function IssueGithubPrPanel(
 
   const runRead = useCallback(async () => {
     const current = viewRef.current
-    // Reloading runs only while the card has configuration or a link, never
-    // over an in-flight read, and never while a write is in flight.
+    // A held loader also needs a fresh read when removal left the disabled
+    // card empty. That read lets a re-enabled integration reappear.
     if (reading.current || mutating.current) return
-    if (!current.enabled && current.projection === null) return
+    if (!current.enabled && current.projection === null && !heldLoader.current)
+      return
     reading.current = true
     const ticket = seq.current
     try {
