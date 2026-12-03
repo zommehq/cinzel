@@ -197,16 +197,42 @@ test("the Telegram tick runs every 15 s as a POST on the internal route", () => 
   )
 })
 
+// CIN-139 (mutation captured before the stanza existed: with no GitHub entry
+// in the template this assertion was red, and removing or re-routing the
+// stanza later fails it the same way). The tuple itself, like the Telegram
+// pin above: the refresh cadence is the same 15 s the Node scheduler pins in
+// `src/server/github-pr-cron.test.ts`, so the schedule, the method or the
+// route edited on one side alone must fail here. The cron route stays one
+// entry per path: every window calls the same tick. Declaring the cron
+// grants no egress — the vault pair and api.github.com:443 follow the
+// public App id in `edger:install`, and the unconfigured handler answers
+// `off` without opening the database or the network (the wrapper's own
+// suite proves that part).
+test("the GitHub PR tick runs every 15 s as a POST on the internal route", () => {
+  const worker = read("edger/manifest.yaml")
+  expect(worker).toContain(
+    '  - schedule: "@every 15s"\n    path: /_internal/github-pr/tick\n    method: POST',
+  )
+  const stanza =
+    /^ {2}- schedule: "@every 15s"\n {4}path: \/_internal\/github-pr\/tick\n {4}method: POST\n/gm
+  expect(worker.match(stanza) ?? []).toHaveLength(1)
+})
+
 // CIN-139: the canonical template ships GitHub off. The public App id is the
 // only configuration signal and reaches `env:` through the installer; the
-// private key and the bindings join `secrets:` only when the id is set. The
-// template therefore declares no GITHUB_APP_* key, no vault name and no
-// api.github.com grant — a template edit that pre-grants any of them ships
-// the egress even on installs without a GitHub App.
+// private key and the bindings join `secrets:` only when the id is set, and
+// the api.github.com grant follows the same condition. The tick stanza is
+// declared (it answers `off` unconfigured), so the rule is checked on the
+// declaration lines, not on prose: a template edit that pre-declares any of
+// them ships the egress or the vault material even on installs without a
+// GitHub App.
 test("the worker manifest ships GitHub off: no id, no vault name, no grant", () => {
   const worker = read("edger/manifest.yaml")
-  expect(worker).not.toContain("GITHUB_APP")
-  expect(worker).not.toContain("api.github.com")
+  // `env:` keys, `secrets:` entries and `allowNet:` items only — comments
+  // may name the settings (the tick stanza does).
+  expect(worker).not.toMatch(/^ {2}GITHUB_APP_[A-Z_]+:/m)
+  expect(worker).not.toMatch(/^ {2}- GITHUB_APP_[A-Z_]+[ \t]*$/m)
+  expect(worker).not.toMatch(/^ {2}- ["']?api\.github\.com:443/m)
 })
 
 // Mutation captured: the versioned allowNet carries the maintainers' own database

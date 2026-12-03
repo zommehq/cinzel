@@ -310,6 +310,27 @@ O stream SSE manda `: ping` a cada 10 s, abaixo do `timeout` por frame do
 EdgeR (30 s por padrão, campo `timeout:` do manifesto). Cada run tem prazo
 de 120 s.
 
+### GitHub App (opcional)
+
+A integração de PRs lê três variáveis. `GITHUB_APP_ID` é pública e é o único
+sinal de configuração: preenchida no ambiente do `edger:install` (decimal
+positivo, sem zeros à esquerda), entra no manifesto como `env` e faz o
+instalador conceder a saída única para a API do GitHub e declarar no bloco
+`secrets` o par `GITHUB_APP_PRIVATE_KEY` (a chave PKCS#8 de assinatura) e
+`GITHUB_APP_BINDINGS` (o vínculo workspace/instalação/repositórios, que pode
+nomear repositórios privados). Os dois valores ficam só no cofre do EdgeR: o
+instalador nunca os lê, e um manifesto que os traga em `env` é recusado sem
+ecoar o valor. Sem o ID, nada disso aparece no pacote e o worker não
+configura a integração.
+
+O cron do manifesto chama `POST /_internal/github-pr/tick` a cada 15 s, a
+mesma cadência do agendador Node. A estrofe declara a rota, não a saída: sem
+o App configurado o tick responde `off` sem abrir banco nem rede, e a
+concessão do destino e do par no cofre continua dependendo só do ID público
+— instalar sem GitHub preserva os demais destinos e cron. Fora do bundle
+EdgeR a rota responde 404 como caminho ausente, mesmo com header interno
+forjado.
+
 ## Backup e restore do banco
 
 ### O que roda
