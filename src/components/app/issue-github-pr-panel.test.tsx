@@ -244,9 +244,11 @@ declare global {
       reject: (error: unknown) => void
       resolve: (value: unknown) => void
     }>
-    __readsFor: (
-      issue: string,
-    ) => Array<{ issue: string; resolve: (v: unknown) => void }>
+    __readsFor: (issue: string) => Array<{
+      issue: string
+      reject: (error: unknown) => void
+      resolve: (value: unknown) => void
+    }>
     __staleRead: {
       reject: (error: unknown) => void
       resolve: (value: unknown) => void
@@ -993,6 +995,11 @@ test("indisponível recebido durante um POST falho é aplicado quando a escrita 
         .poll(() => page.getByTestId("github-pr-rows").count())
         .toBe(0)
       await expectVisibleText(page, "Outra alteração venceu; tente de novo")
+      // The isolated failure (no earlier success pending) applies the held
+      // snapshot and keeps the draft with it.
+      await expect(
+        page.getByTestId("github-pr-url").inputValue(),
+      ).resolves.toBe("https://github.com/zommehq/cinzel/pull/42")
     },
   )
 }, 30_000)
@@ -1053,6 +1060,439 @@ test("projeção nova depois de sucesso e falha é arbitrada por leitura imediat
     },
   )
 }, 30_000)
+
+// ─────────────────────────────────────────────────────────────────────
+// Review CIN-139 (candidate 25f2e2d): the three component-level races.
+// F1 keeps a queued re-enablement alive across an arbitration read that
+// started before the publish; F2 keeps a pre-write snapshot from being
+// applied by a later write's failure while a confirmed write is still in
+// arbitration; F3 drops queued reads when the card switches issue.
+// ─────────────────────────────────────────────────────────────────────
+
+async function submitReviewPost(
+  page: Page,
+  url: string,
+  options: { expectedPosts: number; relink?: boolean },
+): Promise<void> {
+  if (options.relink === true) {
+    await page.getByTestId("github-pr-relink").click()
+  }
+  await page
+    .getByTestId("github-pr-form")
+    .getByTestId("github-pr-url")
+    .fill(url)
+  await page.getByTestId("github-pr-confirm").click()
+  await expect
+    .poll(() => page.evaluate(() => window.__linkArgs.length))
+    .toBe(options.expectedPosts)
+}
+
+test("reativação publicada durante a leitura de arbitragem desligada não fica presa", async () => {
+  // Review F1: the removal echo (integration off) starts an arbitration
+  // read; the re-enablement lands while that read is in flight. The old
+  // disabled answer can neither clear the queued demand nor outrank the
+  // publish it started before: a newer read must run and apply.
+  await withPanel(
+    {
+      enabled: false,
+      intervalMs: 60_000,
+      key: "issue-off",
+      projection: { availability: "unavailable", linkId: "link-1" },
+    },
+    async (page) => {
+      await page.getByTestId("github-pr-remove").click()
+      await expect
+        .poll(() => page.evaluate(() => window.__unlinkArgs))
+        .toEqual(["link-1"])
+      await page.evaluate(() => window.__unlinkDefs[0].resolve(null))
+      await page.getByTestId("github-pr-panel").waitFor({ state: "hidden" })
+      // Empty, disabled, nothing waiting: the card stays at rest.
+      expect(await readCount(page, "issue-off")).toBe(0)
+      await page.evaluate(() =>
+        window.__mountPanel({
+          enabled: false,
+          key: "issue-off",
+          projection: null,
+        }),
+      )
+      await expect.poll(() => readCount(page, "issue-off")).toBe(1)
+      await page.evaluate(() =>
+        window.__mountPanel({ key: "issue-off", projection: null }),
+      )
+      await page.waitForTimeout(160)
+      expect(await readCount(page, "issue-off")).toBe(1)
+      await page.evaluate(() => {
+        window
+          .__readsFor("issue-off")[0]
+          .resolve({ enabled: false, link: null })
+      })
+      await expect.poll(() => readCount(page, "issue-off")).toBe(2)
+      expect(await page.getByTestId("github-pr-form").count()).toBe(0)
+      await page.evaluate(() => {
+        window.__readsFor("issue-off")[1].resolve({ enabled: true, link: null })
+      })
+      await page.getByTestId("github-pr-form").waitFor()
+      expect(await readCount(page, "issue-off")).toBe(2)
+    },
+  )
+}, 30_000)
+
+test("falha na leitura de arbitragem conserva a recuperação da reativação", async () => {
+  // Review F1 (transient failure): when the first arbitration read fails
+  // instead of answering the stale disabled state, the queued demand still
+  // gets its newer read — recovery does not wait for an echo or a tick.
+  await withPanel(
+    {
+      enabled: false,
+      intervalMs: 60_000,
+      key: "issue-off",
+      projection: { availability: "unavailable", linkId: "link-1" },
+    },
+    async (page) => {
+      await page.getByTestId("github-pr-remove").click()
+      await expect
+        .poll(() => page.evaluate(() => window.__unlinkArgs))
+        .toEqual(["link-1"])
+      await page.evaluate(() => window.__unlinkDefs[0].resolve(null))
+      await page.getByTestId("github-pr-panel").waitFor({ state: "hidden" })
+      await page.evaluate(() =>
+        window.__mountPanel({
+          enabled: false,
+          key: "issue-off",
+          projection: null,
+        }),
+      )
+      await expect.poll(() => readCount(page, "issue-off")).toBe(1)
+      await page.evaluate(() =>
+        window.__mountPanel({ key: "issue-off", projection: null }),
+      )
+      await page.waitForTimeout(160)
+      await page.evaluate(() => {
+        window.__readsFor("issue-off")[0].reject(new Error("read failed"))
+      })
+      await expect.poll(() => readCount(page, "issue-off")).toBe(2)
+      await page.evaluate(() => {
+        window.__readsFor("issue-off")[1].resolve({ enabled: true, link: null })
+      })
+      await page.getByTestId("github-pr-form").waitFor()
+    },
+  )
+}, 30_000)
+
+test("controle: a leitura desligada que termina antes da reativação é seguida de adoção direta", async () => {
+  // Review F1 control (reverse order): the arbitration read settles while
+  // the card is still off, so its answer closes the window and the later
+  // re-enablement is adopted without a second read.
+  await withPanel(
+    {
+      enabled: false,
+      intervalMs: 60_000,
+      key: "issue-off",
+      projection: { availability: "unavailable", linkId: "link-1" },
+    },
+    async (page) => {
+      await page.getByTestId("github-pr-remove").click()
+      await page.evaluate(() => window.__unlinkDefs[0].resolve(null))
+      await page.getByTestId("github-pr-panel").waitFor({ state: "hidden" })
+      await page.evaluate(() =>
+        window.__mountPanel({
+          enabled: false,
+          key: "issue-off",
+          projection: null,
+        }),
+      )
+      await expect.poll(() => readCount(page, "issue-off")).toBe(1)
+      await page.evaluate(() => {
+        window
+          .__readsFor("issue-off")[0]
+          .resolve({ enabled: false, link: null })
+      })
+      await page.waitForTimeout(200)
+      expect(await readCount(page, "issue-off")).toBe(1)
+      await page.evaluate(() =>
+        window.__mountPanel({ key: "issue-off", projection: null }),
+      )
+      await page.getByTestId("github-pr-form").waitFor()
+      expect(await readCount(page, "issue-off")).toBe(1)
+    },
+  )
+}, 30_000)
+
+test("falha na segunda escrita não restaura o snapshot retido durante a primeira", async () => {
+  // Review F2, snapshot delivered during the first POST: the first write
+  // confirms the replacement; the second POST fails before the ordering
+  // read settles. The face held from before the first write must not
+  // return to the screen while a re-read is pending; the authoritative
+  // read then keeps the confirmed projection.
+  const original = "https://github.com/zommehq/cinzel/pull/42"
+  const replacement = "https://github.com/zommehq/cinzel/pull/7"
+  await withPanel(
+    { intervalMs: 60_000, projection: mountLink() },
+    async (page) => {
+      await submitReviewPost(page, replacement, {
+        expectedPosts: 1,
+        relink: true,
+      })
+      await page.evaluate(() =>
+        window.__mountPanel({
+          projection: window.__linkFixture({ quality: "stale" }),
+        }),
+      )
+      expect(await readCount(page, "panel")).toBe(0)
+      await page.evaluate((canonicalUrl) => {
+        window.__linkDefs[0].resolve(
+          window.__linkFixture({
+            canonicalUrl,
+            id: "replacement",
+            prNumber: 7,
+            quality: "fresh",
+          }),
+        )
+      }, replacement)
+      await expectVisibleText(page, replacement)
+      await expect.poll(() => readCount(page, "panel")).toBe(1)
+      await submitReviewPost(page, "https://github.com/zommehq/cinzel/pull/9", {
+        expectedPosts: 2,
+        relink: true,
+      })
+      await page.evaluate(() => {
+        window.__linkDefs[1].reject(new Error("errors.githubPr.notFound"))
+      })
+      await page.getByTestId("github-pr-error").waitFor()
+      // The pre-write face stays out while the ordering read is pending,
+      // and the refused second write keeps its draft.
+      expect(await page.getByRole("link", { name: original }).count()).toBe(0)
+      await expect(
+        page
+          .getByTestId("github-pr-form")
+          .getByTestId("github-pr-url")
+          .inputValue(),
+      ).resolves.toBe("https://github.com/zommehq/cinzel/pull/9")
+      await page.evaluate((canonicalUrl) => {
+        window.__readsFor("panel")[0].resolve({
+          enabled: true,
+          link: window.__linkFixture({
+            canonicalUrl,
+            id: "replacement",
+            prNumber: 7,
+            quality: "fresh",
+          }),
+        })
+      }, replacement)
+      await expectVisibleText(page, replacement)
+      // The failure's queued demand re-reads for order; both answers agree.
+      await expect.poll(() => readCount(page, "panel")).toBe(2)
+      await page.evaluate((canonicalUrl) => {
+        window.__readsFor("panel")[1].resolve({
+          enabled: true,
+          link: window.__linkFixture({
+            canonicalUrl,
+            id: "replacement",
+            prNumber: 7,
+            quality: "fresh",
+          }),
+        })
+      }, replacement)
+      await expectVisibleText(page, replacement)
+      expect(await page.getByRole("link", { name: original }).count()).toBe(0)
+    },
+  )
+}, 30_000)
+
+test("snapshot publicado durante a segunda escrita recusada não restaura o vínculo anterior", async () => {
+  // Review F2, snapshot delivered during the second POST: the same rule
+  // with the retained face handed over while the failing write is in
+  // flight. The control of a single refused write (no earlier success) is
+  // the test "indisponível recebido durante um POST falho é aplicado
+  // quando a escrita falha", which still applies the held snapshot.
+  const original = "https://github.com/zommehq/cinzel/pull/42"
+  const replacement = "https://github.com/zommehq/cinzel/pull/7"
+  await withPanel(
+    { intervalMs: 60_000, projection: mountLink({ quality: "stale" }) },
+    async (page) => {
+      await submitReviewPost(page, replacement, {
+        expectedPosts: 1,
+        relink: true,
+      })
+      await page.evaluate((canonicalUrl) => {
+        window.__linkDefs[0].resolve(
+          window.__linkFixture({
+            canonicalUrl,
+            id: "replacement",
+            prNumber: 7,
+            quality: "fresh",
+          }),
+        )
+      }, replacement)
+      await expectVisibleText(page, replacement)
+      await submitReviewPost(page, "https://github.com/zommehq/cinzel/pull/9", {
+        expectedPosts: 2,
+        relink: true,
+      })
+      await page.evaluate(() =>
+        window.__mountPanel({
+          projection: window.__linkFixture({ quality: "stale" }),
+        }),
+      )
+      // Let the held snapshot land while the second POST is still in
+      // flight: the failure below must find it retained, not yet applied.
+      await page.waitForTimeout(160)
+      await page.evaluate(() => {
+        window.__linkDefs[1].reject(new Error("errors.githubPr.notFound"))
+      })
+      await page.getByTestId("github-pr-error").waitFor()
+      expect(await page.getByRole("link", { name: original }).count()).toBe(0)
+      await expect.poll(() => readCount(page, "panel")).toBe(1)
+      await page.evaluate((canonicalUrl) => {
+        window.__readsFor("panel")[0].resolve({
+          enabled: true,
+          link: window.__linkFixture({
+            canonicalUrl,
+            id: "replacement",
+            prNumber: 7,
+            quality: "fresh",
+          }),
+        })
+      }, replacement)
+      await expectVisibleText(page, replacement)
+      expect(await page.getByRole("link", { name: original }).count()).toBe(0)
+    },
+  )
+}, 30_000)
+
+test("a troca de issue descarta a releitura de arbitragem com GET pendente", async () => {
+  // Review F3: a snapshot queued an arbitration read on issue A; a second
+  // snapshot queued a re-read behind it. Navigating to B drops the queue:
+  // the in-flight answer for A must not launch a further GET for A, and
+  // the proof is the per-issue call counter, not the visible projection.
+  await withPanel(
+    { intervalMs: 60_000, key: "issue-A", projection: null },
+    async (page) => {
+      await submitReviewPost(
+        page,
+        "https://github.com/zommehq/cinzel/pull/42",
+        {
+          expectedPosts: 1,
+        },
+      )
+      await page.evaluate(() => {
+        window.__linkDefs[0].resolve(window.__linkFixture({ quality: "fresh" }))
+      })
+      await expectVisibleText(page, "https://github.com/zommehq/cinzel/pull/42")
+      await page.evaluate(() =>
+        window.__mountPanel({
+          key: "issue-A",
+          projection: window.__linkFixture({ quality: "stale" }),
+        }),
+      )
+      await expect.poll(() => readCount(page, "issue-A")).toBe(1)
+      await page.evaluate(() =>
+        window.__mountPanel({
+          key: "issue-A",
+          projection: window.__linkFixture({
+            id: "link-a2",
+            quality: "stale",
+          }),
+        }),
+      )
+      await page.evaluate(() =>
+        window.__mountPanel({
+          intervalMs: 100,
+          key: "issue-B",
+          projection: window.__linkFixture({
+            canonicalUrl: "https://github.com/zommehq/cinzel/pull/7",
+            id: "link-b",
+          }),
+        }),
+      )
+      await expectVisibleText(page, "https://github.com/zommehq/cinzel/pull/7")
+      await expect.poll(() => readCount(page, "issue-B")).toBe(1)
+      await page.evaluate(() => {
+        window.__readsFor("issue-A")[0].resolve({
+          enabled: true,
+          link: window.__linkFixture({ id: "link-A", quality: "fresh" }),
+        })
+        window.__readsFor("issue-B")[0].resolve({
+          enabled: true,
+          link: window.__linkFixture({
+            canonicalUrl: "https://github.com/zommehq/cinzel/pull/7",
+            id: "link-b",
+            quality: "fresh",
+          }),
+        })
+      })
+      await expect
+        .poll(() => readCount(page, "issue-B"))
+        .toBeGreaterThanOrEqual(2)
+      expect(await readCount(page, "issue-A")).toBe(1)
+      await expectVisibleText(page, "https://github.com/zommehq/cinzel/pull/7")
+    },
+  )
+}, 30_000)
+
+test.each(["sucesso", "recusa"])(
+  "a troca de issue descarta a fila enfileirada durante um POST em %s",
+  async (answer) => {
+    // Review F3: the loader publishes during the POST (held, re-read
+    // queued); the user navigates before the POST settles. Neither the
+    // success nor the rejection of A's write may start a GET for A after
+    // B took over — the counter proves it.
+    await withPanel(
+      { intervalMs: 60_000, key: "issue-A", projection: null },
+      async (page) => {
+        await page
+          .getByTestId("github-pr-form")
+          .getByTestId("github-pr-url")
+          .fill("https://github.com/zommehq/cinzel/pull/42")
+        await page.getByTestId("github-pr-confirm").click()
+        await expect
+          .poll(() => page.evaluate(() => window.__linkDefs.length))
+          .toBe(1)
+        await page.evaluate(() =>
+          window.__mountPanel({ key: "issue-A", projection: null }),
+        )
+        // The snapshot lands as held while the POST is in flight, and the
+        // re-read demand is queued behind the write.
+        await page.waitForTimeout(160)
+        await page.evaluate(() =>
+          window.__mountPanel({
+            intervalMs: 100,
+            key: "issue-B",
+            projection: window.__linkFixture({
+              canonicalUrl: "https://github.com/zommehq/cinzel/pull/7",
+              id: "link-b",
+            }),
+          }),
+        )
+        await expectVisibleText(
+          page,
+          "https://github.com/zommehq/cinzel/pull/7",
+        )
+        await expect.poll(() => readCount(page, "issue-B")).toBe(1)
+        await page.evaluate((outcome) => {
+          if (outcome === "sucesso") {
+            window.__linkDefs[0].resolve(window.__linkFixture({ id: "link-A" }))
+          } else {
+            window.__linkDefs[0].reject(new Error("errors.common.conflict"))
+          }
+          window.__readsFor("issue-B")[0].resolve({
+            enabled: true,
+            link: window.__linkFixture({
+              canonicalUrl: "https://github.com/zommehq/cinzel/pull/7",
+              id: "link-b",
+              quality: "fresh",
+            }),
+          })
+        }, answer)
+        await expect
+          .poll(() => readCount(page, "issue-B"))
+          .toBeGreaterThanOrEqual(2)
+        expect(await readCount(page, "issue-A")).toBe(0)
+      },
+    )
+  },
+  30_000,
+)
 
 test("integração desligada com o formulário aberto retira a confirmação e o teclado ainda alcança a remoção", async () => {
   // Review F2: opening the form by keyboard and turning the integration

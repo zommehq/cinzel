@@ -132,6 +132,9 @@ export function IssueGithubPrPanel(
     return () => {
       mounted.current = false
       seq.current += 1
+      // A queued re-read dies with the card: the issue the panel switched
+      // away from must not get a further GET after the unmount.
+      reread.current = false
     }
   }, [])
 
@@ -144,22 +147,40 @@ export function IssueGithubPrPanel(
   // updates, so the same id can legally arrive with a different CI state
   // or quality. No age is guessed from the identity: the snapshot is
   // held, never adopted, and the ambiguity is settled by order — a fresh
-  // read requested the moment it can be, whose answer starts after the
-  // write and therefore supersedes the write's race and the snapshot
-  // alike. When a write is rejected it changed nothing on the server, so
-  // the held snapshot is applied as-is (recovery does not wait for the
-  // next interval or for an old write's echo). Outside the window the
-  // snapshot is the freshest word and is adopted — first enablement,
-  // mid-session disablement, either direction of availability — and it
-  // supersedes a read started earlier, so the seq bumps with it.
+  // read requested the moment it can be. Order is measured against the
+  // publish itself: each loader publish bumps `loaderEpoch`, the held
+  // snapshot carries the epoch that created it, and a read captures the
+  // epoch it started at. A response can only close the window (and clear
+  // the demand) when its read started after the publish it is supposed to
+  // arbitrate; an answer begun earlier has no known order against that
+  // snapshot, applies nothing, and leaves the demand for a newer read.
+  // When a write is rejected it changed nothing on the server, so the
+  // held snapshot is applied as-is — unless an earlier confirmed write
+  // still has the window open, in which case the snapshot predates that
+  // confirmation and applying it would restore the face the confirmation
+  // replaced: the presentation stays and a fresh read orders the
+  // snapshot. Outside the window the snapshot is the freshest word and is
+  // adopted — first enablement, mid-session disablement, either direction
+  // of availability — and it supersedes a read started earlier, so the
+  // seq bumps with it. Queued re-reads belong to the mounted card: the
+  // unmount (an issue switch) drops them with the interval, so no GET for
+  // the old issue can start behind the new card.
   const arbitration = useRef(false)
-  const heldLoader = useRef<IssueGithubPrReadState | null>(null)
+  const heldLoader = useRef<{
+    epoch: number
+    state: IssueGithubPrReadState
+  } | null>(null)
+  const loaderEpoch = useRef(0)
   const reread = useRef(false)
   const runReadRef = useRef<() => Promise<void>>(async () => {})
 
   // Identities below are stable (refs only), so the effect and callback
   // lists that name them never widen the reconciliation's trigger set.
   const requestArbitrationRead = useCallback((): void => {
+    // The read belongs to a live card: after an unmount there is no panel
+    // left to present the answer, and the next issue's card must not pay
+    // for the issue that was switched away from.
+    if (!mounted.current) return
     if (reading.current || mutating.current) {
       // The in-flight actor re-runs the read when it finishes.
       reread.current = true
@@ -178,22 +199,28 @@ export function IssueGithubPrPanel(
     // A rejected write changed nothing on the server, so a snapshot held
     // during it is consistent with the row as it stands: apply it now,
     // recovery must not wait for an old write's echo or for the next
-    // interval. If an earlier confirmed write still has the window open,
-    // a fresh read settles that ordering race.
+    // interval. The exception is an earlier confirmed write with the
+    // window still open: the held snapshot predates that confirmation, so
+    // the confirmed presentation stays and only a fresh read may order
+    // the snapshot.
     const held = heldLoader.current
     if (held === null || !mounted.current) return
+    if (arbitration.current) {
+      requestArbitrationRead()
+      return
+    }
     heldLoader.current = null
     seq.current += 1
-    setView(viewFromState(held))
-    if (arbitration.current) requestArbitrationRead()
+    setView(viewFromState(held.state))
   }, [requestArbitrationRead])
 
   const loaderRef = useRef(initialState)
   useEffect(() => {
     if (initialState === loaderRef.current) return
     loaderRef.current = initialState
+    loaderEpoch.current += 1
     if (mutating.current || arbitration.current) {
-      heldLoader.current = initialState
+      heldLoader.current = { epoch: loaderEpoch.current, state: initialState }
       requestArbitrationRead()
       return
     }
@@ -210,15 +237,25 @@ export function IssueGithubPrPanel(
       return
     reading.current = true
     const ticket = seq.current
+    const epoch = loaderEpoch.current
     try {
       const next = await reload()
       if (mounted.current && ticket === seq.current) {
-        // A read started after every write it races: the server's word
-        // now, the arbitration it arbitrated is over, and any snapshot
-        // held behind it lost the race by order, not by identity.
-        arbitration.current = false
-        heldLoader.current = null
-        setView(viewFromState(next))
+        const held = heldLoader.current
+        if (held === null || held.epoch <= epoch) {
+          // A read started after every write and every publish it races:
+          // the server's word now, the arbitration it arbitrated is over,
+          // and the held snapshot lost the race by order, not identity.
+          arbitration.current = false
+          heldLoader.current = null
+          setView(viewFromState(next))
+        } else {
+          // The read started before the publish that created the hold:
+          // the answer has no known order against that snapshot, so it
+          // neither applies nor clears the demand. The publish already
+          // queued the newer read that will arbitrate it.
+          reread.current = true
+        }
       }
     } catch {
       // A failed revalidation is recoverable: the presentation stays as it
