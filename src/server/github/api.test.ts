@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest"
+import { githubPrNumberMax } from "@/lib/github-pr"
 import { createGithubAppAdapter, GithubError } from "./api"
 import type { GithubAppConfig } from "./config"
 
@@ -7,7 +8,10 @@ import type { GithubAppConfig } from "./config"
  * leaves the process. Hostile payloads carry harmless sentinels
  * (`ghs_SECRETTOKENleakme`, `https://leak.example`) so any leak of the
  * upstream token, URL or body into a returned value or an error message is
- * greppable. The clock is injected, so retry instants are exact.
+ * greppable. The clock is injected, so retry instants are exact. Fixtures
+ * carry the full provider shape (`id`, `head_sha`, `sha`, `total_count`,
+ * `statuses`): the adapter validates it and refuses a signal it cannot tie
+ * to the head it just observed.
  */
 
 const APP_ID = "42"
@@ -15,6 +19,7 @@ const WORKSPACE = "0f51a3c2-9a3d-4b1e-8c2f-6d4e0b1a2c3d"
 const WORKSPACE_B = "1f51a3c2-9a3d-4b1e-8c2f-6d4e0b1a2c3d"
 const PR_NUMBER = 12
 const HEAD_SHA = "3c8e1f0a9b7d6e5c4b3a29180f1e2d3c4b5a6978"
+const OTHER_SHA = "ffffffffffffffffffffffffffffffffffffffff"
 const TOKEN_SECRET = "ghs_SECRETTOKENleakme"
 const LEAK = "https://leak.example/x"
 const NOW = 1_764_758_400_000 // 2025-12-03T10:00:00Z
@@ -85,6 +90,9 @@ interface Scenario {
   status?: Response
 }
 
+/** The exact token-exchange body the GitHub contract requires (F4). */
+const SPEC_TOKEN_KEYS = ["checks", "pull_requests", "statuses"]
+
 function scenarioFetch(s: Scenario): {
   calls: Call[]
   fetchImpl: typeof fetch
@@ -106,7 +114,30 @@ function scenarioFetch(s: Scenario): {
     calls.push(call)
     const tokenPath = call.path === TOKEN_PATH || call.path === TOKEN_PATH_B
     if (call.method === "POST" && tokenPath) {
-      return s.token ?? jsonResponse(200, { token: TOKEN_SECRET })
+      if (s.token !== undefined) {
+        return s.token
+      }
+      // The fake refuses a request the real API would refuse: a divergent
+      // permission key or a repository list that is not the single bound id
+      // never earns a token here (F4).
+      const body = JSON.parse(String(init?.body)) as {
+        repository_ids?: unknown
+        permissions?: Record<string, unknown>
+      }
+      const ids = body.repository_ids
+      const permissions = body.permissions
+      const scoped =
+        Array.isArray(ids) &&
+        ids.length === 1 &&
+        (ids[0] === 101 || ids[0] === 202) &&
+        permissions !== undefined &&
+        Object.keys(permissions).sort().join(",") ===
+          SPEC_TOKEN_KEYS.join(",") &&
+        Object.values(permissions).every((value) => value === "read")
+      if (!scoped) {
+        return jsonResponse(422, { message: "divergent token request" })
+      }
+      return jsonResponse(200, { token: TOKEN_SECRET })
     }
     if (
       call.method === "GET" &&
@@ -121,7 +152,7 @@ function scenarioFetch(s: Scenario): {
       )
     }
     if (call.method === "GET" && call.path.endsWith("/status")) {
-      return s.status ?? jsonResponse(200, { state: "success", statuses: [] })
+      return s.status ?? jsonResponse(200, statusEmptyFixture())
     }
     throw new Error(`unrouted ${call.method} ${call.path}`)
   }) as unknown as typeof fetch
@@ -143,7 +174,9 @@ function jsonResponse(
   })
 }
 
-function prFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+function prFixture(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
   return {
     number: PR_NUMBER,
     state: "open",
@@ -159,18 +192,62 @@ function prFixture(overrides: Record<string, unknown> = {}): Record<string, unkn
   }
 }
 
+interface RunsOptions {
+  total?: number
+  idStart?: number
+  headSha?: string
+}
+
 function runsFixture(
   runs: Array<[string, string | null]>,
-  total?: number,
+  options: RunsOptions = {},
 ): unknown {
+  const idStart = options.idStart ?? 1
   return {
-    total_count: total ?? runs.length,
-    check_runs: runs.map(([status, conclusion]) => ({
+    total_count: options.total ?? runs.length,
+    check_runs: runs.map(([status, conclusion], index) => ({
+      id: idStart + index,
+      head_sha: options.headSha ?? HEAD_SHA,
       status,
       conclusion,
       html_url: LEAK,
     })),
   }
+}
+
+/** A combined-status answer carrying `count` real statuses (state summarizes). */
+function statusFixture(
+  state: string,
+  count = 1,
+  sha = HEAD_SHA,
+): Record<string, unknown> {
+  return {
+    state,
+    sha,
+    total_count: count,
+    statuses: Array.from({ length: count }, () => ({ state, url: LEAK })),
+  }
+}
+
+/**
+ * The answer GitHub really sends when no status exists: the summary field
+ * says pending while both containers are zero (F2 observation).
+ */
+function statusEmptyFixture(sha = HEAD_SHA): Record<string, unknown> {
+  return { state: "pending", sha, total_count: 0, statuses: [] }
+}
+
+/** A body stream that never ends and whose cancel never resolves (F8). */
+function uncooperativeBody(totalBytes: number): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      const per = 1_048_576
+      for (let sent = 0; sent < totalBytes; sent += per) {
+        controller.enqueue(new Uint8Array(per))
+      }
+    },
+    cancel: () => new Promise<undefined>(() => undefined),
+  })
 }
 
 function inspect(
@@ -234,9 +311,16 @@ describe("pairing and network scope", () => {
       `GET ${STATUS_PATH}`,
     ])
     const tokenCall = transport.calls[0]!
+    // The exact provider contract: one repository id and the three read
+    // permissions under their real REST keys (F4). The fake refuses any
+    // divergence with a 422 before minting a token.
     expect(JSON.parse(String(tokenCall.init.body))).toEqual({
       repository_ids: [101],
-      permissions: { pulls: "read", checks: "read", statuses: "read" },
+      permissions: {
+        pull_requests: "read",
+        checks: "read",
+        statuses: "read",
+      },
     })
     for (const call of transport.calls) {
       const headers = call.init.headers as Record<string, string>
@@ -273,12 +357,57 @@ describe("pairing and network scope", () => {
     expect(transport.calls[0]!.path).toBe(TOKEN_PATH_B)
     expect(JSON.parse(String(transport.calls[0]!.init.body))).toEqual({
       repository_ids: [202],
-      permissions: { pulls: "read", checks: "read", statuses: "read" },
+      permissions: {
+        pull_requests: "read",
+        checks: "read",
+        statuses: "read",
+      },
     })
     expect(transport.calls[1]!.path).toBe(
       `/repos/globex/gadget/pulls/${PR_NUMBER}`,
     )
   })
+
+  it("accepts the base repository name in another case when the id matches (F5)", async () => {
+    const transport = scenarioFetch({
+      pr: jsonResponse(
+        200,
+        prFixture({ base: { repo: { id: 101, full_name: "Acme/Widget" } } }),
+      ),
+    })
+    const result = await inspect(transport)
+    expect(result.baseRepoFullName).toBe("acme/widget")
+    expect(result.checks.state).toBe("succeeded")
+  })
+
+  it("accepts the shared twelve-digit PR number at the bound", async () => {
+    const transport = scenarioFetch({
+      pr: jsonResponse(200, prFixture({ number: githubPrNumberMax })),
+    })
+    const result = await inspect(transport, {
+      pullRequestNumber: githubPrNumberMax,
+    })
+    expect(transport.calls[1]!.path).toBe(
+      `/repos/acme/widget/pulls/${githubPrNumberMax}`,
+    )
+    expect(result.pullRequestNumber).toBe(githubPrNumberMax)
+  })
+
+  it.each([
+    ["zero", 0],
+    ["above the twelve-digit bound", githubPrNumberMax + 1],
+    ["fractional", 1.5],
+  ])(
+    "refuses PR number %s without any network call",
+    async (_label, number) => {
+      const transport = scenarioFetch({})
+      await expectCode(
+        inspect(transport, { pullRequestNumber: number }),
+        "invalid_response",
+      )
+      expect(transport.calls).toHaveLength(0)
+    },
+  )
 })
 
 describe("pull request validation", () => {
@@ -320,6 +449,15 @@ describe("pull request validation", () => {
     }
   })
 
+  it("refuses a 64-hex sha the persistence contract cannot store (F6)", async () => {
+    const sha64 = HEAD_SHA + "0123456789abcdef0123456789abcdef"
+    const transport = scenarioFetch({
+      pr: jsonResponse(200, prFixture({ head: { sha: sha64 } })),
+    })
+    await expectCode(inspect(transport), "invalid_response")
+    expect(transport.calls.map((c) => c.path)).toEqual([TOKEN_PATH, PR_PATH])
+  })
+
   it("treats a missing pull request as refused access", async () => {
     const transport = scenarioFetch({
       pr: jsonResponse(404, { message: LEAK }),
@@ -359,6 +497,27 @@ describe("checks summary", () => {
         status: new Response(null, { status: 204 }),
       }),
     ).resolves.toEqual({ state: "none" })
+  })
+
+  it("reports none when the status answers the observed zero-status shape", async () => {
+    await expect(
+      summary({
+        runs: () => jsonResponse(200, runsFixture([])),
+        status: jsonResponse(200, statusEmptyFixture()),
+      }),
+    ).resolves.toEqual({ state: "none" })
+  })
+
+  it("reads zero statuses beside green runs as green, not pending (F2)", async () => {
+    await expect(
+      summary({ status: jsonResponse(200, statusEmptyFixture()) }),
+    ).resolves.toEqual({ state: "succeeded" })
+  })
+
+  it("keeps a real pending status over green runs (F2 control)", async () => {
+    await expect(
+      summary({ status: jsonResponse(200, statusFixture("pending")) }),
+    ).resolves.toEqual({ state: "pending" })
   })
 
   it("answers unknown, keeping the PR, when both check endpoints answer 404", async () => {
@@ -436,23 +595,15 @@ describe("checks summary", () => {
     await expect(
       summary({
         runs: () => jsonResponse(200, runsFixture([])),
-        status: jsonResponse(200, { state: "failure", statuses: [] }),
+        status: jsonResponse(200, statusFixture("failure")),
       }),
     ).resolves.toEqual({ state: "failed" })
     await expect(
       summary({
         runs: () => jsonResponse(200, runsFixture([])),
-        status: jsonResponse(200, { state: "error", statuses: [] }),
+        status: jsonResponse(200, statusFixture("error")),
       }),
     ).resolves.toEqual({ state: "failed" })
-  })
-
-  it("lets the legacy pending state hold the line against green runs", async () => {
-    await expect(
-      summary({
-        status: jsonResponse(200, { state: "pending", statuses: [] }),
-      }),
-    ).resolves.toEqual({ state: "pending" })
   })
 
   it("never concludes success on an unknown check-run shape", async () => {
@@ -468,18 +619,128 @@ describe("checks summary", () => {
     ).resolves.toEqual({ state: "unknown" })
   })
 
-  it("never concludes success when the status response carries no signal", async () => {
+  it("never concludes success when the status response omits its shape", async () => {
+    // No total_count, no usable state: the answer cannot be trusted.
     await expect(
-      summary({ status: jsonResponse(200, { statuses: [] }) }),
+      summary({ status: jsonResponse(200, { statuses: [], sha: HEAD_SHA }) }),
     ).resolves.toEqual({ state: "unknown" })
+    await expect(
+      summary({
+        status: jsonResponse(200, {
+          state: "success",
+          total_count: 1,
+          statuses: [{ context: "no-state" }],
+        }),
+      }),
+    ).resolves.toEqual({ state: "unknown" })
+  })
+
+  it("refuses a green from a check run tied to another head (F3)", async () => {
+    const transport = scenarioFetch({
+      runs: () =>
+        jsonResponse(
+          200,
+          runsFixture([["completed", "success"]], { headSha: OTHER_SHA }),
+        ),
+    })
+    const result = await inspect(transport)
+    expect(result.checks.state).toBe("unknown")
+    expect(result.headSha).toBe(HEAD_SHA)
+  })
+
+  it("refuses a check run whose head_sha is missing or malformed (F3)", async () => {
+    for (const broken of [
+      { head_sha: OTHER_SHA },
+      { head_sha: "abc" },
+      { head_sha: undefined },
+    ]) {
+      const transport = scenarioFetch({
+        runs: () => {
+          const fixture = runsFixture([["completed", "success"]]) as {
+            total_count: number
+            check_runs: Array<Record<string, unknown>>
+          }
+          const item = fixture.check_runs[0]!
+          delete item.head_sha
+          Object.assign(item, broken)
+          return jsonResponse(200, fixture)
+        },
+      })
+      const result = await inspect(transport)
+      expect(result.checks.state).toBe("unknown")
+    }
+  })
+
+  it("refuses a combined status reported for another sha (F3)", async () => {
+    await expect(
+      summary({
+        runs: () => jsonResponse(200, runsFixture([])),
+        status: jsonResponse(200, statusFixture("failure", 1, OTHER_SHA)),
+      }),
+    ).resolves.toEqual({ state: "unknown" })
+    await expect(
+      summary({
+        runs: () => jsonResponse(200, runsFixture([])),
+        status: jsonResponse(200, { ...statusEmptyFixture(), sha: undefined }),
+      }),
+    ).resolves.toEqual({ state: "unknown" })
+  })
+
+  it("answers unknown when page two is a 204 after results were announced (F3)", async () => {
+    const transport = scenarioFetch({
+      runs: (call) =>
+        new URLSearchParams(call.search).get("page") === "1"
+          ? jsonResponse(
+              200,
+              runsFixture([["completed", "success"]], { total: 2 }),
+            )
+          : new Response(null, { status: 204 }),
+    })
+    const result = await inspect(transport)
+    expect(result.checks.state).toBe("unknown")
+  })
+
+  it("answers unknown on a check run id repeated across pages (F3)", async () => {
+    const transport = scenarioFetch({
+      // Both pages carry the same id: the provider lost its position.
+      runs: () =>
+        jsonResponse(
+          200,
+          runsFixture([["completed", "success"]], { total: 2, idStart: 1 }),
+        ),
+    })
+    const result = await inspect(transport)
+    expect(result.checks.state).toBe("unknown")
+  })
+
+  it("answers unknown when the announced total shrinks below what arrived (F3)", async () => {
+    const transport = scenarioFetch({
+      runs: (call) =>
+        new URLSearchParams(call.search).get("page") === "1"
+          ? jsonResponse(
+              200,
+              runsFixture([["completed", "success"]], { total: 3, idStart: 1 }),
+            )
+          : jsonResponse(
+              200,
+              runsFixture([["completed", "success"]], { total: 1, idStart: 2 }),
+            ),
+    })
+    const result = await inspect(transport)
+    expect(result.checks.state).toBe("unknown")
   })
 
   it("caps pagination and answers unknown at the ceiling", async () => {
     const transport = scenarioFetch({
-      runs: () =>
+      runs: (call) =>
         jsonResponse(200, {
           total_count: 350,
-          check_runs: Array.from({ length: 100 }, () => ({
+          check_runs: Array.from({ length: 100 }, (_unused, index) => ({
+            id:
+              (Number(new URLSearchParams(call.search).get("page")) - 1) * 100 +
+              index +
+              1,
+            head_sha: HEAD_SHA,
             status: "completed",
             conclusion: "success",
             html_url: LEAK,
@@ -496,15 +757,15 @@ describe("checks summary", () => {
 
   it("follows pagination while it stays under the ceiling", async () => {
     const transport = scenarioFetch({
-      runs: (call) => {
-        const page = new URLSearchParams(call.search).get("page")
-        return jsonResponse(
+      runs: (call) =>
+        jsonResponse(
           200,
-          page === "1"
-            ? runsFixture([["completed", "success"]], 2)
-            : runsFixture([["completed", "success"]], 2),
-        )
-      },
+          runsFixture([["completed", "success"]], {
+            total: 2,
+            idStart:
+              new URLSearchParams(call.search).get("page") === "1" ? 1 : 2,
+          }),
+        ),
     })
     const result = await inspect(transport)
     expect(result.checks.state).toBe("succeeded")
@@ -582,6 +843,52 @@ describe("errors and limits", () => {
     await expectCode(inspect(transport), "access_denied")
   })
 
+  it("classifies a 403 with a valid Retry-After as rate limit over quota (F7)", async () => {
+    const error = await expectCode(
+      inspect(
+        scenarioFetch({
+          token: jsonResponse(
+            403,
+            { message: LEAK },
+            { "retry-after": "90", "x-ratelimit-remaining": "50" },
+          ),
+        }),
+      ),
+      "rate_limited",
+    )
+    expect(error.retryAtMs).toBe(NOW + 90_000)
+  })
+
+  it("keeps the rate limit when the error body never arrives (F7, F8)", async () => {
+    const started = Date.now()
+    const error = await expectCode(
+      inspect(
+        scenarioFetch({
+          token: new Response(uncooperativeBody(4_000_000), {
+            status: 429,
+            headers: { "retry-after": "120" },
+          }),
+        }),
+      ),
+      "rate_limited",
+    )
+    expect(error.retryAtMs).toBe(NOW + 120_000)
+    expect(Date.now() - started).toBeLessThan(1_000)
+  })
+
+  it("ends a temporary failure fast even when its body stream is uncooperative (F8)", async () => {
+    const started = Date.now()
+    await expectCode(
+      inspect(
+        scenarioFetch({
+          token: new Response(uncooperativeBody(1_000), { status: 500 }),
+        }),
+      ),
+      "temporary",
+    )
+    expect(Date.now() - started).toBeLessThan(1_000)
+  })
+
   it("maps a redirect answer to a temporary failure", async () => {
     const transport = scenarioFetch({
       token: new Response(null, { status: 302 }),
@@ -607,6 +914,24 @@ describe("errors and limits", () => {
       }),
     })
     await expectCode(inspect(transport), "invalid_response")
+  })
+
+  it("returns within the deadline when the capped body's cancel never resolves (F8)", async () => {
+    const started = Date.now()
+    await expectCode(
+      inspect(
+        scenarioFetch({
+          pr: new Response(uncooperativeBody(3_000_000), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        }),
+        undefined,
+        { deadlineMs: 1_000 },
+      ),
+      "invalid_response",
+    )
+    expect(Date.now() - started).toBeLessThan(1_000)
   })
 
   it("gives up at the deadline even when the transport ignores the signal", async () => {

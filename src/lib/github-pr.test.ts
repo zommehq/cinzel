@@ -1,10 +1,12 @@
 import { describe, expect, test } from "vitest"
 import {
   githubCiStates,
+  githubPrNumberMax,
   githubPrStates,
   githubPrUrlMax,
   isGithubCiState,
   isGithubPrState,
+  normalizeGithubRepoFullName,
   parseGithubPrUrl,
 } from "./github-pr"
 
@@ -129,5 +131,48 @@ describe("state enums", () => {
     expect(isGithubPrState("reopened")).toBe(false)
     expect(isGithubCiState("neutral")).toBe(true)
     expect(isGithubCiState("action_required")).toBe(false)
+  })
+})
+
+describe("normalizeGithubRepoFullName", () => {
+  test.each([
+    ["Zomme/Cinzel", "zomme/cinzel"],
+    ["my-org/Schema.Tools_v2", "my-org/schema.tools_v2"],
+    ["a/.github", "a/.github"],
+    ["ACME/WIDGET.REPO_2", "acme/widget.repo_2"],
+  ])("canonicalizes %s", (input, expected) => {
+    expect(normalizeGithubRepoFullName(input)).toBe(expected)
+  })
+
+  test.each([
+    "",
+    "acme",
+    "a/b/c",
+    "a//b",
+    "a/b c",
+    "./b",
+    "../b",
+    "a/.",
+    "a/..",
+    "a.b/b",
+    "a_b/b",
+    "-a/b",
+    "a-/b",
+    `a/${"r".repeat(101)}`,
+    `${"o".repeat(101)}/b`,
+    "ação/b",
+    "a/%2E",
+  ])("refuses %p", (input) => {
+    expect(normalizeGithubRepoFullName(input)).toBeNull()
+  })
+
+  test("the shared number bound matches the accepted twelve digits", () => {
+    expect(githubPrNumberMax).toBe(999_999_999_999)
+    expect(
+      parseGithubPrUrl(`https://github.com/a/b/pull/${githubPrNumberMax}`),
+    ).toEqual(ref(githubPrNumberMax, "a", "b"))
+    expect(
+      parseGithubPrUrl(`https://github.com/a/b/pull/${githubPrNumberMax + 1}`),
+    ).toBeNull()
   })
 })

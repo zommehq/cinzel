@@ -156,6 +156,50 @@ describe("parseGithubAppConfig", () => {
     expect(parse([bindingEntry({ repositories: {} })])).toBeNull()
   })
 
+  it("normalizes the fullName to its lowercase canonical form (F5)", () => {
+    const config = parse([
+      bindingEntry({
+        repositories: [{ id: 101, fullName: "Acme/Schema.Tools_v2" }],
+      }),
+    ])
+    expect(config?.bindings[0]?.repositories[0]?.fullName).toBe(
+      "acme/schema.tools_v2",
+    )
+  })
+
+  it("refuses two grants of one workspace that differ only by case (F5)", () => {
+    expect(
+      parse([
+        bindingEntry({
+          repositories: [
+            { id: 101, fullName: "acme/widget" },
+            { id: 202, fullName: "Acme/Widget" },
+          ],
+        }),
+      ]),
+    ).toBeNull()
+  })
+
+  it("allows the same repository pair in two workspaces regardless of case", () => {
+    const config = parse([
+      bindingEntry(),
+      bindingEntry({
+        workspaceId: WORKSPACE_B,
+        installationId: 888,
+        repositories: [{ id: 101, fullName: "ACME/WIDGET" }],
+      }),
+    ])
+    expect(config?.bindings[1]?.repositories[0]?.fullName).toBe("acme/widget")
+  })
+
+  it("refuses an owner segment that is not a GitHub login (F5)", () => {
+    for (const fullName of ["a.b/widget", "a_b/widget", "-acme/widget"]) {
+      expect(
+        parse([bindingEntry({ repositories: [{ id: 1, fullName }] })]),
+      ).toBeNull()
+    }
+  })
+
   it("returns null for a fullName that is not a canonical owner/repo pair", () => {
     for (const fullName of [
       "",

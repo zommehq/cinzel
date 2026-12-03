@@ -7,25 +7,31 @@
  * nothing, and its transport and clock are injected.
  *
  * Closed by construction: `api.github.com` is the fixed destination, built
- * only from ids and names the config parser validated (never a URL found in
- * a payload), redirects are refused, every call runs under a deadline with a
- * capped body read, and pagination stops at a ceiling. No token, private
- * key, upstream URL or response prose ever reaches a returned record or an
- * error message: failures carry short codes and, for rate limits, one retry
- * instant.
+ * only from ids and names the config parser canonicalized (never a URL found
+ * in a payload), redirects are refused, every call runs under a deadline,
+ * and pagination stops at a ceiling. Status and headers are classified
+ * before the body is read, so a provider that answers slow or never on the
+ * body cannot erase a confirmed rate limit, and stream cleanup is never
+ * awaited: a transport whose `cancel` hangs still ends the call inside the
+ * deadline. No token, private key, upstream URL or response prose ever
+ * reaches a returned record or an error message: failures carry short codes
+ * and, for rate limits, one retry instant.
  *
- * Summary rule (the stable domain strings): `failure` outranks `pending`
- * and both outrank `success`; `neutral` only speaks when nothing else does.
- * `none` is reserved for two complete endpoint answers that confirm zero
- * check runs and zero statuses together — a joint absence is neither green
- * nor missing information. Any answer this adapter cannot fully trust
- * (unusable body, unknown enum, refused access, a 404 that may hide a
- * private resource or a fork ref, or the pagination ceiling) is `unknown`,
- * never `succeeded`. When the pull request answered and the checks API then
- * fails, the returned record still carries the PR and its fresh head sha
- * beside `unknown` checks.
+ * Summary rule (the stable domain strings): `failed` outranks `pending`
+ * and both outrank `succeeded`; `neutral` only speaks when nothing else
+ * does. `none` is reserved for two complete endpoint answers that confirm
+ * zero check runs and zero statuses together — the combined status saying
+ * `pending` over zero containers is that same zero, not a pending CI. Any
+ * signal this adapter cannot tie to the observed head (missing or foreign
+ * `head_sha`/`sha`, unknown enum, duplicated id, lost or shrinking total,
+ * refused access, a 404 that may hide a private resource or a fork ref, the
+ * pagination ceiling) is `unknown`, never `succeeded`. The head itself must
+ * be the 40-hex lowercase form the persistence CHECK stores. When the pull
+ * request answered and the checks API then fails, the returned record still
+ * carries the PR and its fresh head sha beside `unknown` checks.
  */
 
+import { githubPrNumberMax, normalizeGithubRepoFullName } from "@/lib/github-pr"
 import { signGithubAppJwt } from "./app-auth"
 import {
   findGithubBinding,
@@ -51,11 +57,14 @@ const MAX_CHECK_PAGES = 3
 /** Rate-limit retry: prudent floor when headers are unhelpful, ceiling always. */
 const MIN_RETRY_FLOOR_MS = 60_000
 const MAX_RETRY_WINDOW_MS = 86_400_000
+const MAX_RETRY_AFTER_SECONDS = 86_400
 
-const MAX_PULL_REQUEST_NUMBER = 2 ** 31 - 1
-
-/** GitHub object ids: 40-hex (SHA-1) or 64-hex (SHA-256 repositories). */
-const SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+/**
+ * The only sha the CIN-139 cache can persist: 40 lowercase hex, the exact
+ * shape of the `issue_github_pr` CHECK constraint. A SHA-256 object id is
+ * refused here rather than written and rejected downstream.
+ */
+const SHA_PATTERN = /^[0-9a-f]{40}$/
 
 const RUN_STATUSES = new Set(["queued", "in_progress", "completed"])
 const FAILURE_CONCLUSIONS = new Set([
@@ -169,19 +178,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function base64UrlDecode(segment: string): string {
-  return atob(segment.replace(/-/g, "+").replace(/_/g, "/"))
+function parseRetryAfterSeconds(value: string | null): number | undefined {
+  if (value === null || !/^[0-9]{1,5}$/.test(value)) {
+    return undefined
+  }
+  const seconds = Number(value)
+  return seconds >= 1 && seconds <= MAX_RETRY_AFTER_SECONDS
+    ? seconds
+    : undefined
 }
 
 /** The retry instant of a rate limit, hostile headers unable to bypass the bounds. */
 function retryInstantMs(headers: Headers, nowMs: number): number {
   const candidates = [nowMs + MIN_RETRY_FLOOR_MS]
-  const retryAfter = headers.get("retry-after")
-  if (retryAfter !== null && /^[0-9]{1,5}$/.test(retryAfter)) {
-    const seconds = Number(retryAfter)
-    if (seconds >= 1 && seconds <= 86_400) {
-      candidates.push(nowMs + seconds * 1_000)
-    }
+  const retryAfter = parseRetryAfterSeconds(headers.get("retry-after"))
+  if (retryAfter !== undefined) {
+    candidates.push(nowMs + retryAfter * 1_000)
   }
   const reset = headers.get("x-ratelimit-reset")
   if (reset !== null && /^[0-9]{1,12}$/.test(reset)) {
@@ -216,6 +228,18 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   })
 }
 
+/**
+ * Schedules the stream cleanup without awaiting it (F8): a transport whose
+ * `cancel` never settles must not extend the call, and a cleanup rejection
+ * never adds data to the failure.
+ */
+function discardBody(response: Response): void {
+  const cancelling = response.body?.cancel()
+  if (cancelling !== undefined) {
+    void cancelling.catch(() => undefined)
+  }
+}
+
 /** Reads the body capped, so a hostile stream cannot outrun the deadline's trust. */
 async function readCappedText(
   response: Response,
@@ -238,7 +262,7 @@ async function readCappedText(
     }
     total += value.byteLength
     if (total > RESPONSE_MAX_BYTES) {
-      await reader.cancel().catch(() => undefined)
+      discardBody(response)
       throw new GithubError("invalid_response")
     }
     chunks.push(value)
@@ -253,9 +277,53 @@ async function readCappedText(
 }
 
 /**
- * One authenticated round trip under the shared deadline. A confirmed
- * status is never rewritten by a body that then fails to read or parse: the
- * rate limit keeps its meaning (and its reset header) without a body; a 2xx
+ * Decides the outcome from the confirmed status and headers alone, before
+ * any body byte is read (F7): 429 always limits, a 403 limits when the
+ * primary quota is zero or a valid `Retry-After` is present, and every
+ * other failure answer needs no body at all. Returns `null` only when a
+ * 2xx body must be read and parsed.
+ */
+function classifyAnswer(
+  response: Response,
+  deps: AdapterDeps,
+): GithubError | { absent: true } | null {
+  const { status, headers } = response
+  if (status === 204) {
+    return { absent: true }
+  }
+  if (status === 429) {
+    return new GithubError("rate_limited", retryInstantMs(headers, deps.now()))
+  }
+  if (
+    status === 403 &&
+    (headers.get("x-ratelimit-remaining") === "0" ||
+      parseRetryAfterSeconds(headers.get("retry-after")) !== undefined)
+  ) {
+    return new GithubError("rate_limited", retryInstantMs(headers, deps.now()))
+  }
+  if (status === 401 || status === 403 || status === 404) {
+    // A 404 is treated as refused access: for a private resource or a fork
+    // ref GitHub may answer 404 for data that exists. The caller decides
+    // what the refusal means; a check endpoint folds it into `unknown`.
+    return new GithubError("access_denied")
+  }
+  if (status >= 300 && status < 400) {
+    return new GithubError("temporary")
+  }
+  if (status >= 400 && status < 500) {
+    return new GithubError("invalid_response")
+  }
+  if (status >= 500) {
+    return new GithubError("temporary")
+  }
+  return null
+}
+
+/**
+ * One authenticated round trip under the shared deadline. Status and headers
+ * are classified before the body is read, and an answer they already decide
+ * never waits on the body: the rate limit keeps its meaning and its retry
+ * instant even when the body is late, unreadable or never ends. A 2xx
  * without a usable body is `invalid_response`, never a silent success.
  */
 async function githubRequest(
@@ -278,12 +346,9 @@ async function githubRequest(
   }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), deps.deadlineMs)
-  let status = 0
-  let responseHeaders = new Headers()
-  let bodyText: string | undefined
-  let fetchThrew = false
+  let response: Response
   try {
-    const response = await withAbort(
+    response = await withAbort(
       deps.fetchImpl(`${API_ORIGIN}${options.path}`, {
         method: options.method,
         headers,
@@ -295,70 +360,37 @@ async function githubRequest(
       }),
       controller.signal,
     )
-    status = response.status
-    responseHeaders = response.headers
-    if (response.body !== null) {
-      bodyText = await readCappedText(response, controller.signal).catch(
-        (error: unknown) => {
-          if (
-            error instanceof GithubError &&
-            error.code === "invalid_response"
-          ) {
-            return undefined
-          }
-          throw error
-        },
-      )
-    }
   } catch {
-    fetchThrew = true
+    clearTimeout(timer)
+    controller.abort()
+    throw new GithubError("temporary")
+  }
+  const early = classifyAnswer(response, deps)
+  if (early !== null) {
+    discardBody(response)
+    clearTimeout(timer)
+    controller.abort()
+    if (early instanceof GithubError) {
+      throw early
+    }
+    return { json: undefined, absent: true }
+  }
+  try {
+    const text = await readCappedText(response, controller.signal)
+    let json: unknown
+    try {
+      json = JSON.parse(text)
+    } catch {
+      throw new GithubError("invalid_response")
+    }
+    return { json, absent: false }
+  } catch (error) {
+    discardBody(response)
+    throw error
   } finally {
     clearTimeout(timer)
     controller.abort()
   }
-  if (fetchThrew) {
-    throw new GithubError("temporary")
-  }
-  if (status === 429) {
-    throw new GithubError(
-      "rate_limited",
-      retryInstantMs(responseHeaders, deps.now()),
-    )
-  }
-  if (status === 403 && responseHeaders.get("x-ratelimit-remaining") === "0") {
-    throw new GithubError(
-      "rate_limited",
-      retryInstantMs(responseHeaders, deps.now()),
-    )
-  }
-  if (status === 401 || status === 403 || status === 404) {
-    // A 404 is treated as refused access: for a private resource or a fork
-    // ref GitHub may answer 404 for data that exists. The caller decides
-    // what the refusal means; a check endpoint folds it into `unknown`.
-    throw new GithubError("access_denied")
-  }
-  if (status >= 300 && status < 400) {
-    throw new GithubError("temporary")
-  }
-  if (status >= 400 && status < 500) {
-    throw new GithubError("invalid_response")
-  }
-  if (status >= 500) {
-    throw new GithubError("temporary")
-  }
-  if (status === 204) {
-    return { json: undefined, absent: true }
-  }
-  if (bodyText === undefined) {
-    throw new GithubError("invalid_response")
-  }
-  let json: unknown
-  try {
-    json = JSON.parse(bodyText)
-  } catch {
-    throw new GithubError("invalid_response")
-  }
-  return { json, absent: false }
 }
 
 function runSignal(item: unknown): Signal | undefined {
@@ -390,6 +422,12 @@ function runSignal(item: unknown): Signal | undefined {
   return undefined
 }
 
+/**
+ * Reads the check-run pages of one sha. Every item must carry a unique id
+ * and the `head_sha` just observed; the announced total must not shrink or
+ * be outrun, and a 204 mid-sequence (after results were announced) is an
+ * incomplete answer, not a partial one worth summarizing (F3).
+ */
 async function readCheckRuns(
   deps: AdapterDeps,
   token: string,
@@ -398,7 +436,9 @@ async function readCheckRuns(
   sha: string,
 ): Promise<EndpointReading> {
   const signals: Signal[] = []
+  const seenIds = new Set<number>()
   let collected = 0
+  let announcedTotal: number | undefined
   for (let page = 1; page <= MAX_CHECK_PAGES; page++) {
     const outcome = await githubRequest(deps, {
       method: "GET",
@@ -406,7 +446,7 @@ async function readCheckRuns(
       token,
     })
     if (outcome.absent) {
-      return page === 1 ? { kind: "absent" } : { kind: "signals", signals }
+      return page === 1 ? { kind: "absent" } : { kind: "incomplete" }
     }
     if (!isPlainObject(outcome.json)) {
       return { kind: "incomplete" }
@@ -417,14 +457,30 @@ async function readCheckRuns(
       typeof total !== "number" ||
       !Number.isSafeInteger(total) ||
       total < 0 ||
-      !Array.isArray(items)
+      !Array.isArray(items) ||
+      (announcedTotal !== undefined && total < announcedTotal)
     ) {
       return { kind: "incomplete" }
     }
+    announcedTotal = total
     if (page === 1 && total === 0 && items.length === 0) {
       return { kind: "absent" }
     }
     for (const item of items) {
+      if (!isPlainObject(item)) {
+        return { kind: "incomplete" }
+      }
+      const id = item.id
+      if (
+        typeof id !== "number" ||
+        !Number.isSafeInteger(id) ||
+        id < 1 ||
+        seenIds.has(id) ||
+        item.head_sha !== sha
+      ) {
+        return { kind: "incomplete" }
+      }
+      seenIds.add(id)
       const signal = runSignal(item)
       if (signal === undefined) {
         return { kind: "incomplete" }
@@ -443,6 +499,12 @@ async function readCheckRuns(
   return { kind: "incomplete" }
 }
 
+/**
+ * Reads the combined legacy status. The answer must be complete and tied to
+ * the observed sha: `total_count` and `statuses` must agree and the `sha`
+ * must match. Zero statuses is the provider's own "no status" answer even
+ * when the summary field still says pending (F2): absence, not pending.
+ */
 async function readCombinedStatus(
   deps: AdapterDeps,
   token: string,
@@ -460,6 +522,30 @@ async function readCombinedStatus(
   }
   if (!isPlainObject(outcome.json)) {
     return { kind: "incomplete" }
+  }
+  const total = outcome.json.total_count
+  const statuses = outcome.json.statuses
+  if (
+    typeof total !== "number" ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    !Array.isArray(statuses) ||
+    statuses.length !== total ||
+    outcome.json.sha !== sha
+  ) {
+    return { kind: "incomplete" }
+  }
+  if (statuses.length === 0) {
+    return { kind: "absent" }
+  }
+  for (const item of statuses) {
+    if (
+      !isPlainObject(item) ||
+      typeof item.state !== "string" ||
+      !COMBINED_STATES.has(item.state)
+    ) {
+      return { kind: "incomplete" }
+    }
   }
   const state = outcome.json.state
   if (typeof state !== "string" || !COMBINED_STATES.has(state)) {
@@ -557,7 +643,13 @@ export function createGithubAppAdapter(
       token: jwt,
       body: {
         repository_ids: [Number(binding.repositoryId)],
-        permissions: { pulls: "read", checks: "read", statuses: "read" },
+        // The REST permission key for pull requests is `pull_requests` (F4);
+        // one repository id, three read permissions, nothing else.
+        permissions: {
+          pull_requests: "read",
+          checks: "read",
+          statuses: "read",
+        },
       },
     })
     if (
@@ -586,15 +678,21 @@ export function createGithubAppAdapter(
       if (
         !Number.isSafeInteger(pullRequestNumber) ||
         pullRequestNumber < 1 ||
-        pullRequestNumber > MAX_PULL_REQUEST_NUMBER
+        pullRequestNumber > githubPrNumberMax
       ) {
         throw new GithubError("invalid_response")
       }
+      // One canonical identity for URL, grant and comparison (F5): the same
+      // per-segment rule the PR-URL parser applies, case-insensitive input.
+      const canonicalFullName = normalizeGithubRepoFullName(binding.fullName)
+      if (canonicalFullName === null) {
+        throw new GithubError("invalid_response")
+      }
+      const [owner, repo] = canonicalFullName.split("/")
       const token = await installationToken(binding)
-      const [owner, repo] = binding.fullName.split("/")
       const prOutcome = await githubRequest(adapterDeps, {
         method: "GET",
-        path: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${pullRequestNumber}`,
+        path: `/repos/${owner}/${repo}/pulls/${pullRequestNumber}`,
         token,
       })
       const pr = prOutcome.json
@@ -616,13 +714,18 @@ export function createGithubAppAdapter(
       }
       const base = pr.base
       const baseRepo = isPlainObject(base) ? base.repo : undefined
+      const baseFullName =
+        isPlainObject(baseRepo) && typeof baseRepo.full_name === "string"
+          ? normalizeGithubRepoFullName(baseRepo.full_name)
+          : null
       if (
+        baseFullName === null ||
         !isPlainObject(baseRepo) ||
         normalizeDecimalId(baseRepo.id) !== binding.repositoryId ||
-        baseRepo.full_name !== binding.fullName
+        baseFullName !== canonicalFullName
       ) {
-        // The answer is not about the repository this grant covers: refuse
-        // before consulting any check for it.
+        // The answer is not about the repository this grant covers: the
+        // stable id must match and the name may only differ by case (F5).
         throw new GithubError("invalid_response")
       }
       const headSha = head.sha
@@ -652,7 +755,7 @@ export function createGithubAppAdapter(
       }
       return {
         repositoryId: binding.repositoryId,
-        baseRepoFullName: binding.fullName,
+        baseRepoFullName: canonicalFullName,
         pullRequestNumber,
         pullRequestState,
         headSha,

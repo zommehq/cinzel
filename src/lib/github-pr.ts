@@ -56,6 +56,12 @@ export const githubPrUrlMax = 2_000
 export const githubRepoNameMax = 100
 /** The canonical URL of an accepted ref never exceeds this length. */
 export const githubPrCanonicalUrlMax = 256
+/**
+ * The largest PR number the domain stores and the adapter fetches: the
+ * ceiling of the 12-digit form below, shared so parser, domain bound and
+ * adapter can never drift apart on the accepted range.
+ */
+export const githubPrNumberMax = 999_999_999_999
 
 // GitHub allows dots and underscores in repository names, but not in owners.
 const OWNER_NAME = /^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$/
@@ -67,6 +73,26 @@ const ROUTE = /^\/([^/]*)\/([^/]*)\/pull\/([^/]*)\/?$/
 // 12 digits bound the value to a safe integer with room for GitHub's own
 // numbering; leading zeros and signs are ambiguous forms.
 const NUMBER = /^[1-9][0-9]{0,11}$/
+
+/**
+ * The single `owner/repo` canonicalization shared by the PR-URL parser and
+ * the configuration parser (F5): exactly two slash-separated segments, each
+ * validated against GitHub's own per-segment rules after lowercasing, with
+ * `.` and `..` refused. Case is the only accepted variation, so a grant and
+ * a pasted URL naming the same repository in different cases compare equal
+ * once both pass through here. Returns `null` for anything else.
+ */
+export function normalizeGithubRepoFullName(input: string): string | null {
+  const parts = input.split("/")
+  if (parts.length !== 2) return null
+  const owner = parts[0].toLowerCase()
+  const repo = parts[1].toLowerCase()
+  if (owner === "." || owner === ".." || repo === "." || repo === "..") {
+    return null
+  }
+  if (!OWNER_NAME.test(owner) || !REPOSITORY_NAME.test(repo)) return null
+  return `${owner}/${repo}`
+}
 
 /**
  * Parses a pasted pull-request URL into its canonical reference, or `null`
@@ -94,13 +120,23 @@ export function parseGithubPrUrl(input: string): GithubPrRef | null {
   if (url.username !== "" || url.password !== "") return null
   const route = ROUTE.exec(url.pathname)
   if (!route) return null
-  const owner = route[1].toLowerCase()
-  const repo = route[2].toLowerCase()
+  // One shared canonicalization for both halves (F5): the route segments
+  // cannot contain a slash, so pairing them here keeps the two-part rule.
+  const canonicalFullName = normalizeGithubRepoFullName(
+    `${route[1]}/${route[2]}`,
+  )
+  if (canonicalFullName === null) return null
+  const [owner, repo] = canonicalFullName.split("/")
   const rawNumber = route[3]
-  if (!OWNER_NAME.test(owner) || !REPOSITORY_NAME.test(repo)) return null
   if (!NUMBER.test(rawNumber)) return null
   const number = Number(rawNumber)
-  if (!Number.isSafeInteger(number) || number < 1) return null
+  if (
+    !Number.isSafeInteger(number) ||
+    number < 1 ||
+    number > githubPrNumberMax
+  ) {
+    return null
+  }
   const canonicalUrl = `https://github.com/${owner}/${repo}/pull/${number}`
   if (canonicalUrl.length > githubPrCanonicalUrlMax) return null
   return { number, owner, repo, url: canonicalUrl }

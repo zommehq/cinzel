@@ -17,7 +17,14 @@
  * reused by two bindings, is an invalid configuration, not shared wiring.
  * There is no wildcard repository and no fallback concession: every allowed
  * repository is listed with its stable id and full name.
+ *
+ * `fullName` canonicalization is shared with the PR-URL parser through
+ * `normalizeGithubRepoFullName`: case is the only accepted variation, so two
+ * grants of one workspace that differ only by case are the same duplicate
+ * the lowercase set already refuses.
  */
+
+import { normalizeGithubRepoFullName } from "@/lib/github-pr"
 
 /** The three settings, exactly as an env reader would hand them over. */
 export interface GithubAppConfigInput {
@@ -60,9 +67,6 @@ const DECIMAL_ID_PATTERN = /^[1-9][0-9]{0,15}$/
 const WORKSPACE_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
-/** GitHub's owner/repo charset, one slash, no space; `.`/`..` are refused. */
-const FULL_NAME_PATTERN = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/
-
 /** The PKCS#8 envelope shape; `app-auth.ts` proves the bytes on import. */
 const PKCS8_SHAPE =
   /^-----BEGIN PRIVATE KEY-----[A-Za-z0-9+/\s=-]+-----END PRIVATE KEY-----$/
@@ -81,14 +85,13 @@ function normalizeDecimalId(value: unknown): string | undefined {
 }
 
 function canonicalFullName(value: unknown): string | undefined {
-  if (typeof value !== "string" || !FULL_NAME_PATTERN.test(value)) {
+  if (typeof value !== "string") {
     return undefined
   }
-  const [owner, repo] = value.split("/")
-  if (owner === "." || owner === ".." || repo === "." || repo === "..") {
-    return undefined
-  }
-  return value
+  // The per-segment rule lives once, in `@/lib/github-pr` (F5): an input
+  // that survives is stored in its lowercase canonical form, so a
+  // case-only duplicate collides in the set below like any other.
+  return normalizeGithubRepoFullName(value) ?? undefined
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
