@@ -12,6 +12,7 @@ import {
   ConflictError,
   ForbiddenError,
   NotFoundError,
+  TimeoutError,
   ValidationError,
 } from "@/server/errors"
 import {
@@ -317,6 +318,46 @@ describe("linkGithubPr", () => {
     expect(await eventTypes(db, created.id)).toEqual([])
   })
 
+  test.each(["missing", "timeout"] as const)(
+    "a membership removed during a %s verifier result takes precedence",
+    async (outcome) => {
+      const { created, db, owner } = await seed()
+      const request = {
+        actor: owner.actor,
+        issueId: created.id,
+        readGrant: stubs().readGrant,
+        url: URL_A,
+      }
+      const upstreamError = new TimeoutError()
+      const verify: GithubPrVerifier = async () => {
+        if (outcome === "timeout") throw upstreamError
+        return null
+      }
+      const authorized = expect(
+        linkGithubPr(db, { ...request, verify }),
+      ).rejects
+      if (outcome === "missing") {
+        await authorized.toMatchObject({ key: "errors.githubPr.notFound" })
+      } else {
+        await authorized.toBe(upstreamError)
+      }
+
+      await expect(
+        linkGithubPr(db, {
+          ...request,
+          verify: async (input) => {
+            await db
+              .delete(workspaceMembership)
+              .where(eq(workspaceMembership.userId, owner.userId))
+            return verify(input)
+          },
+        }),
+      ).rejects.toMatchObject({ key: "errors.workspace.forbidden" })
+      expect(await linkRows(db)).toEqual([])
+      expect(await eventTypes(db, created.id)).toEqual([])
+    },
+  )
+
   test("an actor with no membership row at all is forbidden without a trace", async () => {
     const { created, db, owner } = await seed()
     const outsider: WorkspaceActor = {
@@ -396,6 +437,7 @@ describe("linkGithubPr", () => {
         verify: s.verify,
       }),
     ).rejects.toBeInstanceOf(ForbiddenError)
+    expect(s.verifyCalls).toEqual([])
     // The refused call wrote nothing: the trail is still the first link's.
     expect(await linkRows(db)).toHaveLength(1)
     expect(await eventTypes(db, created.id)).toEqual([GITHUB_PR_LINKED_EVENT])

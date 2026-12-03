@@ -280,13 +280,24 @@ export async function linkGithubPr(
   const ref = parseGithubPrUrl(input.url)
   if (!ref) throw new ValidationError("errors.githubPr.urlInvalid")
   const current = await requireCurrentWriteAccess(db, actor, input.issueId)
-  const grant = await input.readGrant({
-    owner: ref.owner,
-    repo: ref.repo,
-    workspaceId: actor.workspaceId,
-  })
+  let grant: GithubRepoGrant | null
+  try {
+    grant = await input.readGrant({
+      owner: ref.owner,
+      repo: ref.repo,
+      workspaceId: actor.workspaceId,
+    })
+  } finally {
+    await requireCurrentWriteAccess(db, actor, current.id)
+  }
   if (!grant) throw new NotFoundError("errors.githubPr.repoNotGranted")
-  const verdict = await input.verify({ grant, ref })
+  let verdict: GithubPrVerdict | null
+  try {
+    verdict = await input.verify({ grant, ref })
+  } finally {
+    // Current access takes precedence even when the verifier rejects.
+    await requireCurrentWriteAccess(db, actor, current.id)
+  }
   if (!verdict) throw new NotFoundError("errors.githubPr.notFound")
   if (
     verdict.repositoryId !== grant.repositoryId ||
@@ -303,9 +314,7 @@ export async function linkGithubPr(
     existing.availability === "available" &&
     sameCanonicalLink(existing, grant, ref)
   ) {
-    // A no-write answer after two awaits: the access rule is re-affirmed,
-    // so an authorization pulled while the grant or the verifier was
-    // in flight returns nothing of the link.
+    // Reading the existing link can also overlap a membership change.
     await requireCurrentWriteAccess(db, actor, current.id)
     return linkView(existing)
   }
