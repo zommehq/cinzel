@@ -318,10 +318,12 @@ positivo, sem zeros à esquerda), entra no manifesto como `env` e faz o
 instalador conceder a saída única para a API do GitHub e declarar no bloco
 `secrets` o par `GITHUB_APP_PRIVATE_KEY` (a chave PKCS#8 de assinatura) e
 `GITHUB_APP_BINDINGS` (o vínculo workspace/instalação/repositórios, que pode
-nomear repositórios privados). Os dois valores ficam só no cofre do EdgeR: o
-instalador nunca os lê, e um manifesto que os traga em `env` é recusado sem
-ecoar o valor. Sem o ID, nada disso aparece no pacote e o worker não
-configura a integração.
+nomear repositórios privados). Configure os valores do worker no cofre do
+EdgeR. Quando esses valores estão presentes no ambiente local, o instalador
+os usa para verificar os arquivos do cliente e mascarar mensagens. O manifesto
+declara os nomes em `secrets`. Se aparecerem em `env`, o instalador recusa o
+manifesto sem mostrar os valores. Sem o ID, o pacote omite a configuração do
+GitHub e o worker mantém a integração desligada.
 
 O cron do manifesto chama `POST /_internal/github-pr/tick` a cada 15 s, a
 mesma cadência do agendador Node. A estrofe declara a rota, não a saída: sem
