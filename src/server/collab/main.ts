@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url"
 import { getDb } from "@/server/db-provider"
 import { getEnv } from "@/server/env-provider"
 import { createCollabHub, shutdownCollabHub, sweepPendingCollab } from "./hub"
+import { authorizeLiveRoomRpc } from "./live-room-authorization"
+import { applyLiveRoomWrite } from "./live-room-write"
 
 function readPort(): number {
   const raw = process.env.COLLAB_PORT?.trim()
@@ -32,6 +34,14 @@ export async function startCollab(): Promise<void> {
   const maxConnections = readPositiveMilliseconds("COLLAB_MAX_CONNECTIONS")
   if (maxConnections !== undefined && !Number.isInteger(maxConnections))
     throw new Error("COLLAB_MAX_CONNECTIONS must be a positive integer")
+  // Fixture-only checkpoint hold (CIN-89 live-RPC e2e): a local proof that
+  // must read a room before its checkpoint lands raises the store debounce
+  // through this variable. Read only under ENV=local, so an accidental value
+  // in a real deployment changes nothing and the hub keeps its defaults.
+  const storeHoldMs =
+    env.ENV === "local"
+      ? readPositiveMilliseconds("CINZEL_E2E_COLLAB_STORE_HOLD_MS")
+      : undefined
   await sweepPendingCollab(db)
   const hub = createCollabHub({
     db,
@@ -40,9 +50,25 @@ export async function startCollab(): Promise<void> {
     idleFinalizeMs,
     invalidRoomTtlMs: readPositiveMilliseconds("COLLAB_INVALID_ROOM_TTL_MS"),
     ipHeader: process.env.COLLAB_IP_HEADER?.trim() || undefined,
+    // The process configuration enables the signed live-room bridge. Each
+    // request revalidates its actor in the hub's database before accessing a
+    // room. Without the secret, the RPC path keeps answering 404.
+    liveRoomRpc: {
+      secret: env.COLLAB_LIVE_RPC_SECRET,
+      authorize: (request) => authorizeLiveRoomRpc(request, db, Date.now),
+      write: ({ actor, canonicalHash, request }) =>
+        applyLiveRoomWrite(db, {
+          actor,
+          canonicalBaseHash: canonicalHash,
+          request,
+        }),
+    },
     maxConnections,
     port,
     revalidateMs,
+    ...(storeHoldMs === undefined
+      ? {}
+      : { storeDebounceMs: storeHoldMs, storeMaxDebounceMs: storeHoldMs }),
   })
 
   let shuttingDown: Promise<void> | undefined

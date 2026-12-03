@@ -7,10 +7,10 @@ import AlertTriangleIcon from "~icons/tabler/alert-triangle"
 import MessageIcon from "~icons/tabler/message"
 import SparklesIcon from "~icons/tabler/sparkles"
 
-/** One row of `listPendingDecisionsFn`, dates as the server function ships them. */
+/** One row of a `listPendingDecisionsFn` page, dates as it ships them. */
 export type PendingDecisionItem = Awaited<
   ReturnType<typeof listPendingDecisionsFn>
->[number]
+>["items"][number]
 
 /** What kind of decision waits, in the row's first line. */
 const kindLabels: Record<PendingDecisionItem["kind"], MessageKey> = {

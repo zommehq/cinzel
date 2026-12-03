@@ -8,6 +8,7 @@ import {
   LEGACY_AGENT_API_KEY_PREFIX,
 } from "./auth/api-key-config"
 import type { WorkspaceActor } from "./commands/actor"
+import type { AppDatabase } from "./commands/types"
 import { requireActor } from "./commands/workspace"
 import { user } from "./db/schema"
 import { getDb } from "./db-provider"
@@ -86,6 +87,65 @@ function workspaceIdFromMetadata(metadata: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null
 }
 
+/**
+ * The stored agent-key facts the authorization path needs, already parsed:
+ * the `verifyApiKey` row shape for a credential proven by its hash, and the
+ * id-projected row shape for a bridge that may not (CIN-89 live room) load the
+ * stored hash at all. The raw text fields never appear: metadata and
+ * permissions arrive as objects, junk reads as no facts.
+ */
+export interface AgentKeyFacts {
+  configId: string
+  id: string
+  metadata: unknown
+  name: string | null
+  permissions: Record<string, unknown> | null
+  referenceId: string
+}
+
+/**
+ * The one agent-credential tail every transport shares — MCP `resolveApiActor`
+ * and the live-room RPC authorization (CIN-89): the stored configuration is
+ * the one that counts, the key is bound to the single workspace its metadata
+ * names, its owner is a real unbanned user, and the actor is the live
+ * membership rebuilt from the database, so removing the member revokes every
+ * key at once. Every credential failure raises the same indistinguishable
+ * 401. The rate-limit counter is not touched here: the caller that consumes
+ * the credential debits it exactly once, at its own boundary.
+ */
+export async function agentActorFromStoredKey(
+  db: AppDatabase,
+  key: AgentKeyFacts,
+): Promise<ApiActor> {
+  // The prefix is only a router; the configuration that counts is the stored one.
+  if (key.configId !== AGENT_API_KEY_CONFIG_ID) throw invalidCredential()
+
+  const workspaceId = workspaceIdFromMetadata(key.metadata)
+  if (!workspaceId) throw invalidCredential()
+
+  const owner = await db.query.user.findFirst({
+    columns: { banned: true, id: true },
+    where: eq(user.id, key.referenceId),
+  })
+  if (!owner || owner.banned) throw invalidCredential()
+
+  let membership: WorkspaceActor
+  try {
+    membership = await requireActor(db, { userId: owner.id, workspaceId })
+  } catch (error) {
+    if (error instanceof NotFoundError) throw invalidCredential()
+    throw error
+  }
+
+  return {
+    ...membership,
+    credentialId: key.id,
+    credentialName: key.name ?? undefined,
+    kind: "ai_agent",
+    scopes: fromStoredPermissions(key.permissions),
+  }
+}
+
 export async function resolveApiActor(
   request: Request,
   env: AuthEnv,
@@ -103,26 +163,15 @@ export async function resolveApiActor(
   if (!verified.valid || !verified.key) throw invalidCredential()
 
   const apiKey = verified.key
-  // The prefix is only a router; the configuration that counts is the stored one.
-  if (apiKey.configId !== AGENT_API_KEY_CONFIG_ID) throw invalidCredential()
-
-  const workspaceId = workspaceIdFromMetadata(apiKey.metadata)
-  if (!workspaceId) throw invalidCredential()
-
   const db = getDb(env)
-  const owner = await db.query.user.findFirst({
-    columns: { banned: true, id: true },
-    where: eq(user.id, apiKey.referenceId),
+  const actor = await agentActorFromStoredKey(db, {
+    configId: apiKey.configId,
+    id: apiKey.id,
+    metadata: apiKey.metadata,
+    name: apiKey.name ?? null,
+    permissions: apiKey.permissions ?? null,
+    referenceId: apiKey.referenceId,
   })
-  if (!owner || owner.banned) throw invalidCredential()
-
-  let membership: WorkspaceActor
-  try {
-    membership = await requireActor(db, { userId: owner.id, workspaceId })
-  } catch (error) {
-    if (error instanceof NotFoundError) throw invalidCredential()
-    throw error
-  }
 
   // LAST, after the key proved valid: an invalid credential keeps the same
   // 401 and never consumes or reveals a bucket. The fixed window is
@@ -132,11 +181,5 @@ export async function resolveApiActor(
     throw new RateLimitedError(limit.retryAfterSeconds ?? 1)
   }
 
-  return {
-    ...membership,
-    credentialId: apiKey.id,
-    credentialName: apiKey.name ?? undefined,
-    kind: "ai_agent",
-    scopes: fromStoredPermissions(apiKey.permissions),
-  }
+  return actor
 }

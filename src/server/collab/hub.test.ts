@@ -1348,8 +1348,8 @@ describe.sequential("collab security boundaries", () => {
       expect(connection.request.headers.has("cookie")).toBe(false)
       expect(connection.request.clone().headers.has("cookie")).toBe(false)
       expect(Object.keys(connection.context).sort()).toEqual([
-        "issueId",
         "sessionId",
+        "target",
         "userId",
         "workspaceId",
       ])

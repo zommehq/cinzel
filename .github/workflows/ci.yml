@@ -96,6 +96,17 @@ jobs:
       - name: Precheck eight-labels selection (3 repeats, no retries)
         if: matrix.shard == 1
         run: bun run test:e2e -- tests/e2e/issue-properties.e2e.test.ts --grep 'oito labels na lista' --repeat-each 3 --retries 0
+      # CIN-89 F1: the signed app→hub bridge, permanent Chromium proof of the
+      # MCP read and write ahead of the checkpoint (live-RPC mode mints its own
+      # loopback bridge pair). One shard runs the three named cases; the
+      # regular shards skip them (they skip without the mode flag).
+      - name: Live MCP bridge before checkpoint
+        if: matrix.shard == 1
+        run: >-
+          E2E_COLLAB_LIVE_RPC=1 bun run test:e2e --
+          tests/e2e/collab-project-initiative.e2e.test.ts
+          tests/e2e/collab-artifact.e2e.test.ts
+          --grep 'ponte MCP ao vivo' --workers=1
       - run: bun run test:e2e -- --shard=${{ matrix.shard }}/4
       - name: Upload Playwright artifacts
         if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)

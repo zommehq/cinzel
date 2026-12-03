@@ -144,7 +144,9 @@ async function assertTeamInWorkspace(
   if (!row) throw new NotFoundError("errors.team.notFound")
 }
 
-async function loadProjectInWorkspace(
+// Exported for the collaborative description commands, which scope the
+// target to the actor's workspace the same way (`collab-description-target`).
+export async function loadProjectInWorkspace(
   db: AppDatabase,
   actor: WorkspaceActor,
   projectId: string,

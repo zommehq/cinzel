@@ -193,7 +193,10 @@ import {
   getNotificationPreferences,
   setNotificationPreference,
 } from "@/server/commands/notification-preference"
-import { listPendingDecisions } from "@/server/commands/pending-decisions"
+import {
+  listPendingDecisions,
+  pendingDecisionsListMax,
+} from "@/server/commands/pending-decisions"
 import { getPreferences, setPreference } from "@/server/commands/preference"
 import {
   cycleBurnup,
@@ -2630,6 +2633,7 @@ export const updateArtifactFn = createServerFn({ method: "POST" })
       .object({
         artifactId: z.string(),
         bodyMarkdown: z.string().optional(),
+        expectedBodyMarkdownHash: z.string().length(64).optional(),
         expectedVersion: z.number().optional(),
         fields: z.record(z.string(), z.unknown()).optional(),
         kind: z.enum(ARTIFACT_KINDS).optional(),
@@ -2834,10 +2838,24 @@ export const listPendingAgentDraftRunsFn = createServerFn({ method: "GET" })
  * is simply gone from the next read.
  */
 export const listPendingDecisionsFn = createServerFn({ method: "GET" })
-  .validator(z.object({}).strict())
-  .handler(async () => {
+  .validator(
+    z
+      .object({
+        // `nextCursor` of the previous page, verbatim: an opaque position the
+        // command re-validates (a malformed one is refused, 400).
+        cursor: z.string().min(1).max(128).optional(),
+        // Same cap as the command (`pendingDecisionsListMax`).
+        limit: z.number().int().min(1).max(pendingDecisionsListMax).optional(),
+      })
+      .strict(),
+  )
+  .handler(async ({ data }) => {
     const { actor } = await requireWorkspaceMember()
-    return listPendingDecisions(getDb(getEnv()), actor)
+    try {
+      return await listPendingDecisions(getDb(getEnv()), actor, data)
+    } catch (error) {
+      asAppError(error)
+    }
   })
 
 export const getAgentRunFn = createServerFn({ method: "GET" })

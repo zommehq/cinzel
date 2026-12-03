@@ -26,6 +26,7 @@ import { setNotificationPreference } from "./notification-preference"
 import {
   emitOverdueUpdateReminders,
   listPendingDecisions,
+  type PendingDecision,
   pendingDecisionsBatchMax,
 } from "./pending-decisions"
 import { createProject, updateProject } from "./project"
@@ -103,6 +104,20 @@ async function noticesFor(
     )
 }
 
+/**
+ * The whole queue through the page contract (CIN-136): the page every
+ * existing scenario reads, unwrapped. Cursor follow-up is exercised in its
+ * own block below.
+ */
+async function queueOf(
+  db: ReturnType<typeof createMemoryDb>,
+  actor: WorkspaceActor,
+  input: { now?: Date } = {},
+): Promise<PendingDecision[]> {
+  const page = await listPendingDecisions(db, actor, input)
+  return page.items
+}
+
 async function eventsOfType(
   db: ReturnType<typeof createMemoryDb>,
   type: string,
@@ -132,13 +147,13 @@ describe("listPendingDecisions", () => {
     })
     await seedOverdueProject(db, owner, "Owner project", owner.userId, ago(9))
 
-    const peerQueue = await listPendingDecisions(db, peer.actor, { now: NOW })
+    const peerQueue = await queueOf(db, peer.actor, { now: NOW })
     expect(peerQueue.map((row) => [row.kind, row.targetTitle]).sort()).toEqual([
       ["agent_draft", "Peer draft"],
       ["intake_clarification", "Peer intake"],
     ])
 
-    const ownerQueue = await listPendingDecisions(db, owner.actor, { now: NOW })
+    const ownerQueue = await queueOf(db, owner.actor, { now: NOW })
     expect(ownerQueue).toEqual([
       {
         createdAt: ago(9),
@@ -178,13 +193,11 @@ describe("listPendingDecisions", () => {
       run,
     })
 
-    const peerQueue = await listPendingDecisions(db, peer.actor, { now: NOW })
+    const peerQueue = await queueOf(db, peer.actor, { now: NOW })
     expect(peerQueue.find((row) => row.id === draft.id)?.kind).toBe(
       "agent_draft",
     )
-    expect(await listPendingDecisions(db, owner.actor, { now: NOW })).toEqual(
-      [],
-    )
+    expect(await queueOf(db, owner.actor, { now: NOW })).toEqual([])
   })
 
   test("a draft whose record left the workspace leaves the queue", async () => {
@@ -210,7 +223,7 @@ describe("listPendingDecisions", () => {
       owner.teamId,
       "Moving team draft",
     )
-    const peerQueue = await listPendingDecisions(db, owner.actor, { now: NOW })
+    const peerQueue = await queueOf(db, owner.actor, { now: NOW })
     expect(peerQueue.map((row) => row.id)).toContain(draft.id)
 
     const preview = await previewTeamWorkspaceMove(db, {
@@ -224,7 +237,7 @@ describe("listPendingDecisions", () => {
       teamId: owner.teamId,
       userId: owner.userId,
     })
-    const after = await listPendingDecisions(db, owner.actor, { now: NOW })
+    const after = await queueOf(db, owner.actor, { now: NOW })
     expect(after.map((row) => row.id)).not.toContain(draft.id)
   })
 
@@ -244,7 +257,7 @@ describe("listPendingDecisions", () => {
     )
     await rejectDraft(db, owner.actor, { draftId: draft.id, now: NOW })
 
-    expect(await listPendingDecisions(db, peer.actor, { now: NOW })).toEqual([])
+    expect(await queueOf(db, peer.actor, { now: NOW })).toEqual([])
     // The record stays: the audit of the decision is intact.
     const rows = await db
       .select()
@@ -273,9 +286,7 @@ describe("listPendingDecisions", () => {
     })
     const clarificationId = asked.clarifications[0]?.id ?? ""
 
-    const waiting = await listPendingDecisions(db, creator.actor, {
-      now: NOW,
-    })
+    const waiting = await queueOf(db, creator.actor, { now: NOW })
     expect(waiting).toEqual([
       {
         createdAt: ago(4),
@@ -288,9 +299,7 @@ describe("listPendingDecisions", () => {
       },
     ])
     // Not the asker's queue: the question is the creator's to answer.
-    expect(await listPendingDecisions(db, owner.actor, { now: NOW })).toEqual(
-      [],
-    )
+    expect(await queueOf(db, owner.actor, { now: NOW })).toEqual([])
 
     await respondToIntakeClarification(db, {
       actor: creator.actor,
@@ -299,9 +308,7 @@ describe("listPendingDecisions", () => {
       now: ago(3),
       response: "Scope is the queue.",
     })
-    expect(await listPendingDecisions(db, creator.actor, { now: NOW })).toEqual(
-      [],
-    )
+    expect(await queueOf(db, creator.actor, { now: NOW })).toEqual([])
 
     // A new question opens a new wait (the row re-appears, re-stamped).
     await requestIntakeClarification(db, {
@@ -310,7 +317,7 @@ describe("listPendingDecisions", () => {
       now: ago(2),
       question: "And the deadline?",
     })
-    const again = await listPendingDecisions(db, creator.actor, { now: NOW })
+    const again = await queueOf(db, creator.actor, { now: NOW })
     expect(again).toHaveLength(1)
     expect(again[0]?.createdAt).toEqual(ago(2))
 
@@ -320,9 +327,7 @@ describe("listPendingDecisions", () => {
       now: ago(1),
       reason: "Superseded.",
     })
-    expect(await listPendingDecisions(db, creator.actor, { now: NOW })).toEqual(
-      [],
-    )
+    expect(await queueOf(db, creator.actor, { now: NOW })).toEqual([])
     // The intake and its audit survive; only the wait is gone.
     const rows = await db.select().from(intake).where(eq(intake.id, created.id))
     expect(rows[0]?.status).toBe("declined")
@@ -341,17 +346,17 @@ describe("listPendingDecisions", () => {
 
     // Not yet due inside the cadence, due past it (`healthState` age).
     expect(
-      await listPendingDecisions(db, owner.actor, {
+      await queueOf(db, owner.actor, {
         now: new Date(ago(8).getTime() + (updateCadenceDays - 1) * DAY),
       }),
     ).toEqual([])
     // Exactly at the cadence boundary the health is not yet missing_update.
     expect(
-      await listPendingDecisions(db, owner.actor, {
+      await queueOf(db, owner.actor, {
         now: new Date(ago(8).getTime() + updateCadenceDays * DAY),
       }),
     ).toEqual([])
-    const due = await listPendingDecisions(db, owner.actor, { now: NOW })
+    const due = await queueOf(db, owner.actor, { now: NOW })
     expect(due).toHaveLength(1)
     expect(due[0]).toMatchObject({
       createdAt: ago(8),
@@ -371,9 +376,7 @@ describe("listPendingDecisions", () => {
       name: "Silent project",
       now: ago(30),
     })
-    expect(await listPendingDecisions(db, owner.actor, { now: NOW })).toEqual(
-      [],
-    )
+    expect(await queueOf(db, owner.actor, { now: NOW })).toEqual([])
   })
 
   test("closed, archived, trashed and reassignee-less projects leave the queue", async () => {
@@ -429,9 +432,7 @@ describe("listPendingDecisions", () => {
       now: NOW,
     })
 
-    expect(await listPendingDecisions(db, owner.actor, { now: NOW })).toEqual(
-      [],
-    )
+    expect(await queueOf(db, owner.actor, { now: NOW })).toEqual([])
   })
 
   test("posting an update ends the wait and a future occurrence waits again", async () => {
@@ -445,9 +446,7 @@ describe("listPendingDecisions", () => {
       ago(9),
     )
     expect(
-      (await listPendingDecisions(db, owner.actor, { now: NOW })).map(
-        (row) => row.kind,
-      ),
+      (await queueOf(db, owner.actor, { now: NOW })).map((row) => row.kind),
     ).toEqual(["project_update"])
 
     await postProjectUpdate(db, {
@@ -457,16 +456,14 @@ describe("listPendingDecisions", () => {
       now: NOW,
       projectId: created.id,
     })
-    expect(await listPendingDecisions(db, owner.actor, { now: NOW })).toEqual(
-      [],
-    )
+    expect(await queueOf(db, owner.actor, { now: NOW })).toEqual([])
     expect(
-      await listPendingDecisions(db, owner.actor, {
+      await queueOf(db, owner.actor, {
         now: new Date(NOW.getTime() + 2 * DAY),
       }),
     ).toEqual([])
     // Future occurrence: the next cadence over, the same project waits again.
-    const later = await listPendingDecisions(db, owner.actor, {
+    const later = await queueOf(db, owner.actor, {
       now: new Date(NOW.getTime() + (updateCadenceDays + 1) * DAY),
     })
     expect(later).toHaveLength(1)
@@ -490,8 +487,8 @@ describe("listPendingDecisions", () => {
     )
 
     for (let pass = 0; pass < 3; pass += 1) {
-      await listPendingDecisions(db, owner.actor, { now: NOW })
-      await listPendingDecisions(db, peer.actor, { now: NOW })
+      await queueOf(db, owner.actor, { now: NOW })
+      await queueOf(db, peer.actor, { now: NOW })
     }
 
     expect(await eventsOfType(db, "project.update_overdue")).toHaveLength(
@@ -609,9 +606,7 @@ describe("emitOverdueUpdateReminders", () => {
       examined: 0,
     })
     // The queue stopped waiting the moment the update landed.
-    expect(await listPendingDecisions(db, owner.actor, { now: NOW })).toEqual(
-      [],
-    )
+    expect(await queueOf(db, owner.actor, { now: NOW })).toEqual([])
 
     // A future occurrence: past the next cadence, a new cycle announces.
     const later = new Date(NOW.getTime() + (updateCadenceDays + 1) * DAY)
@@ -709,16 +704,14 @@ describe("notices are pointers, not the decision", () => {
       ids: [notice?.id ?? ""],
       now: NOW,
     })
-    const stillThere = await listPendingDecisions(db, owner.actor, { now: NOW })
+    const stillThere = await queueOf(db, owner.actor, { now: NOW })
     expect(stillThere).toHaveLength(1)
 
     await deleteNotifications(db, {
       actor: owner.actor,
       ids: [notice?.id ?? ""],
     })
-    expect(
-      await listPendingDecisions(db, owner.actor, { now: NOW }),
-    ).toHaveLength(1)
+    expect(await queueOf(db, owner.actor, { now: NOW })).toHaveLength(1)
     // And the next scan does not re-announce the same cycle for the lost row.
     expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
       emitted: 0,
@@ -734,9 +727,7 @@ describe("notices are pointers, not the decision", () => {
     expect(
       await noticesFor(db, owner.userId, "project.update_overdue"),
     ).toHaveLength(0)
-    expect(
-      await listPendingDecisions(db, owner.actor, { now: NOW }),
-    ).toHaveLength(1)
+    expect(await queueOf(db, owner.actor, { now: NOW })).toHaveLength(1)
     // And the draft/intake rows stand on their state machines too.
     const peer = await seedMember(db, {
       role: "member",
@@ -748,7 +739,7 @@ describe("notices are pointers, not the decision", () => {
       owner.teamId,
       "No notice yet",
     )
-    const row = await listPendingDecisions(db, peer.actor, { now: NOW })
+    const row = await queueOf(db, peer.actor, { now: NOW })
     expect(row.map((item) => item.id)).toContain(draft.id)
   })
 })
@@ -821,7 +812,7 @@ describe("weekly draft recommendation in the queue (CIN-133 fix round)", () => {
       projectId: project.id,
     })
 
-    const rows = await listPendingDecisions(db, owner.actor, { now: NOW })
+    const rows = await queueOf(db, owner.actor, { now: NOW })
     expect(rows).toHaveLength(1)
     const [row] = rows
     expect(row).toMatchObject({
@@ -885,7 +876,7 @@ describe("weekly draft recommendation in the queue (CIN-133 fix round)", () => {
       workspaceId: owner.workspaceId,
     })
 
-    const rows = await listPendingDecisions(db, owner.actor, { now: NOW })
+    const rows = await queueOf(db, owner.actor, { now: NOW })
     expect(rows).toHaveLength(5)
     expect(rows.map((row) => row.recommendation)).toEqual([
       null,
@@ -924,10 +915,8 @@ describe("weekly draft recommendation in the queue (CIN-133 fix round)", () => {
 
     // Not the owner's queue even though the owner could read the project:
     // the decision belongs to the member who requested the run.
-    expect(await listPendingDecisions(db, owner.actor, { now: NOW })).toEqual(
-      [],
-    )
-    const peerRows = await listPendingDecisions(db, peer.actor, { now: NOW })
+    expect(await queueOf(db, owner.actor, { now: NOW })).toEqual([])
+    const peerRows = await queueOf(db, peer.actor, { now: NOW })
     expect(peerRows).toHaveLength(1)
     expect(peerRows[0]).toMatchObject({
       recommendation: "off_track",
@@ -995,11 +984,9 @@ describe("overdue reminders on reassignment (CIN-133)", () => {
       events.map((row) => JSON.parse(row.payload ?? "{}").recipientUserId),
     ).toEqual([owner.userId, peer.userId])
     // The queue moved with the lead: the new lead sees the overdue row.
-    const peerRows = await listPendingDecisions(db, peer.actor, { now: NOW })
+    const peerRows = await queueOf(db, peer.actor, { now: NOW })
     expect(peerRows.map((row) => row.id)).toEqual([created.id])
-    expect(await listPendingDecisions(db, owner.actor, { now: NOW })).toEqual(
-      [],
-    )
+    expect(await queueOf(db, owner.actor, { now: NOW })).toEqual([])
   })
 
   test("two crons racing after a reassignment land one notice for the new lead", async () => {
@@ -1126,6 +1113,520 @@ describe("overdue reminders on reassignment (CIN-133)", () => {
     expect(JSON.parse(events[2]?.payload ?? "{}")).toEqual({
       cycleKey: String(ago(8).getTime()),
       recipientUserId: peer.userId,
+    })
+  })
+})
+
+/**
+ * CIN-136: the queue ships as pages. Oldest wait first with a total order
+ * the opaque cursor can name (createdAt, kind, id — kinds separate sources
+ * whose ids may coincide), one page plus the continuation proof per source,
+ * and a resolved item that never comes back on a later page.
+ */
+describe("listPendingDecisions pagination", () => {
+  /** A needs-info intake waiting on its creator at a chosen instant. */
+  async function seedClarification(
+    db: ReturnType<typeof createMemoryDb>,
+    input: {
+      creator: WorkspaceActor
+      id: string
+      teamId: string
+      title: string
+      updatedAt: Date
+      workspaceId: string
+    },
+  ) {
+    await db.insert(intake).values({
+      context: "",
+      createdAt: input.updatedAt,
+      createdByUserId: input.creator.userId,
+      expectedOutcome: "",
+      id: input.id,
+      origin: "human",
+      status: "needs_info",
+      teamId: input.teamId,
+      title: input.title,
+      updatedAt: input.updatedAt,
+      workspaceId: input.workspaceId,
+    })
+  }
+
+  /** A live overdue project led at a chosen instant, inserted directly. */
+  async function seedOverdueRow(
+    db: ReturnType<typeof createMemoryDb>,
+    input: {
+      id: string
+      lastUpdateAt: Date
+      leadUserId: string
+      name: string
+      workspaceId: string
+    },
+  ) {
+    await db.insert(project).values({
+      createdAt: input.lastUpdateAt,
+      id: input.id,
+      lastUpdateAt: input.lastUpdateAt,
+      leadUserId: input.leadUserId,
+      name: input.name,
+      status: "in_progress",
+      updatedAt: input.lastUpdateAt,
+      workspaceId: input.workspaceId,
+    })
+  }
+
+  /** A pending draft re-stamped to the instant the scenario needs. */
+  async function reStampDraft(
+    db: ReturnType<typeof createMemoryDb>,
+    draftId: string,
+    createdAt: Date,
+  ) {
+    await db
+      .update(agentDraft)
+      .set({ createdAt })
+      .where(eq(agentDraft.id, draftId))
+  }
+
+  /** Weekly-report draft at a chosen instant (recommendation row). */
+  async function seedWeeklyDraftAt(
+    db: ReturnType<typeof createMemoryDb>,
+    input: {
+      createdAt: Date
+      health: string
+      owner: Awaited<ReturnType<typeof seedOwner>>
+      projectId: string
+    },
+  ) {
+    const run = await startAgentRun(db, input.owner.actor, {
+      contextId: input.projectId,
+      contextType: "project",
+      model: "test-model",
+      prompt: "Weekly report",
+      provider: "fake",
+    })
+    await db.insert(agentDraft).values({
+      appliedPayload: null,
+      appliedRecordId: null,
+      appliedRecordType: null,
+      baseVersion: null,
+      createdAt: input.createdAt,
+      decidedAt: null,
+      decidedByUserId: null,
+      edited: false,
+      id: generateId(),
+      kind: "project.update",
+      payload: JSON.stringify({
+        body: "Weekly body.",
+        health: input.health,
+        sources: [],
+      }),
+      rejectReason: null,
+      runId: run.id,
+      status: "pending",
+      targetId: input.projectId,
+      targetType: "project",
+      workspaceId: input.owner.workspaceId,
+    })
+  }
+
+  /** Reads every page through the cursor, like the UI does. */
+  async function readAllPages(
+    db: ReturnType<typeof createMemoryDb>,
+    actor: WorkspaceActor,
+    input: { limit: number; now: Date },
+  ) {
+    const pages: Awaited<ReturnType<typeof listPendingDecisions>>[] = []
+    let cursor: string | undefined
+    for (let guard = 0; guard < 40; guard += 1) {
+      const page = await listPendingDecisions(db, actor, { ...input, cursor })
+      pages.push(page)
+      if (!page.nextCursor) return pages
+      cursor = page.nextCursor
+    }
+    throw new Error("the cursor never reached the end")
+  }
+
+  const identity = (page: { items: PendingDecision[] }) =>
+    page.items.map((row) => `${row.kind}:${row.id}`)
+
+  test("pages keep the oldest-first order and reach every row once", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const draftA = await seedPendingDraft(db, owner, owner.teamId, "Draft A")
+    await reStampDraft(db, draftA.id, ago(25))
+    await seedClarification(db, {
+      creator: owner.actor,
+      id: "q-oldest",
+      teamId: owner.teamId,
+      title: "Question",
+      updatedAt: ago(24),
+      workspaceId: owner.workspaceId,
+    })
+    await seedOverdueRow(db, {
+      id: "p-mid",
+      lastUpdateAt: ago(23),
+      leadUserId: owner.userId,
+      name: "Overdue",
+      workspaceId: owner.workspaceId,
+    })
+    await seedClarification(db, {
+      creator: owner.actor,
+      id: "q-new",
+      teamId: owner.teamId,
+      title: "Newer question",
+      updatedAt: ago(2),
+      workspaceId: owner.workspaceId,
+    })
+    const draftB = await seedPendingDraft(db, owner, owner.teamId, "Draft B")
+    await reStampDraft(db, draftB.id, ago(1))
+
+    const pages = await readAllPages(db, owner.actor, { limit: 2, now: NOW })
+    expect(pages.flatMap((page) => page.items).map((row) => row.id)).toEqual([
+      draftA.id,
+      "q-oldest",
+      "p-mid",
+      "q-new",
+      draftB.id,
+    ])
+    expect(pages.map((page) => identity(page))).toEqual([
+      [`agent_draft:${draftA.id}`, "intake_clarification:q-oldest"],
+      ["project_update:p-mid", "intake_clarification:q-new"],
+      [`agent_draft:${draftB.id}`],
+    ])
+    // Only the pages that have a next one carry a cursor.
+    expect(pages.slice(0, -1).every((page) => page.nextCursor !== null)).toBe(
+      true,
+    )
+    expect(pages.at(-1)?.nextCursor).toBeNull()
+  })
+
+  test("a full page without a left-over row closes the queue", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    await seedClarification(db, {
+      creator: owner.actor,
+      id: "q-1",
+      teamId: owner.teamId,
+      title: "One",
+      updatedAt: ago(4),
+      workspaceId: owner.workspaceId,
+    })
+    await seedClarification(db, {
+      creator: owner.actor,
+      id: "q-2",
+      teamId: owner.teamId,
+      title: "Two",
+      updatedAt: ago(3),
+      workspaceId: owner.workspaceId,
+    })
+    // Exactly one page: the per-source probe finds nothing after it.
+    const page = await listPendingDecisions(db, owner.actor, {
+      limit: 2,
+      now: NOW,
+    })
+    expect(page.nextCursor).toBeNull()
+
+    await seedClarification(db, {
+      creator: owner.actor,
+      id: "q-3",
+      teamId: owner.teamId,
+      title: "Three",
+      updatedAt: ago(2),
+      workspaceId: owner.workspaceId,
+    })
+    const more = await listPendingDecisions(db, owner.actor, {
+      limit: 2,
+      now: NOW,
+    })
+    expect(more.nextCursor).not.toBeNull()
+    const rest = await listPendingDecisions(db, owner.actor, {
+      cursor: more.nextCursor ?? undefined,
+      limit: 2,
+      now: NOW,
+    })
+    expect(identity(rest)).toEqual(["intake_clarification:q-3"])
+  })
+
+  test("same-instant rows from different sources keep their slots, even with equal ids", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    // The tie sits past the cadence: all three sources can stand there.
+    const draft = await seedPendingDraft(db, owner, owner.teamId, "Tied draft")
+    await reStampDraft(db, draft.id, ago(9))
+    // The draft id is pushed past the shared id: only the kind can keep the
+    // draft first (the id alone would order the tie the other way).
+    await db
+      .update(agentDraft)
+      .set({ id: "zz-shared" })
+      .where(eq(agentDraft.id, draft.id))
+    await seedClarification(db, {
+      creator: owner.actor,
+      id: "shared-id",
+      teamId: owner.teamId,
+      title: "Tied question",
+      updatedAt: ago(9),
+      workspaceId: owner.workspaceId,
+    })
+    await seedOverdueRow(db, {
+      id: "shared-id",
+      lastUpdateAt: ago(9),
+      leadUserId: owner.userId,
+      name: "Tied project",
+      workspaceId: owner.workspaceId,
+    })
+
+    // One row per page: the walk crosses the tie boundary twice and lands
+    // on each of the three rows exactly once. Same id, different sources:
+    // only the kind can tell them apart.
+    const pages = await readAllPages(db, owner.actor, { limit: 1, now: NOW })
+    expect(pages.map((page) => identity(page))).toEqual([
+      ["agent_draft:zz-shared"],
+      ["intake_clarification:shared-id"],
+      ["project_update:shared-id"],
+    ])
+  })
+
+  test("same-instant rows from one source order by id across the cursor", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    for (const id of ["tie-bbb", "tie-aaa", "tie-ccc"]) {
+      await seedClarification(db, {
+        creator: owner.actor,
+        id,
+        teamId: owner.teamId,
+        title: `Tie ${id}`,
+        updatedAt: ago(4),
+        workspaceId: owner.workspaceId,
+      })
+    }
+    const pages = await readAllPages(db, owner.actor, { limit: 1, now: NOW })
+    expect(pages.map((page) => page.items[0]?.id)).toEqual([
+      "tie-aaa",
+      "tie-bbb",
+      "tie-ccc",
+    ])
+  })
+
+  test("an item resolved between pages stays out and shifts nothing", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    for (const [id, when] of [
+      ["q-1", ago(5)],
+      ["q-2", ago(4)],
+      ["q-3", ago(3)],
+      ["q-4", ago(2)],
+    ] as const) {
+      await seedClarification(db, {
+        creator: owner.actor,
+        id,
+        teamId: owner.teamId,
+        title: `Q ${id}`,
+        updatedAt: when,
+        workspaceId: owner.workspaceId,
+      })
+    }
+    const first = await listPendingDecisions(db, owner.actor, {
+      limit: 2,
+      now: NOW,
+    })
+    expect(identity(first)).toEqual([
+      "intake_clarification:q-1",
+      "intake_clarification:q-2",
+    ])
+
+    // The third wait is answered; the second (already shown) is answered
+    // too: neither may return, and the unseen fourth must still be reached.
+    await db.update(intake).set({ status: "open" }).where(eq(intake.id, "q-3"))
+    await db.update(intake).set({ status: "open" }).where(eq(intake.id, "q-2"))
+    const second = await listPendingDecisions(db, owner.actor, {
+      cursor: first.nextCursor ?? undefined,
+      limit: 2,
+      now: NOW,
+    })
+    expect(identity(second)).toEqual(["intake_clarification:q-4"])
+  })
+
+  test("a foreign or malformed cursor never widens the scope", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const peer = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    await seedClarification(db, {
+      creator: owner.actor,
+      id: "q-own",
+      teamId: owner.teamId,
+      title: "Owned",
+      updatedAt: ago(4),
+      workspaceId: owner.workspaceId,
+    })
+    await seedClarification(db, {
+      creator: owner.actor,
+      id: "q-later",
+      teamId: owner.teamId,
+      title: "Later",
+      updatedAt: ago(3),
+      workspaceId: owner.workspaceId,
+    })
+    const page = await listPendingDecisions(db, owner.actor, {
+      limit: 1,
+      now: NOW,
+    })
+    const cursor = page.nextCursor ?? ""
+    expect(cursor).not.toBe("")
+    // The owner's own cursor pages on for the owner…
+    expect(
+      identity(
+        await listPendingDecisions(db, owner.actor, {
+          cursor,
+          limit: 1,
+          now: NOW,
+        }),
+      ),
+    ).toEqual(["intake_clarification:q-later"])
+    // …and reads empty for a member: the cursor is a position, not a key.
+    expect(
+      await listPendingDecisions(db, peer.actor, {
+        cursor,
+        limit: 1,
+        now: NOW,
+      }),
+    ).toEqual({ items: [], nextCursor: null })
+  })
+
+  test("a malformed cursor is refused, never ignored", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    for (const cursor of [
+      "x",
+      "not-a-cursor",
+      "1.agent_draft",
+      "1.nope_kind.abc",
+      "abc.agent_draft.id",
+      "1.agent_draft.a.b",
+      `1.agent_draft.${"x".repeat(65)}`,
+      "-5.agent_draft.a",
+      "1.agent_draft.a extra",
+      // Past 2^53 the timestamp is no longer an exact integer position.
+      "9007199254740993.agent_draft.a",
+      "99999999999999999.agent_draft.a",
+    ]) {
+      await expect(
+        listPendingDecisions(db, owner.actor, { cursor, now: NOW }),
+      ).rejects.toThrow("errors.pendingDecision.cursorInvalid")
+    }
+  })
+
+  test("every emitted cursor comes back accepted, exact on the extremes", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    // Epoch zero and the maximum representable instant: positions outside
+    // any human date, with valid non-uuid ids (older data shapes).
+    for (const [id, updatedAt] of [
+      ["q-zero", new Date(0)],
+      ["q-now", new Date(NOW.getTime())],
+      ["q-max", new Date(8_640_000_000_000_000)],
+    ] as const) {
+      await seedClarification(db, {
+        creator: owner.actor,
+        id,
+        teamId: owner.teamId,
+        title: `Extremes ${id}`,
+        updatedAt,
+        workspaceId: owner.workspaceId,
+      })
+    }
+    const first = await listPendingDecisions(db, owner.actor, {
+      limit: 1,
+      now: NOW,
+    })
+    expect(identity(first)).toEqual(["intake_clarification:q-zero"])
+    expect(first.nextCursor).toBe("0.intake_clarification.q-zero")
+    const second = await listPendingDecisions(db, owner.actor, {
+      cursor: first.nextCursor ?? undefined,
+      limit: 1,
+      now: NOW,
+    })
+    expect(identity(second)).toEqual(["intake_clarification:q-now"])
+    expect(second.nextCursor).toBe(
+      `${NOW.getTime()}.intake_clarification.q-now`,
+    )
+    const third = await listPendingDecisions(db, owner.actor, {
+      cursor: second.nextCursor ?? undefined,
+      limit: 1,
+      now: NOW,
+    })
+    expect(identity(third)).toEqual(["intake_clarification:q-max"])
+    expect(third.nextCursor).toBeNull()
+  })
+
+  test("the limit clamps to the inbox list's bounds", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    for (let index = 0; index < 5; index += 1) {
+      await seedClarification(db, {
+        creator: owner.actor,
+        id: `q-${index}`,
+        teamId: owner.teamId,
+        title: `Q ${index}`,
+        updatedAt: ago(6 - index),
+        workspaceId: owner.workspaceId,
+      })
+    }
+    for (const limit of [0, -3, 2.9]) {
+      const page = await listPendingDecisions(db, owner.actor, {
+        limit,
+        now: NOW,
+      })
+      // At least one row, and a fractional limit floors down.
+      expect(page.items.length).toBe(limit === 2.9 ? 2 : 1)
+    }
+    const huge = await listPendingDecisions(db, owner.actor, {
+      limit: 10_000,
+      now: NOW,
+    })
+    expect(huge.items).toHaveLength(5)
+    expect(huge.nextCursor).toBeNull()
+  })
+
+  test("recommendations and links survive into the later pages", async () => {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const created = await createProject(db, {
+      actor: owner.actor,
+      name: "Reported project",
+      now: ago(3),
+    })
+    await seedWeeklyDraftAt(db, {
+      createdAt: ago(1),
+      health: "at_risk",
+      owner,
+      projectId: created.id,
+    })
+    await seedClarification(db, {
+      creator: owner.actor,
+      id: "q-first",
+      teamId: owner.teamId,
+      title: "First",
+      updatedAt: ago(4),
+      workspaceId: owner.workspaceId,
+    })
+
+    const first = await listPendingDecisions(db, owner.actor, {
+      limit: 1,
+      now: NOW,
+    })
+    expect(identity(first)).toEqual(["intake_clarification:q-first"])
+    const second = await listPendingDecisions(db, owner.actor, {
+      cursor: first.nextCursor ?? undefined,
+      limit: 1,
+      now: NOW,
+    })
+    expect(second.items).toHaveLength(1)
+    expect(second.items[0]).toMatchObject({
+      kind: "agent_draft",
+      recommendation: "at_risk",
+      targetTitle: "Reported project",
     })
   })
 })

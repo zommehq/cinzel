@@ -32,6 +32,19 @@ PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright-cinzel E2E_PORT=<porta> CI=1
   bun run test:e2e -- --output=/tmp/<dir> <specs>
 ```
 
+Os testes de colaboração usam o hub local. Passe os specs de colaboração explicitamente e em uma invocação separada dos outros specs. Repita com `COLLAB_ENABLED=false` para os controles que exercitam o editor normal. Os shards que não selecionam os specs explicitamente rodam com a flag desligada.
+
+Para verificar a leitura e a escrita MCP antes do checkpoint no Chromium:
+
+```bash
+E2E_COLLAB_LIVE_RPC=1 bun run test:e2e -- \
+  tests/e2e/collab-project-initiative.e2e.test.ts \
+  tests/e2e/collab-artifact.e2e.test.ts \
+  --grep 'ponte MCP ao vivo' --workers=1
+```
+
+O runner usa uma chave sintética por execução, liga a ponte ao hub no loopback e posterga o checkpoint apenas nessa fixture local.
+
 Falha de timeout com a máquina sobrecarregada não prova defeito nem ausência dele. Repita só o que falhou com a carga baixa e registre a carga das duas rodadas.
 
 ### Mutação por ferramenta

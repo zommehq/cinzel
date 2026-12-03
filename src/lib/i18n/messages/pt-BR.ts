@@ -203,6 +203,18 @@ export const ptBR = {
   artifacts: {
     aiBadge: "IA",
     cancelTrash: "Cancelar",
+    collabChangesNotSaved:
+      "As últimas alterações não foram salvas. A edição ao vivo foi reiniciada.",
+    collabDenied:
+      "A edição ao vivo foi encerrada. Verifique seu acesso antes de abrir o documento novamente.",
+    collabFinish: "Concluir edição",
+    collabSaveFailed:
+      "Não foi possível salvar as últimas alterações. Elas continuam aqui e vamos tentar de novo.",
+    collabSending: "Enviando alterações…",
+    collabSynchronized: "Sincronizado",
+    collabSynchronizing: "Sincronizando…",
+    collabUnavailable:
+      "A edição ao vivo não está disponível para este texto. Use o salvamento normal.",
     compare: "Comparar",
     create: "Criar",
     createTitle: "Novo documento",
@@ -667,6 +679,9 @@ export const ptBR = {
   },
   errors: {
     live: { cursorInvalid: "Cursor de atualização inválido." },
+    pendingDecision: {
+      cursorInvalid: "Cursor da fila de decisões inválido.",
+    },
     auth: {
       signupClosed: "Cadastro fechado: o acesso é por convite",
     },
@@ -1167,7 +1182,7 @@ export const ptBR = {
     collabChangesNotSaved:
       "As últimas alterações não foram salvas. A edição ao vivo foi reiniciada.",
     collabDenied:
-      "A edição ao vivo foi encerrada. Verifique seu acesso antes de abrir a issue novamente.",
+      "A edição ao vivo foi encerrada. Verifique seu acesso antes de abrir novamente.",
     collabSaveFailed:
       "Não foi possível salvar as últimas alterações. Elas continuam aqui e vamos tentar de novo.",
     collabSynchronized: "Sincronizado",

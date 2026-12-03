@@ -1,16 +1,24 @@
 import { createMcpHandler } from "@modelcontextprotocol/server"
 import { eq } from "drizzle-orm"
+import type { ErrorKey } from "@/lib/i18n/error-keys"
 import { isTrustedOrigin, resolveTrustedOrigins } from "@/lib/trusted-origins"
 import { resolveApiActor } from "./api-actor"
 import { apiErrorResponse } from "./api-response"
 import { type AuthEnv, createAuth } from "./auth"
+import { createLiveRoomClient } from "./collab/live-room-client"
 import { kickWebhookDelivery } from "./commands/webhook-delivery"
 import { workspace } from "./db/schema"
 import { getDb } from "./db-provider"
 import { type AppEnv, getEnv } from "./env"
-import { RateLimitedError } from "./errors"
+import {
+  AppError,
+  ForbiddenError,
+  RateLimitedError,
+  TimeoutError,
+} from "./errors"
 import { appUrlBase } from "./mcp/tools/urls"
 import { MCP_TOOLSET_NAMES, parseToolsets } from "./mcp/toolsets"
+import type { McpToolContext } from "./mcp/types"
 import { describeMcpRequest, peekMcpBody } from "./mcp-request-log"
 import { createCinzelMcpServer } from "./mcp-server"
 
@@ -25,6 +33,66 @@ import { createCinzelMcpServer } from "./mcp-server"
  */
 export const MCP_REQUEST_DEADLINE_MS = 25_000
 
+type McpEnv = AuthEnv &
+  Pick<
+    AppEnv,
+    "COLLAB_ENABLED" | "COLLAB_LIVE_RPC_SECRET" | "COLLAB_LIVE_RPC_URL"
+  >
+
+function liveRoomHooks(
+  env: McpEnv,
+  actor: Awaited<ReturnType<typeof resolveApiActor>>,
+  signal: AbortSignal,
+): Pick<McpToolContext, "readLiveRoom" | "writeLiveRoom"> {
+  if (env.COLLAB_ENABLED !== "true") return {}
+  const baseUrl = env.COLLAB_LIVE_RPC_URL
+  const secret = env.COLLAB_LIVE_RPC_SECRET
+  if (!baseUrl && !secret) return {}
+
+  let client: ReturnType<typeof createLiveRoomClient>
+  try {
+    client = createLiveRoomClient({ baseUrl: baseUrl ?? "", secret })
+  } catch {
+    return {
+      readLiveRoom: async () => ({ status: "transport-error" }),
+      writeLiveRoom: async () => {
+        throw new TimeoutError()
+      },
+    }
+  }
+  const principal = {
+    credentialId: actor.credentialId,
+    signal,
+    userId: actor.userId,
+    workspaceId: actor.workspaceId,
+  }
+  return {
+    async readLiveRoom(target) {
+      const result = await client.read({ ...principal, target })
+      if (result.status === "ok" || result.status === "room-absent")
+        return result
+      if (result.status === "forbidden") return { status: "refused" }
+      return { status: "transport-error" }
+    },
+    async writeLiveRoom(input) {
+      const result = await client.write({ ...input, ...principal })
+      if (result.status === "ok" || result.status === "room-absent")
+        return result
+      if (result.status === "domain-error") {
+        throw new AppError(
+          result.key as ErrorKey,
+          result.code,
+          result.httpStatus,
+        )
+      }
+      if (result.status === "forbidden") {
+        throw new ForbiddenError("errors.workspace.forbidden")
+      }
+      throw new TimeoutError()
+    },
+  }
+}
+
 /**
  * HTTP boundary of the MCP server.
  *
@@ -37,7 +105,7 @@ export const MCP_REQUEST_DEADLINE_MS = 25_000
  */
 export async function handleMcpRequest(
   request: Request,
-  env: AuthEnv = getEnv(),
+  env: McpEnv = getEnv(),
 ): Promise<Response> {
   const origin = request.headers.get("origin")
   if (origin && !isTrustedOrigin(origin, resolveTrustedOrigins(env))) {
@@ -134,6 +202,7 @@ export async function handleMcpRequest(
         signal,
         toolsets: selection.toolsets,
         workspaceSlug: actorWorkspace?.slug ?? undefined,
+        ...liveRoomHooks(env, actor, signal),
       }),
     { keepAliveMs: 0, maxSubscriptions: 0 },
   )

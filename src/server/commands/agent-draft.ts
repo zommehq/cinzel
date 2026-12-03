@@ -10,6 +10,7 @@ import {
   weeklyProjectUpdateDraftSchema,
 } from "@/lib/weekly-update-fields"
 import { redactForAudit, truncateForAudit } from "@/server/ai/redact"
+import { contentHash } from "@/server/content-hash"
 import { generateId } from "@/server/db/id"
 import {
   activityEvent,
@@ -65,6 +66,14 @@ const artifactCreateSchema = z
 const artifactUpdateSchema = z
   .object({
     artifactId: z.string().trim().min(1),
+    /**
+     * The body base the server read when the draft was proposed (CIN-89).
+     * Stored, never model- or approval-chosen: `proposeDraft` overwrites it
+     * with the value read from the artifact row, and `applyEdits` refuses
+     * the key in approval edits. A draft stored before it keeps applying
+     * against the body its recorded version publishes.
+     */
+    baseMarkdownHash: z.string().length(64).optional(),
     bodyMarkdown: z.string().max(200_000).optional(),
     title: z.string().trim().min(1).max(200).optional(),
   })
@@ -344,7 +353,7 @@ export async function proposeDraft(
   input: { kind: AgentDraftKind; payload: unknown; run: RunRecord },
 ) {
   const run = await getRunForDraft(db, input.run.id, input.run.workspaceId)
-  const payload = parsePayload(input.kind, input.payload)
+  let payload = parsePayload(input.kind, input.payload)
   let targetId = run.contextId
   let targetType = run.contextId ? run.contextType : null
   let baseVersion: number | null = null
@@ -352,7 +361,11 @@ export async function proposeDraft(
   if (input.kind === "artifact.update") {
     const updatePayload = payload as z.infer<typeof artifactUpdateSchema>
     const [target] = await db
-      .select({ currentVersion: artifact.currentVersion, id: artifact.id })
+      .select({
+        bodyMarkdown: artifact.bodyMarkdown,
+        currentVersion: artifact.currentVersion,
+        id: artifact.id,
+      })
       .from(artifact)
       .where(
         and(
@@ -366,6 +379,12 @@ export async function proposeDraft(
     targetId = target.id
     targetType = "artifact"
     baseVersion = target.currentVersion
+    // The draft's body base is read here, from the artifact row, and wins
+    // over anything the model proposed under the same key (CIN-89).
+    payload = {
+      ...updatePayload,
+      baseMarkdownHash: await contentHash(target.bodyMarkdown),
+    }
   }
 
   if (input.kind === "issue.create") {
@@ -838,6 +857,11 @@ export async function applyDraft(
         plan = await prepareArtifactUpdate(db, actor, {
           artifactId: updatePayload.artifactId,
           bodyMarkdown: updatePayload.bodyMarkdown,
+          // The stored (server-read at propose) base rides the apply, never
+          // a value from the approval edits (CIN-89). A draft stored before
+          // the base existed carries `undefined` and is judged against the
+          // body its recorded version publishes.
+          expectedBodyMarkdownHash: updatePayload.baseMarkdownHash,
           expectedVersion: draft.baseVersion,
           now,
           title: updatePayload.title,
