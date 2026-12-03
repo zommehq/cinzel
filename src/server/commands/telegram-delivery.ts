@@ -3,7 +3,9 @@ import {
   eq,
   inArray,
   isNotNull,
+  isNull,
   notInArray,
+  or,
   type SQLWrapper,
   sql,
 } from "drizzle-orm"
@@ -329,8 +331,8 @@ export async function resolveTelegramDelivery(
 
 /**
  * End the reversible suspensions (F1), bounded and guarded, to run inside
- * the batch's gate hold before due work is chosen. One bounded read of the
- * suspended rows decides each under the current snapshot: the link, the
+ * the batch's gate hold before due work is chosen. Only suspensions ready
+ * to change state can occupy a slot in the sweep. The link, the
  * membership and the channel opt-in must still stand and the pinned cycle
  * must still exist (else the row is closed like any pre-claim refusal —
  * `link_ineligible`, and a replaced cycle never reactivates); the project
@@ -346,18 +348,18 @@ export async function reactivateSuspendedTelegramDeliveries(
   db: AppDatabase,
   input: { limit: number },
 ): Promise<number> {
+  const shouldClose = or(
+    isNull(telegramConnection.id),
+    isNull(workspaceMembership.userId),
+    sql`coalesce(${channelOptInStillOn}, 0) = 0`,
+    sql`coalesce(${overdueCyclePinned}, 0) = 0`,
+  )
   const verdicts = await db
     .select({
       id: telegramDelivery.id,
       verdict: sql<string>`case
-        when ${telegramConnection.id} is null
-          or ${workspaceMembership.userId} is null
-          or coalesce(${channelOptInStillOn}, 0) = 0
-          or coalesce(${overdueCyclePinned}, 0) = 0
-        then 'close'
-        when coalesce(${overdueProjectStillWaiting}, 0) = 1
-        then 'reactivate'
-        else 'keep'
+        when ${shouldClose} then 'close'
+        else 'reactivate'
       end`,
     })
     .from(telegramDelivery)
@@ -387,8 +389,10 @@ export async function reactivateSuspendedTelegramDeliveries(
       and(
         eq(telegramDelivery.lastError, telegramDecisionSuspended),
         eq(telegramDelivery.status, "pending"),
+        or(shouldClose, overdueProjectStillWaiting),
       ),
     )
+    .orderBy(telegramDelivery.nextAttemptAt, telegramDelivery.id)
     .limit(input.limit)
   const reactivate = verdicts
     .filter((row) => row.verdict === "reactivate")

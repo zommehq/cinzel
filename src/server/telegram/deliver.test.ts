@@ -50,7 +50,11 @@ import {
   TelegramRetryableError,
   TelegramTransportError,
 } from "./bot-api"
-import { deliverDueTelegram, type TelegramPrepareMessage } from "./deliver"
+import {
+  deliverDueTelegram,
+  type TelegramPrepareMessage,
+  telegramDeliveryBatch,
+} from "./deliver"
 import { prepareTelegramMessage } from "./message"
 
 /**
@@ -2002,6 +2006,51 @@ describe("decision notices through the real resolver (CIN-140)", () => {
       .select({ attempts: telegramDelivery.attempts })
       .from(telegramDelivery)
     expect(finalRow?.attempts).toBe(2)
+  })
+
+  test("a reopened cycle gets its turn behind a full batch still suspended", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const { bot, calls } = makeBot()
+    for (let index = 0; index < telegramDeliveryBatch; index++) {
+      const parked = await queueOverdueNotice(
+        db,
+        base,
+        `Parked project ${index}`,
+      )
+      await interruptProject(db, base, parked, "complete", NOW)
+    }
+    const originalBatch = await runDeliver(db, bot, { now: NOW })
+    expect(originalBatch.suspended).toBe(telegramDeliveryBatch)
+
+    const reopened = await queueOverdueNotice(db, base, "Reopened project")
+    await interruptProject(db, base, reopened, "complete", NOW)
+    const [reopenedRow] = await db
+      .select({ id: telegramDelivery.id })
+      .from(telegramDelivery)
+      .innerJoin(activityEvent, eq(activityEvent.id, telegramDelivery.eventId))
+      .where(eq(activityEvent.targetId, reopened))
+    if (!reopenedRow) throw new Error("Missing queued reminder")
+    const next = new Date(NOW.getTime() + 1)
+    await db
+      .update(telegramDelivery)
+      .set({ nextAttemptAt: next })
+      .where(eq(telegramDelivery.id, reopenedRow.id))
+    expect((await runDeliver(db, bot, { now: next })).suspended).toBe(1)
+    expect(calls).toHaveLength(0)
+
+    await restoreProjectState(db, base, reopened, "complete", NOW2)
+    const resumed = await runDeliver(db, bot, { now: NOW2 })
+    expect(resumed).toMatchObject({ discarded: 0, succeeded: 1, suspended: 0 })
+    expect(calls).toHaveLength(1)
+    expect(await rowState(db, reopenedRow.id)).toMatchObject({
+      status: "succeeded",
+    })
+    const stillSuspended = await db
+      .select()
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.lastError, SUSPENDED))
+    expect(stillSuspended).toHaveLength(telegramDeliveryBatch)
   })
 
   test("the sweep leaves other occurrences exactly as they were", async () => {
