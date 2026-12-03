@@ -19,6 +19,7 @@ import {
   ATTACHMENT_STATUSES,
   ATTACHMENT_TARGET_TYPES,
 } from "@/lib/attachment-fields"
+import { githubCiStates, githubPrStates } from "@/lib/github-pr"
 import { INTAKE_ORIGINS, INTAKE_STATUSES } from "@/lib/intake-fields"
 import { ISSUE_SUBSCRIPTION_STATES } from "@/lib/issue-subscription-fields"
 import {
@@ -1759,5 +1760,249 @@ export const webhookDelivery = sqliteTable(
     index("webhook_delivery_pending_lease_idx")
       .on(table.webhookId, table.leaseUntil)
       .where(sql`${table.status} = 'pending'`),
+  ],
+)
+
+// One private-chat link per human membership (CIN-76). `membershipId` is the
+// anchor: removing the membership cascades the link away, and a later invite
+// gets a fresh membership row and inherits nothing. `id` is the stable link
+// identity while it lives, so a future delivery can name the link that
+// authorized it; after a disconnect the next link is a new row, hence a new
+// id. `chatIdCipher` is the AEAD seal of the Telegram chat id (domain key,
+// AAD = this id) and never leaves the delivery path; `startCodeDigest` and
+// `startCodeExpiresAt` hold the single-use `/start` code state, so an
+// unconsumed link is `pending` and a consumed one carries the cipher only.
+// `authVersion` is the opaque version of the delivery authorization: it is
+// re-issued on every effective confirmation (so the chat can change under a
+// stable id and queued rows pin the authorization that allowed them), stays
+// null while no chat is active, and — with the 0045 backfill — is non-null
+// exactly where `chatIdCipher` is.
+export const telegramConnection = sqliteTable(
+  "telegram_connection",
+  {
+    chatIdCipher: text("chatIdCipher"),
+    createdAt: integer("createdAt", { mode: "timestamp_ms" }).notNull(),
+    id: text("id").primaryKey(),
+    membershipId: text("membershipId")
+      .notNull()
+      .references(() => workspaceMembership.id, { onDelete: "cascade" }),
+    startCodeDigest: text("startCodeDigest"),
+    startCodeExpiresAt: integer("startCodeExpiresAt", {
+      mode: "timestamp_ms",
+    }),
+    updatedAt: integer("updatedAt", { mode: "timestamp_ms" }).notNull(),
+    userId: text("userId")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    workspaceId: text("workspaceId")
+      .notNull()
+      .references(() => workspace.id, { onDelete: "cascade" }),
+    // Listed last: 0045 adds it to the existing table (physical order, the
+    // one positional `insertWhen` writes follow).
+    authVersion: text("authVersion"),
+  },
+  (table) => [
+    uniqueIndex("telegram_connection_user_workspace_uq").on(
+      table.userId,
+      table.workspaceId,
+    ),
+    uniqueIndex("telegram_connection_start_code_digest_uq").on(
+      table.startCodeDigest,
+    ),
+    index("telegram_connection_workspace_id_idx").on(table.workspaceId),
+  ],
+)
+
+// The Telegram delivery queue (CIN-76), the private-chat counterpart of
+// `webhook_delivery`: one row per (link, activity event), queued by the
+// same batch as the event (`telegramDeliveryInsert` in
+// `commands/notification`) and read back by the future delivery worker
+// through `resolveTelegramDelivery` in `commands/telegram-delivery`.
+// `connectionId` + `authVersion` pin the row to the authorization that
+// allowed it: the worker revalidates both, plus
+// the live membership and the channel opt-in, in one snapshot, before it
+// opens the cipher — rotating, disconnecting or losing the membership makes
+// the row ineligible, and losing the membership or the link deletes the row
+// outright (cascade). No chat id, token, payload or message text sits here.
+// `leaseUntil` is the claim; `lastError` is a short constant code only.
+export const telegramDelivery = sqliteTable(
+  "telegram_delivery",
+  {
+    attempts: integer("attempts").notNull().default(0),
+    authVersion: text("authVersion").notNull(),
+    connectionId: text("connectionId")
+      .notNull()
+      .references(() => telegramConnection.id, { onDelete: "cascade" }),
+    createdAt: integer("createdAt", { mode: "timestamp_ms" }).notNull(),
+    deliveredAt: integer("deliveredAt", { mode: "timestamp_ms" }),
+    eventId: text("eventId")
+      .notNull()
+      .references(() => activityEvent.id, { onDelete: "cascade" }),
+    id: text("id").primaryKey(),
+    lastAttemptAt: integer("lastAttemptAt", { mode: "timestamp_ms" }),
+    lastError: text("lastError"),
+    leaseUntil: integer("leaseUntil", { mode: "timestamp_ms" }),
+    nextAttemptAt: integer("nextAttemptAt", { mode: "timestamp_ms" }).notNull(),
+    status: text("status", { enum: ["pending", "succeeded", "failed"] })
+      .notNull()
+      .default("pending"),
+    userId: text("userId")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    workspaceId: text("workspaceId")
+      .notNull()
+      .references(() => workspace.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    check(
+      "telegram_delivery_limits_check",
+      sql`(${table.status} in ('pending', 'succeeded', 'failed')) and (${table.attempts} >= 0) and (${table.lastError} is null or length(${table.lastError}) between 1 and 64) and (length(${table.authVersion}) between 1 and 64)`,
+    ),
+    uniqueIndex("telegram_delivery_connection_event_uq").on(
+      table.connectionId,
+      table.eventId,
+    ),
+    index("telegram_delivery_due_idx").on(table.status, table.nextAttemptAt),
+    // Pending-only index behind the backlog cap (0045): the fan-out counts
+    // a link's backlog bounded, and the future head claim seeks each link's
+    // first due pending row, both bounded per connection.
+    index("telegram_delivery_pending_head_idx")
+      .on(table.connectionId, table.nextAttemptAt, table.id)
+      .where(sql`${table.status} = 'pending'`),
+  ],
+)
+
+// The Telegram polling cursor and lease (CIN-76): one row per bot, keyed by
+// the bot's public numeric identity — the token's stable decimal prefix,
+// public by nature and no secret. `lastUpdateId` is the `getUpdates` position
+// already safe to confirm to Telegram (0: nothing consumed yet, so the next
+// read goes without an offset); `lastProgressAt` is the last instant the
+// position moved, which arms the no-progress reset that accepts a fresh
+// update sequence. `leaseOwner` is the opaque random token of the poll
+// holding the claim and `leaseUntil` the instant its claim dies: a crashed
+// holder is retaken after expiry, and every write of a holder is guarded by
+// its own token, so a late holder can neither advance the cursor nor release
+// another's lease. Strictly operational fields: no token, code, chat id,
+// message or payload lives here. Owned by `src/server/telegram/poll-updates`.
+export const telegramPollCursor = sqliteTable(
+  "telegram_poll_cursor",
+  {
+    botId: text("botId").primaryKey(),
+    lastProgressAt: integer("lastProgressAt", {
+      mode: "timestamp_ms",
+    }).notNull(),
+    lastUpdateId: integer("lastUpdateId").notNull(),
+    leaseOwner: text("leaseOwner"),
+    leaseUntil: integer("leaseUntil", { mode: "timestamp_ms" }),
+  },
+  (table) => [
+    check(
+      "telegram_poll_cursor_limits_check",
+      sql`${table.lastUpdateId} >= 0 and ${table.botId} not glob '*[^0-9]*' and length(${table.botId}) between 1 and 20 and substr(${table.botId}, 1, 1) <> '0' and ((${table.leaseOwner} is null and ${table.leaseUntil} is null) or (${table.leaseOwner} is not null and ${table.leaseUntil} is not null and length(${table.leaseOwner}) between 1 and 64))`,
+    ),
+  ],
+)
+
+// The per-bot gate of the Telegram delivery worker (CIN-76, 0047): the
+// durable counterpart of the batch lease, separate from the queue and from
+// the polling cursor. One row per bot, keyed by the public decimal bot id —
+// the only identity kept here, no chat, cipher, payload or transport text.
+// `leaseOwner` is an opaque token held by the one run whose batch may write
+// the gate; every gate write checks it, so a worker whose lease expired
+// cannot stamp a cooldown or a 429 deferral after another instance took
+// over. `nextBatchAt` is the earliest instant a batch may claim: the cooldown
+// after the batch's last send attempt and every 429 `retry_after` land on it,
+// which is how a pause survives the process and holds for every instance.
+export const telegramDeliveryGate = sqliteTable(
+  "telegram_delivery_gate",
+  {
+    botId: text("botId").primaryKey(),
+    leaseOwner: text("leaseOwner"),
+    leaseUntil: integer("leaseUntil", { mode: "timestamp_ms" }),
+    nextBatchAt: integer("nextBatchAt", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    check(
+      "telegram_delivery_gate_limits_check",
+      sql`(length(${table.botId}) between 1 and 20) and (${table.leaseOwner} is null or length(${table.leaseOwner}) between 1 and 64)`,
+    ),
+  ],
+)
+
+// The GitHub pull-request link of an issue (CIN-139): at most one active
+// link per issue (`issue_github_pr_issue_uq`), identified by the row's own
+// opaque `id`. A replacement deletes the row and inserts a fresh one in the
+// same batch, so every new link carries a new identity and an empty cache —
+// a scheduler still reading the old row cannot revive it. `prUrl` is the
+// canonical form rebuilt by `src/lib/github-pr.ts`, never the pasted input;
+// `installationId` + `repositoryId` pin the link to the workspace grant
+// checked at write time. `availability` turns to 'revoked' when a scheduler
+// read learns access was cut; a read also re-checks the live grant and hides
+// everything below it when the grant is gone. The rest is the scheduler's
+// cache, empty on insert (initial transition: 'available', every cache field
+// null, `nextReadAt` at the link instant, so the first read is due at once):
+// PR state, head SHA, the aggregated check state, the last successful read
+// and when the next one is due. Installation lease and cooldown belong to
+// the scheduling slice. No token or GitHub payload field lives here.
+export const issueGithubPr = sqliteTable(
+  "issue_github_pr",
+  {
+    availability: text("availability", { enum: ["available", "revoked"] })
+      .notNull()
+      .default("available"),
+    checkState: text("checkState", { enum: githubCiStates }),
+    createdAt: integer("createdAt", { mode: "timestamp_ms" }).notNull(),
+    // Consecutive failed reads of this occurrence (CIN-139 tick): a success
+    // or a replacement resets it, and the authorized read turns three into
+    // an `unavailable` projection while the grant itself keeps holding.
+    failStreak: integer("failStreak").notNull().default(0),
+    headSha: text("headSha"),
+    id: text("id").primaryKey(),
+    installationId: text("installationId").notNull(),
+    issueId: text("issueId")
+      .notNull()
+      .references(() => issue.id, { onDelete: "cascade" }),
+    lastReadAt: integer("lastReadAt", { mode: "timestamp_ms" }),
+    nextReadAt: integer("nextReadAt", { mode: "timestamp_ms" }),
+    prNumber: integer("prNumber").notNull(),
+    prState: text("prState", { enum: githubPrStates }),
+    prUrl: text("prUrl").notNull(),
+    repositoryId: text("repositoryId").notNull(),
+    workspaceId: text("workspaceId")
+      .notNull()
+      .references(() => workspace.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    check(
+      "issue_github_pr_limits_check",
+      sql`${table.installationId} not glob '*[^0-9]*' and length(${table.installationId}) between 1 and 20 and substr(${table.installationId}, 1, 1) <> '0' and length(${table.repositoryId}) between 1 and 64 and ${table.prNumber} >= 1 and length(${table.prUrl}) between 20 and 256 and ${table.prUrl} glob 'https://github.com/*' and (${table.prState} is null or ${table.prState} in ('open', 'closed', 'merged')) and (${table.checkState} is null or ${table.checkState} in ('none', 'pending', 'failed', 'succeeded', 'neutral', 'unknown')) and ${table.availability} in ('available', 'revoked') and (${table.headSha} is null or (length(${table.headSha}) = 40 and ${table.headSha} not glob '*[^0-9a-f]*'))`,
+    ),
+    uniqueIndex("issue_github_pr_issue_uq").on(table.issueId),
+    index("issue_github_pr_workspace_id_idx").on(table.workspaceId),
+    index("issue_github_pr_due_idx").on(table.availability, table.nextReadAt),
+  ],
+)
+
+/**
+ * The durable scheduling state of one GitHub App installation (CIN-139).
+ * `leaseToken` and `leaseExpiresAt` travel together (the check below refuses
+ * a half lease): the tick claims them, concludes and releases under the
+ * token, and a crashed holder is recovered by expiry alone.
+ * `cooldownUntil` is the rate-limit pause shared by every link of the
+ * installation, across processes: admission compares it before any fetch.
+ */
+export const githubPrInstallation = sqliteTable(
+  "github_pr_installation",
+  {
+    cooldownUntil: integer("cooldownUntil", { mode: "timestamp_ms" }),
+    installationId: text("installationId").primaryKey(),
+    leaseExpiresAt: integer("leaseExpiresAt", { mode: "timestamp_ms" }),
+    leaseToken: text("leaseToken"),
+  },
+  (table) => [
+    check(
+      "github_pr_installation_limits_check",
+      sql`${table.installationId} not glob '*[^0-9]*' and length(${table.installationId}) between 1 and 20 and substr(${table.installationId}, 1, 1) <> '0' and (${table.leaseToken} is null or (length(${table.leaseToken}) = 32 and ${table.leaseToken} not glob '*[^0-9a-f]*')) and ((${table.leaseToken} is null and ${table.leaseExpiresAt} is null) or (${table.leaseToken} is not null and ${table.leaseExpiresAt} is not null))`,
+    ),
   ],
 )

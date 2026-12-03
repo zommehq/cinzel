@@ -740,6 +740,125 @@ describe("reads run through the commands", () => {
     expect(parseText(stillDefault).commented).toBe(true)
   })
 
+  test("get_notification_preferences channel telegram is opt-in and independent of the inbox", async () => {
+    const { actor, db, workspaceId } = await seed([
+      "preferences:write",
+      "workspace:read",
+    ])
+    // The explicit inbox channel equals the historical channel-less call,
+    // all-on with nothing stored.
+    const inbox = parseText(
+      await runTool(
+        byId("get_notification_preferences"),
+        { actor, db },
+        { channel: "inbox" },
+      ),
+    )
+    const legacy = parseText(
+      await runTool(byId("get_notification_preferences"), { actor, db }, {}),
+    )
+    expect(legacy).toEqual(inbox)
+    expect(Object.values(inbox).every((value) => value === true)).toBe(true)
+    // Telegram with nothing stored: every event off (opt-in, CIN-76).
+    const telegram = parseText(
+      await runTool(
+        byId("get_notification_preferences"),
+        { actor, db },
+        { channel: "telegram" },
+      ),
+    )
+    expect(Object.values(telegram).every((value) => value === false)).toBe(true)
+    // A telegram opt-in round-trips through the write tool and does not
+    // touch the inbox side of the same event.
+    await runTool(
+      byId("set_notification_preference"),
+      { actor, db },
+      {
+        channel: "telegram",
+        enabled: true,
+        event: "commented",
+      },
+    )
+    const tgAfter = parseText(
+      await runTool(
+        byId("get_notification_preferences"),
+        { actor, db },
+        { channel: "telegram" },
+      ),
+    )
+    expect(tgAfter.commented).toBe(true)
+    expect(tgAfter.assigned).toBe(false)
+    expect(
+      parseText(
+        await runTool(byId("get_notification_preferences"), { actor, db }, {}),
+      ).commented,
+    ).toBe(true)
+    // The other direction: an inbox opt-out leaves telegram at its own value.
+    await runTool(
+      byId("set_notification_preference"),
+      { actor, db },
+      {
+        enabled: false,
+        event: "assigned",
+      },
+    )
+    expect(
+      parseText(
+        await runTool(
+          byId("get_notification_preferences"),
+          { actor, db },
+          { channel: "telegram" },
+        ),
+      ).assigned,
+    ).toBe(false)
+    expect(
+      parseText(
+        await runTool(byId("get_notification_preferences"), { actor, db }, {}),
+      ).assigned,
+    ).toBe(false)
+    // Person isolation: another member reads their own (all-off) telegram.
+    const bruno = await seedMember(db, {
+      name: "Bruno",
+      now,
+      role: "member",
+      workspaceId,
+    })
+    const memberActor: McpActor = {
+      ...bruno.actor,
+      credentialId: "key_b",
+      kind: "ai_agent",
+      scopes: ["workspace:read"],
+    }
+    expect(
+      parseText(
+        await runTool(
+          byId("get_notification_preferences"),
+          { actor: memberActor, db },
+          { channel: "telegram" },
+        ),
+      ).commented,
+    ).toBe(false)
+    // Workspace isolation: the same user's row of another workspace is not
+    // read here (a fresh workspace shows the all-off default).
+    const other = await otherWorkspace(db)
+    expect(
+      parseText(
+        await runTool(
+          byId("get_notification_preferences"),
+          { actor: other.actor, db },
+          { channel: "telegram" },
+        ),
+      ).commented,
+    ).toBe(false)
+    // A refusal: the closed enum rejects an unsupported channel at the
+    // published schema.
+    expect(
+      byId("get_notification_preferences").input.safeParse({
+        channel: "sms",
+      }).success,
+    ).toBe(false)
+  })
+
   test("list_workspace_activity pages the feed with target, actor and event filters", async () => {
     const { actor, db, teamId } = await seed([
       "issues:write",

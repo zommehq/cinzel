@@ -23,6 +23,19 @@ export const secretEnvNames = [
   "CINZEL_ROOT_TOKEN",
   "ATTACHMENTS_S3_ACCESS_KEY_ID",
   "ATTACHMENTS_S3_SECRET_ACCESS_KEY",
+  // CIN-89: the vault supplies this one to the worker; if the operator's own
+  // environment carries the value, installer output must still mask it.
+  "COLLAB_LIVE_RPC_SECRET",
+  // CIN-76: same rule for the Telegram bot token — the vault carries it to
+  // the worker, and a value the operator's environment happens to hold must
+  // never surface in installer or subprocess logs.
+  "TELEGRAM_BOT_TOKEN",
+  // CIN-139: same rule for the GitHub App material — the vault carries the
+  // private key and the bindings (which may name private repositories) to
+  // the worker, and a value the operator's environment happens to hold must
+  // never surface in installer or subprocess logs.
+  "GITHUB_APP_PRIVATE_KEY",
+  "GITHUB_APP_BINDINGS",
 ] as const
 
 export type SecretEnvName = (typeof secretEnvNames)[number]

@@ -1,5 +1,8 @@
+import { Buffer } from "node:buffer"
 import { asc, eq, sql } from "drizzle-orm"
 import { describe, expect, test } from "vitest"
+import type { ApiScope } from "@/server/api-scopes"
+import { contentHash } from "@/server/content-hash"
 import {
   activityEvent,
   agentRun,
@@ -14,6 +17,9 @@ import {
   seedMember,
   seedOwner,
 } from "@/server/test/memory-db"
+import { ARTIFACT_TOOLS } from "../mcp/tools/artifacts"
+import { type McpActor, runTool } from "../mcp-tools"
+import type { WorkspaceActor } from "./actor"
 import { startAgentRun } from "./agent-run"
 import {
   createArtifact,
@@ -28,6 +34,7 @@ import {
   unlinkArtifact,
   updateArtifact,
 } from "./artifact"
+import { checkpointArtifactCollab, openArtifactCollab } from "./collab-artifact"
 import { createInitiative } from "./initiative"
 import { createIntake } from "./intake"
 import { createIssue } from "./issue"
@@ -1842,5 +1849,324 @@ describe("artifact commands", () => {
     expect(bySpec.items.map((item) => item.id)).toEqual([spec.id])
     // The kinds survive a round trip through the detail view.
     expect((await getArtifact(db, owner.actor, doc.id)).kind).toBe("doc")
+  })
+})
+
+describe("artifact write base (CIN-89)", () => {
+  const toolById = (id: string) => {
+    const item = ARTIFACT_TOOLS.find((candidate) => candidate.id === id)
+    if (!item) throw new Error(`unknown tool ${id}`)
+    return item
+  }
+  const toolText = (result: { content: Array<{ text?: string }> }) =>
+    JSON.parse(result.content[0]?.text ?? "null") as Record<string, unknown>
+
+  /** One silent room step, in the shape the hub sends it: the body moves
+   * while the artifact stays at its published version. */
+  function hubCheckpoint(input: {
+    actor: WorkspaceActor
+    artifactId: string
+    bodyMarkdown: string
+    db: ReturnType<typeof createMemoryDb>
+    observedBodyMarkdown: string
+    now: Date
+  }) {
+    return checkpointArtifactCollab(input.db, input.actor, {
+      artifactId: input.artifactId,
+      bodyMarkdown: input.bodyMarkdown,
+      contributorUserIds: [input.actor.userId],
+      generation: "generation-1",
+      now: input.now,
+      observedBodyMarkdown: input.observedBodyMarkdown,
+      state: Buffer.from("room-state"),
+    })
+  }
+
+  async function seeded(bodyMarkdown = "base body") {
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    const member = await seedMember(db, {
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    const created = await createArtifact(db, owner.actor, {
+      bodyMarkdown,
+      kind: "doc",
+      title: "Write base",
+    })
+    return { created, db, member, owner }
+  }
+
+  test("the detail carries the hash of the current body, refreshed by each write", async () => {
+    const { created, db, owner } = await seeded()
+    const detail = await getArtifact(db, owner.actor, created.id)
+    expect(detail.bodyMarkdownHash).toBe(await contentHash("base body"))
+    const saved = await updateArtifact(db, owner.actor, {
+      artifactId: created.id,
+      bodyMarkdown: "first body",
+      expectedBodyMarkdownHash: detail.bodyMarkdownHash,
+      expectedVersion: detail.currentVersion,
+    })
+    expect(saved.bodyMarkdownHash).toBe(await contentHash("first body"))
+    const reread = await getArtifact(db, owner.actor, created.id)
+    expect(reread.bodyMarkdownHash).toBe(await contentHash("first body"))
+  })
+
+  test("a body update carrying the current hash lands and records the version", async () => {
+    const { created, db, owner } = await seeded()
+    const base = await contentHash("base body")
+    const saved = await updateArtifact(db, owner.actor, {
+      artifactId: created.id,
+      bodyMarkdown: "agent body",
+      expectedBodyMarkdownHash: base,
+    })
+    expect(saved).toMatchObject({
+      bodyMarkdown: "agent body",
+      currentVersion: 2,
+    })
+    expect(await versionsForArtifact(db, created.id)).toHaveLength(2)
+  })
+
+  test("a stale body hash is refused and keeps the body, version and events", async () => {
+    const { created, db, member, owner } = await seeded()
+    const staleBase = await contentHash("base body")
+    await hubCheckpoint({
+      actor: member.actor,
+      db,
+      artifactId: created.id,
+      bodyMarkdown: "hub edit",
+      observedBodyMarkdown: "base body",
+      now: new Date(Date.now() + 60_000),
+    })
+    const eventCount = (await eventsForArtifact(db, created.id)).length
+
+    await expect(
+      updateArtifact(db, owner.actor, {
+        artifactId: created.id,
+        bodyMarkdown: "agent body",
+        expectedBodyMarkdownHash: staleBase,
+        expectedVersion: 1,
+      }),
+    ).rejects.toMatchObject({
+      key: "errors.artifact.versionConflict",
+      status: 409,
+    })
+    await expect(
+      getArtifact(db, owner.actor, created.id),
+    ).resolves.toMatchObject({
+      bodyMarkdown: "hub edit",
+      currentVersion: 1,
+    })
+    expect(await versionsForArtifact(db, created.id)).toHaveLength(1)
+    expect(await eventsForArtifact(db, created.id)).toHaveLength(eventCount)
+  })
+
+  test("a malformed body hash is refused and preserves the current text", async () => {
+    const { created, db, owner } = await seeded()
+    await expect(
+      updateArtifact(db, owner.actor, {
+        artifactId: created.id,
+        bodyMarkdown: "agent body",
+        expectedBodyMarkdownHash: "not-a-sha",
+      }),
+    ).rejects.toMatchObject({ status: 409 })
+    await expect(
+      getArtifact(db, owner.actor, created.id),
+    ).resolves.toMatchObject({ bodyMarkdown: "base body" })
+  })
+
+  test("a legacy body update conflicts while the body diverged from its published version", async () => {
+    const { created, db, member, owner } = await seeded()
+    await hubCheckpoint({
+      actor: member.actor,
+      db,
+      artifactId: created.id,
+      bodyMarkdown: "hub edit",
+      observedBodyMarkdown: "base body",
+      now: new Date(Date.now() + 60_000),
+    })
+    await expect(
+      updateArtifact(db, owner.actor, {
+        artifactId: created.id,
+        bodyMarkdown: "agent body",
+      }),
+    ).rejects.toMatchObject({
+      key: "errors.artifact.versionConflict",
+      status: 409,
+    })
+    await expect(
+      getArtifact(db, owner.actor, created.id),
+    ).resolves.toMatchObject({ bodyMarkdown: "hub edit" })
+  })
+
+  test("a legacy body update still lands while the body matches its published version", async () => {
+    const { created, db, owner } = await seeded()
+    const saved = await updateArtifact(db, owner.actor, {
+      artifactId: created.id,
+      bodyMarkdown: "agent body",
+    })
+    expect(saved).toMatchObject({
+      bodyMarkdown: "agent body",
+      currentVersion: 2,
+    })
+  })
+
+  test("title, status and owner changes are never blocked by a diverged body", async () => {
+    const { created, db, member, owner } = await seeded()
+    await hubCheckpoint({
+      actor: member.actor,
+      db,
+      artifactId: created.id,
+      bodyMarkdown: "hub edit",
+      observedBodyMarkdown: "base body",
+      now: new Date(Date.now() + 60_000),
+    })
+    const saved = await updateArtifact(db, owner.actor, {
+      artifactId: created.id,
+      expectedBodyMarkdownHash: "0".repeat(64),
+      status: "published",
+      title: "Renamed anyway",
+    })
+    // The bogus hash is never consulted (no bodyMarkdown in the write); the
+    // title change bumps the version and records the room's body unchanged.
+    expect(saved).toMatchObject({
+      bodyMarkdown: "hub edit",
+      currentVersion: 2,
+      status: "published",
+      title: "Renamed anyway",
+    })
+  })
+
+  test("a checkpoint landing between the read and the batch conflicts the body write", async () => {
+    // The race the guard must catch: the base was valid at the read, the
+    // room moved before the batch ran.
+    const { created, db, member, owner } = await seeded()
+    const base = await contentHash("base body")
+    const raced = beforeFirstBatch(db, async () => {
+      await hubCheckpoint({
+        actor: member.actor,
+        artifactId: created.id,
+        bodyMarkdown: "hub edit",
+        db,
+        observedBodyMarkdown: "base body",
+        now: new Date(Date.now() + 60_000),
+      })
+    })
+    await expect(
+      updateArtifact(raced, owner.actor, {
+        artifactId: created.id,
+        bodyMarkdown: "agent body",
+        expectedBodyMarkdownHash: base,
+        expectedVersion: 1,
+      }),
+    ).rejects.toMatchObject({ key: "errors.artifact.versionConflict" })
+    await expect(
+      getArtifact(db, owner.actor, created.id),
+    ).resolves.toMatchObject({ bodyMarkdown: "hub edit" })
+  })
+
+  test("a body-only move after the read conflicts through the batch's body pin", async () => {
+    // Discriminates the body pinned in the write guard: a write that moved
+    // the text without touching the version keeps the stale write out.
+    const { created, db, owner } = await seeded()
+    const base = await contentHash("base body")
+    const raced = beforeFirstBatch(db, async () => {
+      await db
+        .update(artifact)
+        .set({ bodyMarkdown: "silent move" })
+        .where(eq(artifact.id, created.id))
+    })
+    await expect(
+      updateArtifact(raced, owner.actor, {
+        artifactId: created.id,
+        bodyMarkdown: "agent body",
+        expectedBodyMarkdownHash: base,
+        expectedVersion: 1,
+      }),
+    ).rejects.toMatchObject({ key: "errors.artifact.versionConflict" })
+    await expect(
+      getArtifact(db, owner.actor, created.id),
+    ).resolves.toMatchObject({ bodyMarkdown: "silent move" })
+  })
+
+  test("update_artifact through the real MCP entry keeps the live room's text", async () => {
+    const { created, db, member, owner } = await seeded("v one")
+    const agent: McpActor = {
+      ...owner.actor,
+      credentialId: "key_1",
+      kind: "ai_agent",
+      scopes: ["artifacts:read", "artifacts:write"] as ApiScope[],
+    }
+    // Two human sessions open the room; one edits and checkpoints.
+    expect(
+      (await openArtifactCollab(db, owner.actor, { artifactId: created.id }))
+        .readOnly,
+    ).toBe(false)
+    const opened = await openArtifactCollab(db, member.actor, {
+      artifactId: created.id,
+    })
+    expect(opened.bodyMarkdownHash).toBe(await contentHash("v one"))
+    const before = toolText(
+      await runTool(
+        toolById("get_artifact"),
+        { actor: agent, db },
+        { artifactId: created.id },
+      ),
+    )
+    expect(before.bodyMarkdownHash).toBe(await contentHash("v one"))
+    await hubCheckpoint({
+      actor: member.actor,
+      db,
+      artifactId: created.id,
+      bodyMarkdown: "human edit",
+      observedBodyMarkdown: "v one",
+      now: new Date(Date.now() + 60_000),
+    })
+    const stale = await runTool(
+      toolById("update_artifact"),
+      { actor: agent, db },
+      {
+        artifactId: created.id,
+        bodyMarkdown: "agent edit",
+        expectedBodyMarkdownHash: before.bodyMarkdownHash,
+        expectedVersion: before.currentVersion,
+      },
+    )
+    expect(stale.isError).toBe(true)
+    expect(toolText(stale)).toEqual({
+      code: "CONFLICT",
+      key: "errors.artifact.versionConflict",
+    })
+    const fresh = toolText(
+      await runTool(
+        toolById("get_artifact"),
+        { actor: agent, db },
+        { artifactId: created.id },
+      ),
+    )
+    expect(fresh).toMatchObject({ bodyMarkdown: "human edit" })
+    const retried = await runTool(
+      toolById("update_artifact"),
+      { actor: agent, db },
+      {
+        artifactId: created.id,
+        bodyMarkdown: "merged edit",
+        expectedBodyMarkdownHash: fresh.bodyMarkdownHash,
+        expectedVersion: fresh.currentVersion,
+      },
+    )
+    expect(retried.isError).toBeFalsy()
+    expect(toolText(retried)).toMatchObject({ bodyMarkdown: "merged edit" })
+    const input = toolById("update_artifact").input
+    expect(
+      input.safeParse({
+        artifactId: "a",
+        expectedBodyMarkdownHash: "z".repeat(64),
+      }).success,
+    ).toBe(true)
+    expect(
+      input.safeParse({ artifactId: "a", expectedBodyMarkdownHash: "z" })
+        .success,
+    ).toBe(false)
   })
 })

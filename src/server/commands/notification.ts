@@ -10,10 +10,13 @@ import {
 import { alias } from "drizzle-orm/sqlite-core"
 import type { IssueSubscriptionState } from "@/lib/issue-subscription-fields"
 import {
+  channelNotificationPreferenceKey,
+  type NotificationChannel,
   notificationActivityTypes,
   notificationEvents,
   notificationPreferenceKey,
   notificationPreferenceOff,
+  notificationPreferenceOn,
 } from "@/lib/notification-fields"
 import {
   activityEvent,
@@ -25,6 +28,8 @@ import {
   issueSubscription,
   notification,
   project,
+  telegramConnection,
+  telegramDelivery,
   user,
   userPreference,
   workspaceMembership,
@@ -32,6 +37,7 @@ import {
 import { NotFoundError, ValidationError } from "@/server/errors"
 import { projectActivityPayload } from "./activity-payload"
 import type { WorkspaceActor } from "./actor"
+import { telegramDecisionSuspended } from "./telegram-delivery"
 import type { AppDatabase } from "./types"
 import { webhookFanOut } from "./webhook"
 
@@ -45,6 +51,24 @@ export const notificationIdsMax = 100
  * it whatever a writer does with hundreds of issues.
  */
 export const notificationsPerUserMax = 500
+
+/**
+ * Pending rows kept per Telegram link, the private-chat counterpart of
+ * `webhookPendingCap` (same value, separate backlog): a link whose queue is
+ * that deep stops taking new rows, in-batch rows included, so a fan-out can
+ * never grow a queue a consumer is not draining.
+ *
+ * Admission uses two limits (F1): pending rows the worker can act on — those
+ * without a reversible `decision_suspended` park — count toward this
+ * limit, and every pending row counts toward a hard total ceiling of twice
+ * it. A parked suspension is not backlog the consumer is failing to drain
+ * (the sweep, not the due scan, owns it), so suspensions never hold the
+ * actionable quota: a link whose parks alone reached the per-kind ceiling
+ * still admits new alerts of any category, and retention stays reversible
+ * but bounded because the parks count toward the total. Admission requires
+ * room under both limits, as does the overdue re-offer's candidate query.
+ */
+export const telegramPendingCap = 1000
 
 /**
  * A v4 UUID minted by SQLite, one per recipient row the fan-out creates.
@@ -142,9 +166,12 @@ export function issueProjectLeadUserIds(ref: {
  *
  * The third statement queues the workspace's webhook deliveries for the
  * same events (`webhookFanOut`), so every emitter that notifies also feeds
- * the webhook outbox in its own transaction. Spread `statements` (all
- * three, in order) rather than picking fields, so a new emitter cannot
- * forget one.
+ * the webhook outbox in its own transaction. The fourth queues the
+ * Telegram counterpart (`telegramDeliveryInsert`): the same audience on the
+ * member's own per-event opt-in, independent of the inbox preference, so a
+ * member may be reached on either channel, both or neither. Spread
+ * `statements` (all four, in order) rather than picking fields, so a new
+ * emitter cannot forget one.
  */
 export function notificationFanOut(
   db: AppDatabase,
@@ -184,11 +211,20 @@ export function notificationFanOut(
     now: input.now,
     workspaceId,
   })
+  const telegram = telegramDeliveryInsert(db, {
+    audience: sql`${recipients} and ${fanOutEvent.type} <> ${mentionActivityType}`,
+    events: input.events,
+    excludeActor: sql`${workspaceMembership.userId} <> ${input.actor.userId}`,
+    now: input.now,
+    suppressMentions: true,
+    workspaceId,
+  })
   return {
     insert,
     prune,
-    /** Inbox insert, inbox prune and webhook outbox, in batch order. */
-    statements: [insert, prune, webhooks] as const,
+    /** Inbox insert, inbox prune, webhook outbox and Telegram queue, in batch order. */
+    statements: [insert, prune, webhooks, telegram] as const,
+    telegram,
     webhooks,
   }
 }
@@ -312,7 +348,11 @@ function listsUser(payload: SQL, userId: SQLWrapper): SQL {
  * mention reaches a member who does not follow the card, and one who
  * silenced it (DJA-442: like GitHub, a direct mention still arrives). Nothing lands
  * when the event did not (a lost claim, or nobody left to notify). The
- * second statement is the retention prune.
+ * second statement is the retention prune. The third is the Telegram
+ * counterpart: the same event's recipients on their own `telegram.mentioned`
+ * opt-in, queued before the write's own fan-out so that fan-out's
+ * channel-side mention suppression sees this row (one notice per person and
+ * per action, per channel).
  */
 export function mentionFanOut(
   db: AppDatabase,
@@ -335,10 +375,25 @@ export function mentionFanOut(
         and ${listsUser(sql`${fanOutEvent.payload}`, workspaceMembership.userId)}
         and ${preferenceNotOff()}`,
   )
+  const telegram = telegramDeliveryInsert(db, {
+    audience: listsUser(
+      sql`${fanOutEvent.payload}`,
+      workspaceMembership.userId,
+    ),
+    events,
+    excludeActor: sql`${workspaceMembership.userId} <> ${input.actor.userId}`,
+    now: input.now,
+    suppressMentions: false,
+    workspaceId,
+  })
   return {
     insert,
-    /** Inbox insert and retention prune, in batch order. */
-    statements: [insert, pruneRecipients(db, workspaceId, events)] as const,
+    /** Inbox insert, retention prune and Telegram queue, in batch order. */
+    statements: [
+      insert,
+      pruneRecipients(db, workspaceId, events),
+      telegram,
+    ] as const,
   }
 }
 
@@ -347,15 +402,149 @@ export function mentionFanOut(
  * matches no preference row, so the recipient is kept.
  */
 function notificationPreferenceKeySql(): SQL {
+  return preferenceKeyCaseSql(fanOutEvent.type, "inbox")
+}
+
+/**
+ * The channel preference key of the event type, as a CASE over the shared
+ * activity-type map, else null. An event with no category in the channel's
+ * switches has no key: the inbox keeps it (no `off` row matches), Telegram
+ * drops it (no `on` row matches). `eventType` is the activity-type column
+ * the caller reads (`fanOutEvent.type`, or the delivery's event).
+ */
+export function preferenceKeyCaseSql(
+  eventType: SQLWrapper,
+  channel: NotificationChannel,
+): SQL {
   const branches: SQL[] = []
   for (const event of notificationEvents) {
     for (const activityType of notificationActivityTypes[event]) {
       branches.push(
-        sql`when ${activityType} then ${notificationPreferenceKey(event)}`,
+        sql`when ${activityType} then ${channelNotificationPreferenceKey(
+          channel,
+          event,
+        )}`,
       )
     }
   }
-  return sql`(case ${fanOutEvent.type} ${sql.join(branches, sql` `)} else null end)`
+  return sql`(case ${eventType} ${sql.join(branches, sql` `)} else null end)`
+}
+
+/**
+ * The recipient took Telegram into for the event: an explicit
+ * `telegram.<event> = "on"` row for this workspace. Telegram is opt-in per
+ * event and independent of the inbox preference: absent, `off` or an event
+ * with no channel category all keep the delivery out.
+ */
+function telegramOptedIn(event: typeof fanOutEvent): SQL {
+  return sql`exists (
+    select 1 from ${userPreference}
+    where ${userPreference.userId} = ${workspaceMembership.userId}
+      and ${userPreference.workspaceId} = ${event.workspaceId}
+      and ${userPreference.value} = ${notificationPreferenceOn}
+      and ${userPreference.key} = ${preferenceKeyCaseSql(event.type, "telegram")}
+  )`
+}
+
+/**
+ * The Telegram counterpart of `notMentionedBy`: a mention of the same write
+ * that reached this person's Telegram queue replaces the plain event there
+ * too (deduplication per action on the channel itself). A mention the
+ * recipient's Telegram opt-in left out lands no queue row, so the plain
+ * Telegram delivery still goes when its own event is on.
+ */
+function notTelegramMentionedBy(event: typeof fanOutEvent): SQL {
+  return sql`(${event.type} not in (${sql.join(
+    mentionSourceTypes.map((type) => sql`${type}`),
+    sql`, `,
+  )}) or not exists (
+    select 1 from ${telegramDelivery} as td
+    join ${activityEvent} as me on me.id = td.eventId
+    where td.workspaceId = ${event.workspaceId}
+      and td.userId = ${workspaceMembership.userId}
+      and me.type = ${mentionActivityType}
+      and me.issueId = ${event.issueId}
+      and json_extract(me.payload, '$.sourceEventId') = ${event.id}
+  ))`
+}
+
+/**
+ * The statement that queues Telegram deliveries for a set of activity
+ * events, the private-chat counterpart of `webhookFanOut`: one `INSERT …
+ * SELECT` joining the events with the workspace's memberships and each
+ * member's confirmed link (`chatIdCipher` and `authVersion` set — a pending
+ * code is not a delivery target). On top of the caller's audience and actor
+ * rules: the member took this event's category into on (`telegramOptedIn`,
+ * independent of the inbox), and — for audience fan-out — no mention of the
+ * same write already reached their queue (`notTelegramMentionedBy`). One
+ * row per (link, event): the unique index keeps replays no-ops, and the
+ * replay guard keeps a replay from taking backlog room under the
+ * `telegramPendingCap`, counted bounded per link the same way the webhook
+ * cap counts per webhook — split into the actionable and the parked-
+ * suspension quota described on `telegramPendingCap`. Captured with the
+ * row: the link id and the
+ * authorization version current when written — the consumer revalidates
+ * both, so a rotated or withdrawn link makes the row ineligible instead of
+ * re-pointed. No chat id, ciphertext, payload or message text lands here.
+ */
+function telegramDeliveryInsert(
+  db: AppDatabase,
+  input: {
+    /** Boolean predicate narrowing the member to the event's audience. */
+    audience: SQL
+    events: SQL
+    /** Boolean predicate removing the actor's own row (per fan-out rules). */
+    excludeActor: SQL
+    now: Date
+    /** Apply the mention-of-the-same-write suppression (audience fan-out). */
+    suppressMentions: boolean
+    workspaceId: string
+  },
+) {
+  const now = input.now.getTime()
+  // Column order follows the table definition (`insert().select()` maps positionally).
+  // The per-link cap holds for a whole batch: the inner select numbers each
+  // link's new rows (rows already queued for the same event excluded, so a
+  // replay takes no room) and the outer one keeps only what fits under the
+  // cap; the counts read the pending partial index, at most `cap` entries
+  // for the actionable count and `2 × cap` for the total. The split (F1):
+  // `pending` counts only rows the due scan can act on — a row parked under
+  // `decision_suspended` waits for the sweep, not for the consumer, and may
+  // not hold the actionable quota, so a wall of parks never blocks another
+  // category's alert — while every pending row counts toward `total`, whose
+  // hard ceiling (twice the cap) bounds the reversible retention. The
+  // overdue re-offer's pre-selection applies the same criterion.
+  return db
+    .insert(telegramDelivery)
+    .select(
+      sql`select 0, c.authVersion, c.connectionId, ${now}, null, c.eventId, ${sqlRandomUuid}, null, null, null, ${now}, 'pending', c.userId, c.workspaceId
+        from (
+          select ${fanOutEvent.id} as eventId,
+            tc.authVersion as authVersion,
+            tc.id as connectionId,
+            ${workspaceMembership.userId} as userId,
+            ${fanOutEvent.workspaceId} as workspaceId,
+            row_number() over (partition by tc.id order by ${fanOutEvent.createdAt}, ${fanOutEvent.id}) as rank,
+            (select count(*) from (select 1 from ${telegramDelivery} as q where q.connectionId = tc.id and q.status = 'pending' and (q.lastError is null or q.lastError != ${telegramDecisionSuspended}) limit ${telegramPendingCap})) as pending,
+            (select count(*) from (select 1 from ${telegramDelivery} as q where q.connectionId = tc.id and q.status = 'pending' limit ${telegramPendingCap} * 2)) as total
+          from ${activityEvent} as ${fanOutEvent}
+          join ${workspaceMembership} on ${workspaceMembership.workspaceId} = ${fanOutEvent.workspaceId}
+          join ${telegramConnection} as tc on tc.userId = ${workspaceMembership.userId} and tc.workspaceId = ${fanOutEvent.workspaceId} and tc.chatIdCipher is not null and tc.authVersion is not null
+          where ${fanOutEvent.workspaceId} = ${input.workspaceId}
+            and (${input.events})
+            and (${input.audience})
+            and (${input.excludeActor})
+            and ${telegramOptedIn(fanOutEvent)}
+            ${input.suppressMentions ? sql`and ${notTelegramMentionedBy(fanOutEvent)}` : sql``}
+            and not exists (
+              select 1 from ${telegramDelivery} as x
+              where x.connectionId = tc.id and x.eventId = ${fanOutEvent.id}
+            )
+        ) as c
+        where c.rank <= ${telegramPendingCap} - c.pending
+          and c.rank <= ${telegramPendingCap} * 2 - c.total`,
+    )
+    .onConflictDoNothing()
 }
 
 /** `notificationFanOut` for one event known by id. */
@@ -389,7 +578,8 @@ export function notificationFanOutForEvent(
  * the agent ran for, and that human is exactly the audience. No webhook
  * outbox: these types are inbox notices, not integration events. The
  * `notificationsPerUserMax` prune for the touched recipients is the second
- * statement; spread `statements`.
+ * statement, and the Telegram counterpart — the same recipients on their
+ * own per-event opt-in — is the third; spread `statements`.
  */
 export function directedNotificationFanOut(
   db: AppDatabase,
@@ -412,11 +602,20 @@ export function directedNotificationFanOut(
         and ${preferenceNotOff()}`,
   )
   const prune = pruneRecipients(db, input.workspaceId, input.events)
+  const telegram = telegramDeliveryInsert(db, {
+    audience: sql`${workspaceMembership.userId} in (${input.recipients})`,
+    events: input.events,
+    excludeActor: sql`not (${fanOutEvent.actorKind} = 'human' and ${workspaceMembership.userId} = ${fanOutEvent.actorUserId})`,
+    now: input.now,
+    suppressMentions: false,
+    workspaceId: input.workspaceId,
+  })
   return {
     insert,
     prune,
-    /** Inbox insert and inbox prune, in batch order. */
-    statements: [insert, prune] as const,
+    /** Inbox insert, inbox prune and Telegram queue, in batch order. */
+    statements: [insert, prune, telegram] as const,
+    telegram,
   }
 }
 

@@ -302,6 +302,48 @@
       "when": 1796083200000,
       "tag": "0043_preserve_inflight_attachment_uploads",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1796212800000,
+      "tag": "0044_telegram_connection",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "6",
+      "when": 1796472000000,
+      "tag": "0045_telegram_delivery",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "6",
+      "when": 1796731200000,
+      "tag": "0046_telegram_poll_cursor",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "6",
+      "when": 1796731200001,
+      "tag": "0047_telegram_delivery_gate",
+      "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "6",
+      "when": 1796731200002,
+      "tag": "0048_issue_github_pr",
+      "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "6",
+      "when": 1796731200003,
+      "tag": "0049_github_pr_refresh",
+      "breakpoints": true
     }
   ]
 }

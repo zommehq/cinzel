@@ -16,6 +16,7 @@ import { afterEach, expect } from "vitest"
 import { WebSocket } from "ws"
 import * as Y from "yjs"
 import { createAuth } from "@/server/auth"
+import { createArtifact } from "@/server/commands/artifact"
 import { createIssue } from "@/server/commands/issue"
 import * as schema from "@/server/db/schema"
 import { account } from "@/server/db/schema"
@@ -52,6 +53,8 @@ const SECRET = "collab-hub-test-secret-012345678901234567890"
 export const PASSWORD = "collab-hub-test-password-123"
 
 export interface Fixture {
+  /** The document (artifact) of the owner's workspace, for `artifact:<id>` rooms. */
+  artifactId: string
   auth: ReturnType<typeof createAuth>
   db: FileDb["db"]
   fileDb: FileDb
@@ -346,6 +349,12 @@ export async function fixture(
     description: "base",
     now: new Date(),
   })
+  const createdArtifact = await createArtifact(migrationDb.db, owner.actor, {
+    bodyMarkdown: "base body",
+    kind: "doc",
+    title: "Collaborative document",
+    now: new Date(),
+  })
   const env: AppEnv = {
     APP_URL,
     AUTH_SIGNUP: "open",
@@ -396,6 +405,7 @@ export async function fixture(
   })
   await hub.listen(PORT)
   return {
+    artifactId: createdArtifact.id,
     auth,
     db,
     dir,

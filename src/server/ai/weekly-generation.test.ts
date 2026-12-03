@@ -417,4 +417,25 @@ describe("weekly project update generation", () => {
       log.mockRestore()
     }
   })
+
+  test("a concurrent decision answers nothing: the next generation proposes a fresh draft", async () => {
+    const { db, owner, project } = await fixture()
+    const first = await generate(db, owner, project.id)
+
+    // A reviewer decides while the requester is still on the way to the
+    // run page: the decided draft is no one's pending answer anymore.
+    await applyDraft(db, owner.actor, { draftId: first.draft.id, now: NOW })
+    expect(await db.select().from(projectUpdate)).toHaveLength(1)
+
+    // A new generation is not answered by the decided draft: it opens a
+    // fresh run and proposes a new pending draft.
+    const second = await generate(db, owner, project.id)
+    expect(second.deduped).toBe(false)
+    expect(second.runId).not.toBe(first.runId)
+    expect(second.draft.status).toBe("pending")
+
+    // The approval remains the only publication path: still exactly one
+    // update, posted when the concurrent review applied the first draft.
+    expect(await db.select().from(projectUpdate)).toHaveLength(1)
+  })
 })

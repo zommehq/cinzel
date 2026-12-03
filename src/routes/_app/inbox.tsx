@@ -622,11 +622,11 @@ function InboxPage() {
       />
       {decisionsMode ? (
         <PendingDecisionsSection
-          decisions={data.decisions ?? []}
           formatDateTime={formatDateTime}
           hydrated={hydrated}
           locale={locale}
           now={now}
+          page={data.decisions ?? { items: [], nextCursor: null }}
           t={t}
         />
       ) : (
@@ -1062,63 +1062,261 @@ function PropertyRow({
   )
 }
 
+type DecisionsPage = Awaited<ReturnType<typeof listPendingDecisionsFn>>
+
+/** Extra pages of the queue, kept to one tab open (CIN-136). */
+interface DecisionsExtra {
+  cursor: string | null
+  depth: number
+  rows: PendingDecisionItem[]
+}
+
 /**
- * The pending-decisions tab (CIN-133): the queue derived by
- * `listPendingDecisionsFn`, oldest wait first. Rows link to the records
- * where the decisions happen; nothing here writes, and resolving an item
- * anywhere else simply leaves it out of the next load.
+ * The pending-decisions tab (CIN-133, paginated by CIN-136): the queue
+ * derived by `listPendingDecisionsFn`, oldest wait first, first page from
+ * the loader and more on demand. Rows link to the records where the
+ * decisions happen; nothing here writes, and resolving an item anywhere
+ * else simply leaves it out of the next load.
+ *
+ * Pages after the first belong to one tab open and are re-fetched to the
+ * same depth whenever the first page reloads, like the notification list:
+ * an item resolved between loads leaves every page, a response from an
+ * older epoch is dropped before it can re-insert it, and the loaded depth
+ * (and its cursor) survives so the later pages stay reachable.
  */
 function PendingDecisionsSection(props: {
-  decisions: PendingDecisionItem[]
   formatDateTime: (value: Date) => string
   hydrated: boolean
   locale: string
   now: Date
+  page: DecisionsPage
   t: Translate
 }) {
-  const { decisions, formatDateTime, hydrated, locale, now, t } = props
+  const { formatDateTime, hydrated, locale, now, page, t } = props
   const [scroller, setScroller] = useState<HTMLUListElement | null>(null)
+  const [extra, setExtraState] = useState<DecisionsExtra>({
+    cursor: null,
+    depth: 0,
+    rows: [],
+  })
+  const extraRef = useRef(extra)
+  const setExtra = (
+    next: DecisionsExtra | ((state: DecisionsExtra) => DecisionsExtra),
+  ) => {
+    extraRef.current =
+      typeof next === "function" ? next(extraRef.current) : next
+    setExtraState(extraRef.current)
+  }
+  const [error, setError] = useState<string | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  // While a revalidation refetch of the extra pages is in flight the held
+  // rows and cursor are of the previous generation: pagination is blocked
+  // until the refresh lands, so no click composes from a stale cursor.
+  const [refreshing, setRefreshing] = useState(false)
+
+  // Every fetch of extra pages captures the epoch it started from: it moves
+  // on every reload of the first page and on unmount. A response from an
+  // older epoch (or a component that is gone) is dropped before it touches
+  // the rows — the refresh below already re-fetches from the new boundary.
+  const epoch = useRef(0)
+  const mounted = useRef(true)
+  // The body re-arms the flag: a dev-mode remount (StrictMode) runs the
+  // cleanup once without recreating the ref, and a one-shot cleanup would
+  // leave a mounted component reading as gone forever.
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+  const accepts = (current: number) =>
+    current === epoch.current && mounted.current
+
+  async function fetchPages(from: string, depth: number) {
+    const rows: PendingDecisionItem[] = []
+    let cursor: string | null = from
+    for (let index = 0; index < depth && cursor; index += 1) {
+      const next: DecisionsPage = await listPendingDecisionsFn({
+        data: { cursor },
+      })
+      rows.push(...next.items)
+      cursor = next.nextCursor
+    }
+    return { cursor, rows }
+  }
+
+  // Refresh the extra pages after every first-page reload. The effect keys
+  // on the page object so every reload counts; the state is read through a
+  // ref on purpose (its own writes must not re-run this). A first page
+  // without a cursor (everything resolved meanwhile) means there is nothing
+  // after it any more: the extras are dropped, not kept stale.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on the page object; extra is read through a ref
+  useEffect(() => {
+    epoch.current += 1
+    // The epoch moved: a "load more" still in flight belongs to a dead
+    // generation. Its answer is dropped before it touches the rows, and its
+    // in-flight flag must not gate the button for the new generation — the
+    // refresh owns the queue indicator from here (`refreshing`), and its
+    // failure path below hands the button back.
+    setLoadingMore(false)
+    const state = extraRef.current
+    // The flag always describes this generation: an in-flight refresh of an
+    // older one is over for the UI (its answer is dropped anyway).
+    setRefreshing(state.depth > 0 && page.nextCursor !== null)
+    if (state.depth === 0) return
+    if (!page.nextCursor) {
+      setExtra({ cursor: null, depth: 0, rows: [] })
+      return
+    }
+    const current = epoch.current
+    void fetchPages(page.nextCursor, state.depth).then(
+      (next) => {
+        if (!accepts(current)) return
+        setRefreshing(false)
+        setExtra({
+          cursor: next.cursor,
+          depth: state.depth,
+          rows: next.rows,
+        })
+      },
+      (caught) => {
+        if (accepts(current)) {
+          setRefreshing(false)
+          // The first page moved and its extra pages could not be re-read,
+          // so the parity of the held cursor with the new boundary cannot be
+          // proven: whether the depth was only pre-raised by an in-flight
+          // click (cursor null — `hasMore` would read a finished queue with
+          // rows cut short) or a cursor of the previous boundary is held,
+          // nothing may compose from it. Drop the extras, mirroring
+          // loadMore's own failure path — the next click re-requests the
+          // page from the current first page. The alert keeps the failure
+          // visible; a successful refresh keeps the pages instead.
+          setExtra({ cursor: null, depth: 0, rows: [] })
+          setError(translateError(caught, t))
+        }
+      },
+    )
+  }, [page])
+
+  // The depth is raised before the fetch, not after it: if the first page
+  // revalidates while this fetch is in flight, the refresh below must see
+  // the page already asked for and re-fetch it from the new boundary — a
+  // response of the current epoch alone composes the queue, and the only
+  // way a generation with an in-flight extra page survives a revalidation
+  // is the refresh re-issuing it. On failure the depth goes back.
+  async function loadMore() {
+    const from = extra.depth > 0 ? extra.cursor : page.nextCursor
+    if (!from || loadingMore) return
+    setLoadingMore(true)
+    setError(null)
+    const current = epoch.current
+    setExtra((state) => ({ ...state, depth: state.depth + 1 }))
+    try {
+      const next = await fetchPages(from, 1)
+      if (!accepts(current)) return
+      setExtra((state) => ({
+        cursor: next.cursor,
+        depth: state.depth,
+        rows: [...state.rows, ...next.rows],
+      }))
+    } catch (caught) {
+      // A rollback of the depth only belongs to this generation: after a
+      // revalidation the refresh owns the state (its own failure path).
+      if (accepts(current)) {
+        setExtra((state) => ({ ...state, depth: state.depth - 1 }))
+        setError(translateError(caught, t))
+      }
+    } finally {
+      // The flag belongs to this generation alone. A superseded "load more"
+      // whose answer was dropped must not re-enable the button while a
+      // valid retry holds it; the refresh took the flag when it moved the
+      // epoch, and every live path (success or catch of the current
+      // generation) clears it here.
+      if (accepts(current)) setLoadingMore(false)
+    }
+  }
+
+  const hasMore =
+    loadingMore ||
+    (extra.depth > 0 ? extra.cursor !== null : page.nextCursor !== null)
+
+  /** First page plus the loaded extra pages, one row per waiting thing. */
+  const items = useMemo(() => {
+    const seen = new Set<string>()
+    const rows: PendingDecisionItem[] = []
+    for (const row of [...page.items, ...extra.rows]) {
+      // The queue's row identity is kind plus id: ids can coincide across
+      // sources, and the cursor pages by that same pair.
+      const key = `${row.kind}:${row.id}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      rows.push(row)
+    }
+    return rows
+  }, [page.items, extra.rows])
+
   return (
     <section
       aria-label={t("pendingDecision.title")}
       className="flex min-h-0 flex-1 flex-col"
       data-testid="pending-decisions"
     >
-      {decisions.length > 0 ? (
-        <ul
-          className="min-h-0 flex-1 overflow-auto"
-          data-row-count={decisions.length}
-          data-testid="pending-decision-rows"
-          ref={setScroller}
-        >
-          <VirtualList
-            estimateSize={56}
-            items={decisions}
-            keyOf={(item) => item.id}
-            renderItem={(item) => (
-              <PendingDecisionRow
-                item={item}
-                t={t}
-                waiting={
-                  hydrated
-                    ? t("pendingDecision.waitingSince", {
-                        when: relativeTime(
-                          new Date(item.createdAt),
-                          now,
-                          locale,
-                        ),
-                      })
-                    : ""
-                }
-                waitingTitle={
-                  hydrated ? formatDateTime(new Date(item.createdAt)) : ""
-                }
-              />
-            )}
-            scrollElement={scroller}
-            spacer="li"
-          />
-        </ul>
+      {error ? (
+        <p className="px-3 py-2 text-destructive text-xs" role="alert">
+          {error}
+        </p>
+      ) : null}
+      {items.length > 0 ? (
+        <>
+          <ul
+            className="min-h-0 flex-1 overflow-auto"
+            data-row-count={items.length}
+            data-testid="pending-decision-rows"
+            ref={setScroller}
+          >
+            <VirtualList
+              estimateSize={56}
+              items={items}
+              keyOf={(item) => `${item.kind}:${item.id}`}
+              renderItem={(item) => (
+                <PendingDecisionRow
+                  item={item}
+                  t={t}
+                  waiting={
+                    hydrated
+                      ? t("pendingDecision.waitingSince", {
+                          when: relativeTime(
+                            new Date(item.createdAt),
+                            now,
+                            locale,
+                          ),
+                        })
+                      : ""
+                  }
+                  waitingTitle={
+                    hydrated ? formatDateTime(new Date(item.createdAt)) : ""
+                  }
+                />
+              )}
+              scrollElement={scroller}
+              spacer="li"
+            />
+          </ul>
+          {hasMore ? (
+            <div className="flex shrink-0 justify-center border-border border-t p-2">
+              <Button
+                data-testid="pending-decisions-load-more"
+                disabled={loadingMore || refreshing}
+                onClick={() => void loadMore()}
+                size="default"
+                type="button"
+                variant="outline"
+              >
+                {t("inbox.loadMore")}
+              </Button>
+            </div>
+          ) : null}
+        </>
       ) : (
         <Empty>
           <EmptyHeader>

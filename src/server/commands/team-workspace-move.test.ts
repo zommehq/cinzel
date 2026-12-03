@@ -20,6 +20,7 @@ import {
   initiativeUpdate,
   intakePromotion,
   issue,
+  issueGithubPr,
   issueKeyAlias,
   issueLabel,
   issueRelation,
@@ -46,6 +47,7 @@ import { listPendingAgentDraftRuns, startAgentRun } from "./agent-run"
 import { createArtifact, getArtifact } from "./artifact"
 import { createCycle } from "./cycle"
 import { refreshWorkspaceEmbeddings, searchSemanticIssues } from "./embedding"
+import { linkGithubPr, loadGithubPrLink } from "./github-pr"
 import { createInitiative, linkInitiativeProject } from "./initiative"
 import { createIntake } from "./intake"
 import {
@@ -1176,6 +1178,70 @@ describe("team workspace move (DJA-640)", () => {
         .from(issue)
         .where(eq(issue.workspaceId, c.target.workspaceId)),
     ).toEqual([{ n: 0 }])
+  })
+
+  test("moving a team clears only its workspace-specific GitHub PR links", async () => {
+    const c = await buildCorpus()
+    const { db, owner } = c
+    const srcGrant = { installationId: "100", repositoryId: "101" }
+    const dstGrant = { installationId: "200", repositoryId: "201" }
+    const identity = {
+      targetWorkspaceId: c.target.workspaceId,
+      teamId: owner.teamId,
+      userId: owner.userId,
+    }
+    const issueIds = [c.alpha.id, c.child.id, c.extra.id]
+    for (const issueId of issueIds) {
+      await linkGithubPr(db, {
+        actor: owner.actor,
+        issueId,
+        readGrant: async () => srcGrant,
+        url: "https://github.com/source/private/pull/1",
+        verify: async () => ({
+          prNumber: 1,
+          repositoryId: srcGrant.repositoryId,
+        }),
+      })
+    }
+    const preview = await previewTeamWorkspaceMove(db, previewInput(c))
+    await moveTeamToWorkspace(db, {
+      ...identity,
+      expectedPreviewHash: preview.previewHash,
+    })
+
+    const retained = await db
+      .select({
+        issueId: issueGithubPr.issueId,
+        workspaceId: issueGithubPr.workspaceId,
+      })
+      .from(issueGithubPr)
+    expect(retained).toEqual([
+      { issueId: c.extra.id, workspaceId: owner.workspaceId },
+    ])
+    for (const issueId of [c.alpha.id, c.child.id]) {
+      await expect(
+        loadGithubPrLink(db, {
+          actor: c.dstActor,
+          issueId,
+          readGrant: async () => dstGrant,
+        }),
+      ).resolves.toBeNull()
+      await expect(
+        linkGithubPr(db, {
+          actor: c.dstActor,
+          issueId,
+          readGrant: async () => dstGrant,
+          url: "https://github.com/destination/project/pull/2",
+          verify: async () => ({
+            prNumber: 2,
+            repositoryId: dstGrant.repositoryId,
+          }),
+        }),
+      ).resolves.toMatchObject({
+        canonicalUrl: "https://github.com/destination/project/pull/2",
+        quality: "awaiting",
+      })
+    }
   })
 
   test("the old key resolves in the destination and not in the source", async () => {

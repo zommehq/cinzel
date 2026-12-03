@@ -102,13 +102,13 @@ function column(row: { [key: string]: unknown }, key: string): string {
 }
 
 describe("migrateLibsql", () => {
-  test("applies the journal through 0043, then applies nothing", async () => {
+  test("applies the journal through 0049, then applies nothing", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
     const tags = migrationTags(migrationsDir)
-    expect(tags.at(-1)).toBe("0043_preserve_inflight_attachment_uploads")
-    expect(tags).toHaveLength(43)
+    expect(tags.at(-1)).toBe("0049_github_pr_refresh")
+    expect(tags).toHaveLength(49)
     expect(tags).toContain("0014_project_initiative_priority_dates")
     expect(tags).not.toContain("0015_missing")
     expect(tags.indexOf("0014_project_initiative_priority_dates")).toBeLessThan(
@@ -193,6 +193,159 @@ describe("migrateLibsql", () => {
           )
         ).rows,
       ).toHaveLength(2)
+
+      // 0047: the per-bot delivery gate. Empty on creation, one row per bot,
+      // and the limits check refuses an out-of-scale opaque lease owner.
+      expect(
+        (
+          await client.execute(
+            "SELECT count(*) AS n FROM telegram_delivery_gate",
+          )
+        ).rows,
+      ).toEqual([{ n: 0 }])
+      expect(
+        (
+          await client.execute("PRAGMA table_info(telegram_delivery_gate)")
+        ).rows.map((row) => column(row, "name")),
+      ).toEqual(["botId", "leaseOwner", "leaseUntil", "nextBatchAt"])
+      await client.execute({
+        sql: "INSERT INTO telegram_delivery_gate (botId, leaseOwner, leaseUntil, nextBatchAt) VALUES (?, ?, ?, ?)",
+        args: ["7123456789", null, null, 0],
+      })
+      await expect(
+        client.execute({
+          sql: "INSERT INTO telegram_delivery_gate (botId, leaseOwner, leaseUntil, nextBatchAt) VALUES (?, ?, ?, ?)",
+          args: ["1", "x".repeat(65), null, 0],
+        }),
+      ).rejects.toThrow()
+
+      // 0048: the GitHub PR link table. Empty on creation, one row per issue
+      // at most, and the limits check refuses a non-numeric installation id.
+      expect(
+        (await client.execute("SELECT count(*) AS n FROM issue_github_pr"))
+          .rows,
+      ).toEqual([{ n: 0 }])
+      expect(
+        (await client.execute("PRAGMA table_info(issue_github_pr)")).rows.map(
+          (row) => column(row, "name"),
+        ),
+      ).toEqual([
+        "availability",
+        "checkState",
+        "createdAt",
+        "headSha",
+        "id",
+        "installationId",
+        "issueId",
+        "lastReadAt",
+        "nextReadAt",
+        "prNumber",
+        "prState",
+        "prUrl",
+        "repositoryId",
+        "workspaceId",
+        // 0049 added the failure counter last (ALTER TABLE append order).
+        "failStreak",
+      ])
+      expect(
+        (
+          await client.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('issue_github_pr_issue_uq', 'issue_github_pr_workspace_id_idx', 'issue_github_pr_due_idx')",
+          )
+        ).rows,
+      ).toHaveLength(3)
+      for (const [id, name] of [
+        ["w1", "W"],
+        ["t1", "T"],
+        ["i1", "I one"],
+        ["i2", "I two"],
+      ] as const) {
+        if (id === "w1") {
+          await client.execute({
+            sql: "INSERT INTO workspace (id, name, createdAt, updatedAt) VALUES (?, ?, 1, 1)",
+            args: [id, name],
+          })
+        } else if (id === "t1") {
+          await client.execute({
+            sql: "INSERT INTO team (id, workspaceId, [key], name, createdAt, updatedAt) VALUES (?, ?, ?, ?, 1, 1)",
+            args: [id, "w1", "TEA", name],
+          })
+        } else {
+          await client.execute({
+            sql: "INSERT INTO issue (id, workspaceId, teamId, number, [key], title, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, 1, 1)",
+            args: [id, "w1", "t1", 1, `TEA-1-${id}`, name],
+          })
+        }
+      }
+      await client.execute({
+        sql: "INSERT INTO issue_github_pr (availability, createdAt, id, installationId, issueId, prNumber, prUrl, repositoryId, workspaceId) VALUES ('available', 1, 'l1', '550112', 'i1', 42, 'https://github.com/zomme/cinzel/pull/42', 'R_kgDOcanary', 'w1')",
+        args: [],
+      })
+      await expect(
+        client.execute({
+          sql: "INSERT INTO issue_github_pr (availability, createdAt, id, installationId, issueId, prNumber, prUrl, repositoryId, workspaceId) VALUES ('available', 1, 'l2', '0x2f', 'i2', 42, 'https://github.com/zomme/cinzel/pull/42', 'R_kgDOcanary', 'w1')",
+          args: [],
+        }),
+      ).rejects.toThrow()
+      // One active link per issue: the unique index is the second line.
+      await expect(
+        client.execute({
+          sql: "INSERT INTO issue_github_pr (availability, createdAt, id, installationId, issueId, prNumber, prUrl, repositoryId, workspaceId) VALUES ('available', 1, 'l3', '550112', 'i1', 43, 'https://github.com/zomme/cinzel/pull/43', 'R_kgDOcanary', 'w1')",
+          args: [],
+        }),
+      ).rejects.toThrow()
+
+      // 0049: the durable per-installation refresh state and the failed-read
+      // counter. Empty on creation, the failStreak column defaults to 0 on
+      // the link row above, and the limits check wants a 32-hex lease token
+      // with an expiry paired to it.
+      expect(
+        (
+          await client.execute("PRAGMA table_info(github_pr_installation)")
+        ).rows.map((row) => column(row, "name")),
+      ).toEqual([
+        "cooldownUntil",
+        "installationId",
+        "leaseExpiresAt",
+        "leaseToken",
+      ])
+      expect(
+        (
+          await client.execute(
+            "SELECT count(*) AS n FROM github_pr_installation",
+          )
+        ).rows,
+      ).toEqual([{ n: 0 }])
+      expect(
+        (
+          await client.execute(
+            "SELECT failStreak FROM issue_github_pr WHERE id = 'l1'",
+          )
+        ).rows,
+      ).toEqual([{ failStreak: 0 }])
+      await expect(
+        client.execute({
+          sql: "INSERT INTO github_pr_installation (cooldownUntil, installationId, leaseExpiresAt, leaseToken) VALUES (NULL, '7', NULL, ?)",
+          args: ["a".repeat(34)],
+        }),
+      ).rejects.toThrow()
+      await expect(
+        client.execute({
+          sql: "INSERT INTO github_pr_installation (cooldownUntil, installationId, leaseExpiresAt, leaseToken) VALUES (NULL, '7', NULL, ?)",
+          args: ["f".repeat(32)],
+        }),
+      ).rejects.toThrow()
+      // The replay is idempotent over the new table and keeps the link row.
+      expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual(
+        { applied: 0, skipped: tags.length },
+      )
+      expect(
+        (
+          await client.execute(
+            "SELECT failStreak FROM issue_github_pr WHERE id = 'l1'",
+          )
+        ).rows,
+      ).toEqual([{ failStreak: 0 }])
 
       const artifactLinkColumns = await client.execute(
         "PRAGMA table_info(artifact_link)",
@@ -534,7 +687,7 @@ describe("migrateLibsql", () => {
     }
   })
 
-  test("applies 0025 through 0043 after an imported 0024 schema and preserves audit data", async () => {
+  test("applies 0025 through 0049 after an imported 0024 schema and preserves audit data", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const fullMigrationsDir = defaultMigrationsDir()
@@ -640,9 +793,9 @@ describe("migrateLibsql", () => {
       { DATABASE_URL: url },
       fullMigrationsDir,
     )
-    expect(upgraded).toEqual({ applied: 19, skipped: 24 })
+    expect(upgraded).toEqual({ applied: 25, skipped: 24 })
     const replay = await migrateLibsql({ DATABASE_URL: url }, fullMigrationsDir)
-    expect(replay).toEqual({ applied: 0, skipped: 43 })
+    expect(replay).toEqual({ applied: 0, skipped: 49 })
 
     const client = createClient({ url })
     try {
@@ -945,7 +1098,7 @@ describe("migrateLibsql", () => {
     )
   })
 
-  test("upgrades schema 0035 through 0043 and replays idempotently", async () => {
+  test("upgrades schema 0035 through 0049 and replays idempotently", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -961,12 +1114,12 @@ describe("migrateLibsql", () => {
       skipped: 0,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 8,
+      applied: 14,
       skipped: 35,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
-      skipped: 43,
+      skipped: 49,
     })
     const client = createClient({ url })
     try {
@@ -983,7 +1136,7 @@ describe("migrateLibsql", () => {
     }
   })
 
-  test("applies 0035 cleanup before 0036 through 0043 and replays idempotently", async () => {
+  test("applies 0035 cleanup before 0036 through 0049 and replays idempotently", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1018,7 +1171,7 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 9,
+      applied: 15,
       skipped: 34,
     })
     const after = createClient({ url })
@@ -1034,11 +1187,11 @@ describe("migrateLibsql", () => {
     }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
-      skipped: 43,
+      skipped: 49,
     })
   })
 
-  test("upgrades 0040 through 0043 once and refuses the old baseline sentinel", async () => {
+  test("upgrades 0040 through 0049 once and refuses the old baseline sentinel", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1059,13 +1212,110 @@ describe("migrateLibsql", () => {
       client.close()
     }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 3,
+      applied: 9,
       skipped: 40,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
-      skipped: 43,
+      skipped: 49,
     })
+  })
+
+  test("0049 upgrades a populated 0048 database and replays preserving rows", async () => {
+    const dir = tempDir()
+    const url = fileUrl(dir)
+    const migrationsDir = defaultMigrationsDir()
+    const tags = migrationTags(migrationsDir)
+    const oldTags = tags.filter((tag) => tag < "0049")
+    expect(oldTags.at(-1)).toBe("0048_issue_github_pr")
+    writeFixture(dir, {}, oldTags)
+    for (const tag of oldTags)
+      copyFileSync(join(migrationsDir, `${tag}.sql`), join(dir, `${tag}.sql`))
+    expect(await migrateLibsql({ DATABASE_URL: url }, dir)).toEqual({
+      applied: 48,
+      skipped: 0,
+    })
+    const before = createClient({ url })
+    try {
+      await before.execute(
+        "INSERT INTO workspace (id, name, createdAt, updatedAt) VALUES ('w', 'W', 1, 1)",
+      )
+      await before.execute(
+        "INSERT INTO team (id, workspaceId, `key`, name, createdAt, updatedAt) VALUES ('t', 'w', 'TEA', 'T', 1, 1)",
+      )
+      await before.execute(
+        "INSERT INTO issue (id, workspaceId, teamId, number, `key`, title, createdAt, updatedAt) VALUES ('i', 'w', 't', 1, 'TEA-1', 'I', 1, 1)",
+      )
+      // A link row in the pre-0049 shape (no cache columns written).
+      await before.execute(
+        "INSERT INTO issue_github_pr (availability, createdAt, id, installationId, issueId, prNumber, prUrl, repositoryId, workspaceId) VALUES ('available', 1, 'l1', '550112', 'i', 42, 'https://github.com/zomme/cinzel/pull/42', 'R_kgDOcanary', 'w')",
+      )
+      // No refresh-state table yet: the pragma over a missing table is empty.
+      expect(
+        (await before.execute("PRAGMA table_info(github_pr_installation)"))
+          .rows,
+      ).toHaveLength(0)
+    } finally {
+      before.close()
+    }
+
+    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+      applied: 1,
+      skipped: 48,
+    })
+    const after = createClient({ url })
+    try {
+      // The old row survives with the default failure counter; the new
+      // table stands empty and enforces the paired token/expiry shape.
+      expect(
+        (
+          await after.execute(
+            "SELECT id, failStreak, nextReadAt FROM issue_github_pr",
+          )
+        ).rows,
+      ).toEqual([{ failStreak: 0, id: "l1", nextReadAt: null }])
+      expect(
+        (await after.execute("PRAGMA table_info(github_pr_installation)")).rows,
+      ).toHaveLength(4)
+      expect(
+        (
+          await after.execute(
+            "SELECT count(*) AS n FROM github_pr_installation",
+          )
+        ).rows,
+      ).toEqual([{ n: 0 }])
+      await expect(
+        after.execute(
+          "INSERT INTO github_pr_installation (cooldownUntil, installationId, leaseExpiresAt, leaseToken) VALUES (NULL, '7', NULL, '0123456789abcdef0123456789abcdef')",
+        ),
+      ).rejects.toThrow()
+      await after.execute(
+        "INSERT INTO github_pr_installation (cooldownUntil, installationId, leaseExpiresAt, leaseToken) VALUES (NULL, '550112', 2, '0123456789abcdef0123456789abcdef')",
+      )
+    } finally {
+      after.close()
+    }
+
+    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+      applied: 0,
+      skipped: 49,
+    })
+    const kept = createClient({ url })
+    try {
+      expect(
+        (
+          await kept.execute(
+            "SELECT id, failStreak FROM issue_github_pr WHERE id = 'l1'",
+          )
+        ).rows,
+      ).toEqual([{ failStreak: 0, id: "l1" }])
+      expect(
+        (await kept.execute("SELECT count(*) AS n FROM github_pr_installation"))
+          .rows,
+      ).toEqual([{ n: 1 }])
+    } finally {
+      kept.close()
+    }
   })
 
   test("0043 gives in-flight uploads a fresh grace and never moves a marker back", async () => {
@@ -1122,8 +1372,19 @@ describe("migrateLibsql", () => {
       before.close()
     }
 
+    // The upgrade run is isolated to a journal through 0043 (a later
+    // migration joins the real journal and would ride along on this
+    // statement-level proof of 0043 itself).
+    const upgradeDir = tempDir()
+    const graceTags = tags.filter((tag) => tag < "0044")
+    writeFixture(upgradeDir, {}, graceTags)
+    for (const tag of graceTags)
+      copyFileSync(
+        join(migrationsDir, `${tag}.sql`),
+        join(upgradeDir, `${tag}.sql`),
+      )
     const t0 = Date.now()
-    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+    expect(await migrateLibsql({ DATABASE_URL: url }, upgradeDir)).toEqual({
       applied: 1,
       skipped: oldTags.length,
     })
@@ -1176,7 +1437,237 @@ describe("migrateLibsql", () => {
     } finally {
       client.close()
     }
-    // One time per database: the replay is a no-op.
+    // One time per database: the replay of the isolated journal is a no-op.
+    expect(await migrateLibsql({ DATABASE_URL: url }, upgradeDir)).toEqual({
+      applied: 0,
+      skipped: graceTags.length,
+    })
+  })
+
+  test("0044 adds telegram_connection on a database at 0043, keeps rows, cascades and replays as a no-op", async () => {
+    // Apply the full journal from the fixture at 0043, including the
+    // link, queue, cursor, and per-bot delivery gate migrations.
+    const dir = tempDir()
+    const url = fileUrl(dir)
+    const migrationsDir = defaultMigrationsDir()
+    const tags = migrationTags(migrationsDir)
+    const baseTags = tags.filter((tag) => tag < "0044")
+    expect(baseTags.at(-1)).toBe("0043_preserve_inflight_attachment_uploads")
+    writeFixture(dir, {}, baseTags)
+    for (const tag of baseTags)
+      copyFileSync(join(migrationsDir, `${tag}.sql`), join(dir, `${tag}.sql`))
+    expect(await migrateLibsql({ DATABASE_URL: url }, dir)).toEqual({
+      applied: baseTags.length,
+      skipped: 0,
+    })
+
+    const before = createClient({ url })
+    try {
+      await before.execute(
+        "INSERT INTO user (id, name, email, emailVerified, createdAt, updatedAt) VALUES ('u', 'U', 'u@x', 1, 1, 1)",
+      )
+      await before.execute(
+        "INSERT INTO workspace (id, name, slug, createdAt, updatedAt) VALUES ('w', 'W', 'w', 1, 1)",
+      )
+      await before.execute(
+        "INSERT INTO workspace_membership (createdAt, email, id, role, updatedAt, userId, workspaceId) VALUES (1, 'u@x', 'm-1', 'member', 1, 'u', 'w')",
+      )
+      await before.execute(
+        "INSERT INTO user_preference (key, updatedAt, userId, value, workspaceId) VALUES ('notification.commented', 1, 'u', 'off', 'w')",
+      )
+      const absent = await before.execute(
+        "SELECT name FROM sqlite_master WHERE name = 'telegram_connection'",
+      )
+      expect(absent.rows).toHaveLength(0)
+    } finally {
+      before.close()
+    }
+
+    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+      applied: 6,
+      skipped: baseTags.length,
+    })
+    const client = createClient({ url })
+    try {
+      await client.execute("PRAGMA foreign_keys = ON")
+      // 0045 and 0047 registered the queue and the per-bot gate as empty
+      // tables on the same run.
+      expect(
+        (await client.execute("SELECT count(*) AS n FROM telegram_delivery"))
+          .rows,
+      ).toEqual([{ n: 0 }])
+      expect(
+        (
+          await client.execute(
+            "SELECT count(*) AS n FROM telegram_delivery_gate",
+          )
+        ).rows,
+      ).toEqual([{ n: 0 }])
+      const table = await client.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'telegram_connection'",
+      )
+      expect(table.rows).toHaveLength(1)
+      // The membership is the cascade anchor of the link (CIN-76).
+      expect(String(table.rows[0]?.sql)).toContain(
+        "`membershipId` text NOT NULL REFERENCES `workspace_membership`(`id`) ON DELETE CASCADE",
+      )
+      const indexNames = await client.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'telegram_connection' ORDER BY name",
+      )
+      expect(indexNames.rows.map((row) => String(row.name))).toEqual([
+        "sqlite_autoindex_telegram_connection_1",
+        "telegram_connection_start_code_digest_uq",
+        "telegram_connection_user_workspace_uq",
+        "telegram_connection_workspace_id_idx",
+      ])
+      await client.execute(
+        "INSERT INTO telegram_connection (chatIdCipher, createdAt, id, membershipId, startCodeDigest, startCodeExpiresAt, updatedAt, userId, workspaceId) VALUES ('v1.iv.sealed', 1, 'tc-1', 'm-1', NULL, NULL, 1, 'u', 'w')",
+      )
+      await client.execute("DELETE FROM workspace_membership WHERE id = 'm-1'")
+      expect(
+        (await client.execute("SELECT count(*) AS n FROM telegram_connection"))
+          .rows,
+      ).toEqual([{ n: 0 }])
+      expect(
+        (
+          await client.execute(
+            "SELECT value FROM user_preference WHERE key = 'notification.commented'",
+          )
+        ).rows,
+      ).toEqual([{ value: "off" }])
+      expect((await client.execute("PRAGMA integrity_check")).rows).toEqual([
+        { integrity_check: "ok" },
+      ])
+      expect((await client.execute("PRAGMA foreign_key_check")).rows).toEqual(
+        [],
+      )
+    } finally {
+      client.close()
+    }
+    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+      applied: 0,
+      skipped: tags.length,
+    })
+  })
+
+  test("0046 adds telegram_poll_cursor on a database at 0045, keeps links and constraints, and replays as a no-op", async () => {
+    const dir = tempDir()
+    const url = fileUrl(dir)
+    const migrationsDir = defaultMigrationsDir()
+    const tags = migrationTags(migrationsDir)
+    const baseTags = tags.filter((tag) => tag < "0046")
+    expect(baseTags.at(-1)).toBe("0045_telegram_delivery")
+    writeFixture(dir, {}, baseTags)
+    for (const tag of baseTags)
+      copyFileSync(join(migrationsDir, `${tag}.sql`), join(dir, `${tag}.sql`))
+    expect(await migrateLibsql({ DATABASE_URL: url }, dir)).toEqual({
+      applied: baseTags.length,
+      skipped: 0,
+    })
+
+    const before = createClient({ url })
+    try {
+      await before.execute(
+        "INSERT INTO user (id, name, email, emailVerified, createdAt, updatedAt) VALUES ('u', 'U', 'u@x', 1, 1, 1)",
+      )
+      await before.execute(
+        "INSERT INTO workspace (id, name, slug, createdAt, updatedAt) VALUES ('w', 'W', 'w', 1, 1)",
+      )
+      await before.execute(
+        "INSERT INTO workspace_membership (createdAt, email, id, role, updatedAt, userId, workspaceId) VALUES (1, 'u@x', 'm-1', 'member', 1, 'u', 'w')",
+      )
+      await before.execute(
+        "INSERT INTO telegram_connection (authVersion, chatIdCipher, createdAt, id, membershipId, startCodeDigest, startCodeExpiresAt, updatedAt, userId, workspaceId) VALUES ('av-1', 'v1.iv.sealed', 1, 'tc-1', 'm-1', NULL, NULL, 1, 'u', 'w')",
+      )
+      const absent = await before.execute(
+        "SELECT name FROM sqlite_master WHERE name = 'telegram_poll_cursor'",
+      )
+      expect(absent.rows).toHaveLength(0)
+    } finally {
+      before.close()
+    }
+
+    expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
+      applied: tags.length - baseTags.length,
+      skipped: baseTags.length,
+    })
+    const client = createClient({ url })
+    try {
+      await client.execute("PRAGMA foreign_keys = ON")
+      // The cursor starts empty: the first poll seeds its own row.
+      expect(
+        (await client.execute("SELECT count(*) AS n FROM telegram_poll_cursor"))
+          .rows,
+      ).toEqual([{ n: 0 }])
+      const table = await client.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'telegram_poll_cursor'",
+      )
+      expect(table.rows).toHaveLength(1)
+      expect(String(table.rows[0]?.sql)).toContain(
+        "telegram_poll_cursor_limits_check",
+      )
+      // The link survives the upgrade exactly as it was: the delivery
+      // authorization is untouched by an operational cursor.
+      expect(
+        (
+          await client.execute(
+            "SELECT authVersion, chatIdCipher FROM telegram_connection WHERE id = 'tc-1'",
+          )
+        ).rows,
+      ).toEqual([{ authVersion: "av-1", chatIdCipher: "v1.iv.sealed" }])
+      expect((await client.execute("PRAGMA integrity_check")).rows).toEqual([
+        { integrity_check: "ok" },
+      ])
+      expect((await client.execute("PRAGMA foreign_key_check")).rows).toEqual(
+        [],
+      )
+
+      // Mutation captured: without the CHECK, any of these rewrites the
+      // operational state into something the consumer cannot trust.
+      await expect(
+        client.execute(
+          "INSERT INTO telegram_poll_cursor (botId, lastProgressAt, lastUpdateId, leaseOwner, leaseUntil) VALUES ('007', 1, 0, NULL, NULL)",
+        ),
+      ).rejects.toThrow("CHECK constraint failed")
+      await expect(
+        client.execute(
+          "INSERT INTO telegram_poll_cursor (botId, lastProgressAt, lastUpdateId, leaseOwner, leaseUntil) VALUES ('bot789', 1, 0, NULL, NULL)",
+        ),
+      ).rejects.toThrow("CHECK constraint failed")
+      await expect(
+        client.execute(
+          "INSERT INTO telegram_poll_cursor (botId, lastProgressAt, lastUpdateId, leaseOwner, leaseUntil) VALUES (?, 1, 0, NULL, NULL)",
+          ["1".repeat(21)],
+        ),
+      ).rejects.toThrow("CHECK constraint failed")
+      await expect(
+        client.execute(
+          "INSERT INTO telegram_poll_cursor (botId, lastProgressAt, lastUpdateId, leaseOwner, leaseUntil) VALUES ('789', 1, -1, NULL, NULL)",
+        ),
+      ).rejects.toThrow("CHECK constraint failed")
+      // A claim is a pair: an owner without an expiry (or the reverse) is a
+      // lease that can never be retaken or never released.
+      await expect(
+        client.execute(
+          "INSERT INTO telegram_poll_cursor (botId, lastProgressAt, lastUpdateId, leaseOwner, leaseUntil) VALUES ('789', 1, 0, 'op-1', NULL)",
+        ),
+      ).rejects.toThrow("CHECK constraint failed")
+      await expect(
+        client.execute(
+          "INSERT INTO telegram_poll_cursor (botId, lastProgressAt, lastUpdateId, leaseOwner, leaseUntil) VALUES ('789', 1, 0, NULL, 99)",
+        ),
+      ).rejects.toThrow("CHECK constraint failed")
+      await client.execute(
+        "INSERT INTO telegram_poll_cursor (botId, lastProgressAt, lastUpdateId, leaseOwner, leaseUntil) VALUES ('789', 1, 0, 'op-1', 99)",
+      )
+      await expect(
+        client.execute(
+          "INSERT INTO telegram_poll_cursor (botId, lastProgressAt, lastUpdateId, leaseOwner, leaseUntil) VALUES ('789', 1, 0, NULL, NULL)",
+        ),
+      ).rejects.toThrow("UNIQUE constraint failed")
+    } finally {
+      client.close()
+    }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
       skipped: tags.length,
@@ -1188,9 +1679,9 @@ describe("migrateLibsql", () => {
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
     const tags = migrationTags(migrationsDir)
-    expect(tags.at(-1)).toBe("0043_preserve_inflight_attachment_uploads")
-    expect(tags).toHaveLength(43)
-    // The baseline runner intentionally remains pinned at 0041; apply adds 0042 and 0043.
+    expect(tags.at(-1)).toBe("0049_github_pr_refresh")
+    expect(tags).toHaveLength(49)
+    // The baseline runner intentionally remains pinned at 0041; apply adds 0042 through 0049.
     const baselineTags = tags.filter((tag) => tag <= "0041_project_lifecycle")
     expect(baselineTags).toHaveLength(41)
 
@@ -1459,7 +1950,7 @@ describe("migrateLibsql", () => {
     }
   })
 
-  test("applies 0031 through 0043 on a database at 0030 and keeps its rows", async () => {
+  test("applies 0031 through 0049 on a database at 0030 and keeps its rows", async () => {
     const dir = tempDir()
     const url = fileUrl(dir)
     const migrationsDir = defaultMigrationsDir()
@@ -1480,8 +1971,8 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 13,
-      skipped: tags.length - 13,
+      applied: 19,
+      skipped: tags.length - 19,
     })
     const after = createClient({ url })
     try {
@@ -1679,7 +2170,7 @@ describe("migrateLibsql", () => {
       after.close()
     }
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 11,
+      applied: 17,
       skipped: 32,
     })
     const cleaned = createClient({ url })
@@ -1721,8 +2212,8 @@ describe("migrateLibsql", () => {
     }
 
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
-      applied: 11,
-      skipped: tags.length - 11,
+      applied: 17,
+      skipped: tags.length - 17,
     })
     expect(await migrateLibsql({ DATABASE_URL: url }, migrationsDir)).toEqual({
       applied: 0,
@@ -1806,8 +2297,8 @@ describe("migrateLibsql", () => {
         "INSERT INTO workspace (id, name, slug, createdAt, updatedAt) VALUES ('w', 'Workspace', 'w', 1, 1)",
       )
       for (const expected of [
-        "applied=10 skipped=33\n",
-        "applied=0 skipped=43\n",
+        "applied=16 skipped=33\n",
+        "applied=0 skipped=49\n",
       ]) {
         const run = spawnSync("bun", ["run", "db:migrate:libsql"], {
           cwd: process.cwd(),

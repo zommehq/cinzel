@@ -9,6 +9,11 @@ import { warnIfRootTokenDisabled } from "@/server/env-provider"
 
 warnIfRootTokenDisabled()
 
+// Node/Docker starts these schedulers from the compiled server entry.
+// EdgeR invokes the same ticks through its internal cron routes.
+export { startGithubPrCron } from "@/server/github-pr-cron"
+export { startTelegramCron } from "@/server/telegram-cron"
+
 const fetch = createStartHandler(defaultStreamHandler)
 
 // Providing `RequestHandler` from `@tanstack/react-start/server` is required so that the output types don't import it from `@tanstack/start-server-core`.

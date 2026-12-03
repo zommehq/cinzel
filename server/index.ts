@@ -135,6 +135,19 @@ function readStartFetch(value: unknown): StartFetch {
   }
 }
 
+type CronStarter = () => { stop: () => void }
+
+/** Older bundles may lack one or both scheduler exports. */
+function readCronStarter(
+  value: unknown,
+  name: "startTelegramCron" | "startGithubPrCron",
+): CronStarter | null {
+  if (typeof value !== "object" || value === null) return null
+  const candidate = (value as Partial<Record<typeof name, unknown>>)[name]
+  if (typeof candidate !== "function") return null
+  return candidate as CronStarter
+}
+
 function resolvePublicFile(pathname: string): string | null {
   let decoded: string
   try {
@@ -177,6 +190,12 @@ async function main(): Promise<void> {
 
   const imported: unknown = await import(serverEntry.href)
   const startFetch = readStartFetch(imported)
+
+  // Start the in-process schedulers after migrations. Their timers are
+  // unref'd inside the bundle and end with the process.
+  readCronStarter(imported, "startTelegramCron")?.()
+  readCronStarter(imported, "startGithubPrCron")?.()
+
   const bun = requireBun()
 
   const server = bun.serve({

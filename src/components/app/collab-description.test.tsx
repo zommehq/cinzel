@@ -20,10 +20,16 @@ declare global {
       document: Doc
       drop: () => void
       emitStateless: (payload: string) => void
+      options: { name: string }
       resync: () => void
     }>
     __lastChange?: string
-    mountCollab: (mode: string) => void
+    mountCollab: (
+      mode: string,
+      entity?: { entity?: string; entityId?: string; issueId?: string },
+      generations?: string[],
+    ) => void
+    patchCollab: (next: Record<string, unknown>) => void
   }
 }
 
@@ -58,7 +64,13 @@ beforeAll(async () => {
                   }, [props.collaboration])
                   return React.createElement(
                     "div",
-                    { "data-testid": "issue-description", "data-mode": props.collaboration ? "live" : "normal" },
+                    {
+                      "aria-label": props["aria-label"],
+                      "data-mode": props.collaboration ? "live" : "normal",
+                      "data-placeholder": props.placeholder,
+                      "data-testid": props.testId,
+                      id: props.id,
+                    },
                     React.createElement("div", {
                       contentEditable: !props.disabled,
                       "data-testid": "description-editor",
@@ -81,14 +93,22 @@ beforeAll(async () => {
               contents: `
                 export function useI18n() {
                   return { t: key => ({
+                    "errors.initiative.descriptionTooLong": "too long initiative",
+                    "errors.issue.descriptionTooLong": "too long",
+                    "errors.project.descriptionTooLong": "too long project",
+                    "initiatives.description": "initiative description",
+                    "initiatives.descriptionPlaceholder": "initiative placeholder",
                     "issue.collabChangesNotSaved": "latest changes not saved",
                     "issue.collabDenied": "denied",
                     "issue.collabSaveFailed": "save failed",
                     "issue.collabSynchronizing": "syncing",
                     "issue.collabSynchronized": "synced",
                     "issue.collabUnavailable": "unavailable",
+                    "issue.description": "issue description",
+                    "issue.descriptionPlaceholder": "issue placeholder",
                     "issues.dismissError": "dismiss",
-                    "errors.issue.descriptionTooLong": "too long",
+                    "project.description": "project description",
+                    "project.descriptionPlaceholder": "project placeholder",
                   }[key] || key) }
                 }
               `,
@@ -108,9 +128,14 @@ beforeAll(async () => {
                 const control = window.__collabControl = window.__collabControl || {
                   mode: "synced", generations: ["generation-1"], stateless: false,
                 }
-                // Malformed stateless payloads (invalid JSON, a different
-                // type, a non-string key) that the client must ignore.
-                const MALFORMED_STATELESS = {
+                // Stateless payloads the hub can send: malformed ones the
+                // client must ignore, and the error keys the client maps per
+                // entity (S2 issue, S3 project and initiative).
+                const STATELESS_PAYLOADS = {
+                  "stateless": JSON.stringify({ type: "error", key: "errors.issue.descriptionTooLong" }),
+                  "store-error": JSON.stringify({ type: "error", key: "errors.common.unknown" }),
+                  "stateless-project-too-long": JSON.stringify({ type: "error", key: "errors.project.descriptionTooLong" }),
+                  "stateless-initiative-too-long": JSON.stringify({ type: "error", key: "errors.initiative.descriptionTooLong" }),
                   "stateless-malformed-json": "{invalid json",
                   "stateless-malformed-type": JSON.stringify({ type: "notice", key: "errors.common.unknown" }),
                   "stateless-malformed-key": JSON.stringify({ type: "error", key: 42 }),
@@ -148,12 +173,7 @@ beforeAll(async () => {
                       if (generation) this.document.transact(() => this.document.getMap("cinzel").set("generation", generation), "server")
                       if (control.stateless)
                         options.onStateless?.({
-                          payload:
-                            MALFORMED_STATELESS[control.mode] ??
-                            JSON.stringify({
-                              type: "error",
-                              key: control.mode === "store-error" ? "errors.common.unknown" : "errors.issue.descriptionTooLong",
-                            }),
+                          payload: STATELESS_PAYLOADS[control.mode],
                         })
                       options.onAuthenticated?.({ scope: control.mode === "readonly" ? "readonly" : "read-write" })
                       options.onSynced?.({ state: true })
@@ -208,23 +228,38 @@ beforeAll(async () => {
         import { CollabDescription } from "@/components/app/collab-description"
 
         const root = document.getElementById("root")
-        window.mountCollab = mode => {
+        const BASE = {
+          fallback: React.createElement("div", { "data-testid": "normal-fallback" },
+            React.createElement("button", null, "Salvar descrição")),
+          readonly: false,
+          user: { id: "user-1", name: "Ana" },
+          value: "texto-base",
+          onChange: value => { window.__lastChange = value },
+        }
+        const STATELESS_MODES = [
+          "stateless", "store-error",
+          "stateless-project-too-long", "stateless-initiative-too-long",
+          "stateless-malformed-json", "stateless-malformed-type", "stateless-malformed-key",
+        ]
+        let appRoot = null
+        let currentProps = null
+        window.mountCollab = (mode, entity, generations) => {
           window.__collabControl = {
             mode,
-            generations: mode === "generation" ? ["generation-1", "generation-2", "generation-2"] : ["generation-1"],
-            stateless: ["stateless", "store-error", "stateless-malformed-json", "stateless-malformed-type", "stateless-malformed-key"].includes(mode),
+            generations: generations ?? (mode === "generation" ? ["generation-1", "generation-2", "generation-2"] : ["generation-1"]),
+            stateless: STATELESS_MODES.includes(mode),
             editorReady: mode !== "editor-held",
           }
           window.__collabInstances = []
-          createRoot(root).render(React.createElement(CollabDescription, {
-            fallback: React.createElement("div", { "data-testid": "normal-fallback" },
-              React.createElement("button", null, "Salvar descrição")),
-            issueId: "issue-1",
-            readonly: false,
-            user: { id: "user-1", name: "Ana" },
-            value: "texto-base",
-            onChange: value => { window.__lastChange = value },
-          }))
+          currentProps = { ...BASE, issueId: "issue-1", ...(entity || {}) }
+          if (!appRoot) appRoot = createRoot(root)
+          appRoot.render(React.createElement(CollabDescription, currentProps))
+        }
+        // Re-renders the same root with merged props: the way a loader
+        // refresh or an entity switch reaches the component in the routes.
+        window.patchCollab = next => {
+          currentProps = { ...currentProps, ...next }
+          appRoot.render(React.createElement(CollabDescription, currentProps))
         }
       `,
       loader: "tsx",
@@ -240,6 +275,10 @@ async function withCollab(
   mode: string,
   run: (page: Page) => Promise<void>,
   onPageError?: (message: string) => void,
+  mount?: {
+    entity?: { entity?: string; entityId?: string; issueId?: string }
+    generations?: string[]
+  },
 ) {
   const browser = await chromium.launch()
   try {
@@ -254,7 +293,12 @@ async function withCollab(
     )
     await page.goto("http://collab.test/")
     await page.addScriptTag({ content: script })
-    await page.evaluate((value) => window.mountCollab(value), mode)
+    await page.evaluate(
+      (value) => {
+        window.mountCollab(value.mode, value.entity, value.generations)
+      },
+      { entity: mount?.entity, generations: mount?.generations, mode },
+    )
     await run(page)
   } finally {
     await browser.close()
@@ -617,3 +661,172 @@ test("tooLarge remonta com Doc novo uma vez e avisa que mudanças não foram sal
     expect(await page.evaluate(() => window.__collabInstances.length)).toBe(2)
   })
 })
+
+// CIN-89 S3: room selection and teardown per entity, and the collaborative
+// limit surfaced with the entity's own key.
+test.each([
+  {
+    editorId: "issue-detail-description",
+    entity: { issueId: "ent-1" },
+    label: "issue description",
+    placeholder: "issue placeholder",
+    room: "issue:ent-1",
+    testId: "issue-description",
+  },
+  {
+    editorId: undefined,
+    entity: { entity: "project", entityId: "ent-1" },
+    label: "project description",
+    placeholder: "project placeholder",
+    room: "project:ent-1",
+    testId: "project-description",
+  },
+  {
+    editorId: undefined,
+    entity: { entity: "initiative", entityId: "ent-1" },
+    label: "initiative description",
+    placeholder: "initiative placeholder",
+    room: "initiative:ent-1",
+    testId: "initiative-description",
+  },
+])(
+  "sala e chrome da descrição por entidade ($room)",
+  async ({ editorId, entity, label, placeholder, room, testId }) => {
+    await withCollab(
+      "synced",
+      async (page) => {
+        await expectText(page, "collab-status", "synced")
+        // The room is `<kind>:<id>`: the issue's room root is never reused
+        // for another entity, even when the id is identical.
+        expect(
+          await page.evaluate(() => window.__collabInstances[0].options.name),
+        ).toBe(room)
+        expect(await page.getByTestId("collab-description").count()).toBe(1)
+        await expectAttribute(page, testId, {
+          attribute: "aria-label",
+          expected: label,
+        })
+        await expectAttribute(page, testId, {
+          attribute: "data-placeholder",
+          expected: placeholder,
+        })
+        if (editorId !== undefined)
+          await expectAttribute(page, testId, {
+            attribute: "id",
+            expected: editorId,
+          })
+        // Autosave rules while the room is live: the fallback's normal
+        // save button is never rendered next to the collaborative editor.
+        expect(await page.getByTestId("normal-fallback").count()).toBe(0)
+        expect(
+          await page.getByRole("button", { name: "Salvar descrição" }).count(),
+        ).toBe(0)
+      },
+      undefined,
+      { entity },
+    )
+  },
+)
+
+test("loader refresh não ressemeia a sala, o provedor nem o documento", async () => {
+  await withCollab(
+    "synced",
+    async (page) => {
+      await expectText(page, "collab-status", "synced")
+      // A loader refresh re-renders the route with a new value: the room,
+      // the provider and the document must survive untouched.
+      await page.evaluate(() => window.patchCollab({ value: "texto-novo" }))
+      await page.waitForTimeout(250)
+      expect(
+        await page.evaluate(() => ({
+          count: window.__collabInstances.length,
+          destroyed: window.__collabInstances[0].destroyed,
+          name: window.__collabInstances[0].options.name,
+        })),
+      ).toEqual({ count: 1, destroyed: false, name: "project:ent-1" })
+    },
+    undefined,
+    { entity: { entity: "project", entityId: "ent-1" } },
+  )
+})
+
+test("mesmo id noutra entidade troca de sala, destrói o provedor antigo e remonta uma vez", async () => {
+  await withCollab(
+    "synced",
+    async (page) => {
+      await expectText(page, "collab-status", "synced")
+      await page.evaluate(() =>
+        window.patchCollab({
+          entity: null,
+          entityId: null,
+          issueId: "ent-1",
+        }),
+      )
+      await expectText(page, "collab-status", "synced")
+      // The accepted generation belongs to one room: the issue with the
+      // same id and another generation opens clean on its own room, with
+      // exactly one remount — and the old provider and document are gone.
+      // (Nulls: page.evaluate drops undefined through the JSON boundary.)
+      expect(
+        await page.evaluate(() => ({
+          count: window.__collabInstances.length,
+          name: window.__collabInstances[1].options.name,
+          oldDestroyed: window.__collabInstances[0].destroyed,
+          oldDocDestroyed: window.__collabInstances[0].document.isDestroyed,
+        })),
+      ).toEqual({
+        count: 2,
+        name: "issue:ent-1",
+        oldDestroyed: true,
+        oldDocDestroyed: true,
+      })
+    },
+    undefined,
+    {
+      entity: { entity: "project", entityId: "ent-1" },
+      generations: ["generation-1", "generation-2"],
+    },
+  )
+})
+
+test.each([
+  {
+    entity: { entity: "initiative", entityId: "ent-1" },
+    mode: "stateless-initiative-too-long",
+    text: "too long initiative",
+  },
+  {
+    entity: { entity: "project", entityId: "ent-1" },
+    mode: "stateless-project-too-long",
+    text: "too long project",
+  },
+  {
+    // Another entity's key over the project room is a generic store
+    // failure, never the limit notice: the mapping is per entity.
+    entity: { entity: "project", entityId: "ent-1" },
+    mode: "stateless",
+    text: "save failed",
+  },
+])(
+  "o limite do modo colaborativo usa a chave da entidade ($mode)",
+  async ({ entity, mode, text }) => {
+    await withCollab(
+      mode,
+      async (page) => {
+        await expectText(page, "collab-status", "synced")
+        await expect
+          .poll(() => page.getByRole("alert").textContent())
+          .toBe(text)
+        // The 20,000-character limit is a notice, not a teardown: the
+        // draft stays editable in the room.
+        await expectAttribute(page, "description-editor", {
+          attribute: "contenteditable",
+          expected: "true",
+        })
+        expect(await page.getByTestId("normal-fallback").count()).toBe(0)
+      },
+      undefined,
+      { entity },
+    )
+  },
+)

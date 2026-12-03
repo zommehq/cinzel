@@ -16,6 +16,8 @@ import FolderIcon from "~icons/tabler/folder"
 import GitBranchIcon from "~icons/tabler/git-branch"
 import ListTreeIcon from "~icons/tabler/list-tree"
 import CircleUserIcon from "~icons/tabler/user-circle"
+import type { IssueReleaseSummaryData } from "./issue-row-release"
+import { IssueReleaseSummary } from "./issue-row-release"
 import { isLabelColor, LabelBadge, labelDotClass } from "./label-badge"
 import { PriorityIcon } from "./priority-icon"
 import { StatusIcon } from "./status-icon"
@@ -72,6 +74,12 @@ export interface IssueItemProps {
    * The list row always renders the rich trail and ignores this flag.
    */
   parity?: boolean
+  /**
+   * Release readiness of this issue (CIN-141): the GitHub projection and the
+   * authorized decisions, filled by the view loader. The row presents them
+   * as they arrive and never requests anything of its own.
+   */
+  release?: IssueReleaseSummaryData
   /** Renders the selection box; the batch behaviour itself is the caller's. */
   selectable?: boolean
   selected?: boolean
@@ -502,7 +510,13 @@ function MoreLabelsChip({
  * the title. The cluster may shrink; the due date, the avatar and the
  * created date do not, and the title is the only truncated text.
  */
-function IssueRowTrail({ issue }: { issue: IssueRowModel }) {
+function IssueRowTrail({
+  className,
+  issue,
+}: {
+  className?: string
+  issue: IssueRowModel
+}) {
   const { t, formatDateTime, formatNumber } = useI18n()
   // "Today" is the browser's: until hydration the due date keeps a neutral
   // tone, or the server's day would stick (React keeps a mismatched class).
@@ -535,7 +549,10 @@ function IssueRowTrail({ issue }: { issue: IssueRowModel }) {
     : ""
   const third = labels[2]
   return (
-    <div className="flex min-w-0 items-center gap-1.5" data-slot="issue-meta">
+    <div
+      className={cn("flex min-w-0 items-center gap-1.5", className)}
+      data-slot="issue-meta"
+    >
       <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
         {blocked > 0 ? <BlockedMark count={blocked} /> : null}
         {labels.length > 0 ? (
@@ -662,7 +679,15 @@ function RowLayout(props: IssueItemProps) {
         <ParentCrumb issue={issue} />
         <span className="min-w-0 truncate">{issue.title}</span>
       </Link>
-      <IssueRowTrail issue={issue} />
+      {props.release ? <IssueReleaseSummary release={props.release} /> : null}
+      {/* The release cluster owns the right side below `sm`: with it
+          present the secondary metadata (labels, assignee, created and due
+          dates) retires at phone widths, so the PR and decision controls
+          keep their own width and nothing leaves the line. */}
+      <IssueRowTrail
+        className={props.release ? "max-sm:hidden" : undefined}
+        issue={issue}
+      />
     </div>
   )
 }

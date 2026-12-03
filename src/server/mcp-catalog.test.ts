@@ -205,6 +205,23 @@ describe("published catalog documentation (DJA-433)", () => {
     }
   })
 
+  test("CIN-89 publica o hash do corpo e a base esperada de documentos", async () => {
+    const published = await catalog
+    expect(published.get("get_artifact")?.description).toContain(
+      "bodyMarkdownHash",
+    )
+    const write = published.get("update_artifact")
+    expect(write?.description).toContain("expectedBodyMarkdownHash")
+    expect(write?.description).toContain("errors.artifact.versionConflict")
+    expect(write?.inputSchema.properties).toMatchObject({
+      expectedBodyMarkdownHash: {
+        type: "string",
+        minLength: 64,
+        maxLength: 64,
+      },
+    })
+  })
+
   test("the walk finds undocumented properties at any depth", () => {
     // Guards the check itself: a schema with gaps in nested objects, array
     // items and union branches reports each gap once.

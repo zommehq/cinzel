@@ -24,6 +24,8 @@ export const ptBR = {
     descriptionChanged: "alterou a descrição",
     dueDateChanged: "alterou o prazo",
     estimateChanged: "alterou a estimativa",
+    githubPrLinked: "vinculou um pull request do GitHub",
+    githubPrUnlinked: "removeu o vínculo do pull request do GitHub",
     labelsChanged: "alterou as labels",
     milestoneChanged: "alterou o milestone",
     milestoneCompleted: "concluiu o milestone",
@@ -203,6 +205,18 @@ export const ptBR = {
   artifacts: {
     aiBadge: "IA",
     cancelTrash: "Cancelar",
+    collabChangesNotSaved:
+      "As últimas alterações não foram salvas. A edição ao vivo foi reiniciada.",
+    collabDenied:
+      "A edição ao vivo foi encerrada. Verifique seu acesso antes de abrir o documento novamente.",
+    collabFinish: "Concluir edição",
+    collabSaveFailed:
+      "Não foi possível salvar as últimas alterações. Elas continuam aqui e vamos tentar de novo.",
+    collabSending: "Enviando alterações…",
+    collabSynchronized: "Sincronizado",
+    collabSynchronizing: "Sincronizando…",
+    collabUnavailable:
+      "A edição ao vivo não está disponível para este texto. Use o salvamento normal.",
     compare: "Comparar",
     create: "Criar",
     createTitle: "Novo documento",
@@ -641,6 +655,15 @@ export const ptBR = {
     title: "Título",
     weekly: {
       body: "Texto do update",
+      decided: {
+        applied:
+          "O rascunho semanal já foi aprovado na revisão. O update foi publicado.",
+        at: "Decisão registrada em {{ when }}.",
+        atBy: "Decisão registrada por {{ name }} em {{ when }}.",
+        rejected:
+          "O rascunho semanal já foi rejeitado na revisão. Nada foi publicado.",
+        trail: "Ver a atividade do projeto",
+      },
       health: "Saúde sugerida",
       missing: "Faltam dados: {{ fields }}",
       missingField: {
@@ -658,6 +681,9 @@ export const ptBR = {
   },
   errors: {
     live: { cursorInvalid: "Cursor de atualização inválido." },
+    pendingDecision: {
+      cursorInvalid: "Cursor da fila de decisões inválido.",
+    },
     auth: {
       signupClosed: "Cadastro fechado: o acesso é por convite",
     },
@@ -798,6 +824,13 @@ export const ptBR = {
       teamRequired: "Escolha o time",
       textTooLong: "O texto pode ter até 200.000 caracteres.",
     },
+    githubPr: {
+      notFound: "Pull request não encontrado no repositório.",
+      refMismatch: "A resposta do GitHub não confirma este pull request.",
+      repoNotGranted: "Repositório não conectado a este workspace.",
+      urlInvalid:
+        "Informe a URL de um pull request do GitHub em https://github.com/<dono>/<repositório>/pull/<número>.",
+    },
     issue: {
       projectDeleted: "Restaure o projeto antes de restaurar esta issue.",
       archived: "Esta issue está arquivada",
@@ -900,6 +933,13 @@ export const ptBR = {
       notFound: "Update não encontrado",
       projectClosed: "Projeto concluído ou cancelado não recebe updates",
     },
+    telegramConnection: {
+      botUnavailable: "O bot do Telegram não está configurado neste servidor",
+      chatIdInvalid: "Identificador de chat inválido",
+      codeInvalid: "Código de vínculo inválido, vencido ou já utilizado",
+      humanOnly: "O vínculo do Telegram exige uma sessão humana",
+      membershipRequired: "Você não é mais membro deste workspace",
+    },
     team: {
       invalidColor: "Cor do time inválida",
       invalidIcon: "Ícone do time inválido",
@@ -955,6 +995,38 @@ export const ptBR = {
       nameRequired: "Nome do workspace é obrigatório",
       notFound: "Workspace não encontrado",
     },
+  },
+  githubPr: {
+    title: "Pull request do GitHub",
+    linkAction: "Vincular pull request",
+    urlLabel: "URL do pull request",
+    urlPlaceholder: "https://github.com/<dono>/<repositório>/pull/<número>",
+    confirm: "Vincular",
+    cancel: "Cancelar",
+    openAria: "Abrir pull request no GitHub",
+    prNumber: "Pull request #{{ number }}",
+    stateLabel: "Estado",
+    checksLabel: "Verificações",
+    lastReadLabel: "Última leitura",
+    waiting: "Aguardando a primeira leitura",
+    fresh: "Leitura recente",
+    stale: "Leitura desatualizada",
+    unavailable: "Vínculo indisponível",
+    prState: {
+      open: "Aberto",
+      closed: "Fechado",
+      merged: "Mesclado",
+    },
+    ci: {
+      none: "Sem verificações",
+      pending: "Verificações pendentes",
+      failed: "Verificações com falha",
+      succeeded: "Verificações aprovadas",
+      neutral: "Verificações neutras",
+      unknown: "Estado das verificações desconhecido",
+    },
+    relink: "Trocar pull request",
+    remove: "Desvincular",
   },
   inbox: {
     all: "Todas",
@@ -1158,7 +1230,7 @@ export const ptBR = {
     collabChangesNotSaved:
       "As últimas alterações não foram salvas. A edição ao vivo foi reiniciada.",
     collabDenied:
-      "A edição ao vivo foi encerrada. Verifique seu acesso antes de abrir a issue novamente.",
+      "A edição ao vivo foi encerrada. Verifique seu acesso antes de abrir novamente.",
     collabSaveFailed:
       "Não foi possível salvar as últimas alterações. Elas continuam aqui e vamos tentar de novo.",
     collabSynchronized: "Sincronizado",
@@ -1330,6 +1402,11 @@ export const ptBR = {
     },
     tabsAria: "Filtros rápidos",
     visibility: "Visibilidade",
+  },
+  issueRelease: {
+    decisionsAria: "{{ count }} decisões para abrir",
+    detailsAria: "Detalhes do pull request #{{ number }}",
+    noPr: "Sem PR",
   },
   kind: {
     bug: "Bug",
@@ -2178,6 +2255,25 @@ export const ptBR = {
       statusChangedHint:
         "Quando o status de uma issue que você acompanha muda.",
       subtitle: "Quais eventos entram na sua caixa de entrada.",
+      telegram: "Telegram",
+      telegramCodeExpired:
+        "O link expirou antes da confirmação. Gere um novo link.",
+      telegramConnect: "Conectar ao Telegram",
+      telegramConnected: "Conta conectada.",
+      telegramDescription:
+        "Receba no Telegram, em conversa privada, os eventos marcados abaixo.",
+      telegramDisconnect: "Desconectar",
+      telegramDisconnected: "Conta desconectada.",
+      telegramLinkOnce:
+        "O link é de uso único e já foi exibido. Gere outro para abrir o Telegram.",
+      telegramOpen: "Abrir o Telegram",
+      telegramOptIn:
+        "Cada evento exige opt-in próprio; nada é enviado sem a conta conectada.",
+      telegramPending: "Abra o Telegram para confirmar o vínculo.",
+      telegramRegenerate: "Gerar novo link",
+      telegramSwitchAria: "{{ event }} (Telegram)",
+      telegramUnavailable:
+        "O bot do Telegram não está configurado neste servidor.",
     },
   },
   skills: {

@@ -10,6 +10,12 @@ import {
 } from "@/server/api-scopes"
 import { createAuth } from "@/server/auth"
 import { AGENT_API_KEY_CONFIG_ID } from "@/server/auth/api-key-config"
+import { authorizeLiveRoomRpc } from "@/server/collab/live-room-authorization"
+import {
+  createLiveRoomReplayGuard,
+  executeLiveRoomRpc,
+  type LiveRoomRpcRequest,
+} from "@/server/collab/live-room-rpc"
 import { createAgent, updateAgent } from "@/server/commands/agent-member"
 import { createIssue } from "@/server/commands/issue"
 import {
@@ -24,6 +30,7 @@ import {
   requireActor,
   updateTeamAppearance,
 } from "@/server/commands/workspace"
+import { contentHash } from "@/server/content-hash"
 import { generateId } from "@/server/db/id"
 import * as schema from "@/server/db/schema"
 import { createFileDb, type FileDb } from "@/server/test/memory-db"
@@ -176,6 +183,204 @@ describe("/mcp on the real plugin and database", () => {
       code: "UNAUTHORIZED",
       key: "errors.common.unauthorized",
     })
+  })
+
+  test("an incomplete live-room bridge cannot turn a content write into a canonical save", async () => {
+    const actor = await requireActor(db, { userId: OWNER_ID, workspaceId })
+    const project = await createProject(db, {
+      actor,
+      description: "Stored description",
+      name: "Bridge configuration fixture",
+    })
+    const key = await issueKey(["workspace:read", "projects:write"])
+    const config = {
+      ...env,
+      COLLAB_ENABLED: "true",
+      COLLAB_LIVE_RPC_SECRET: "fixture-live-room-rpc-secret-32-bytes",
+    }
+    const read = () =>
+      rpc("tools/call", key, {
+        arguments: { projectId: project.id },
+        name: "get_project",
+      })
+    const write = () =>
+      rpc("tools/call", key, {
+        arguments: {
+          description: "New description",
+          expectedDescriptionHash: project.descriptionHash,
+          name: "New name",
+          projectId: project.id,
+        },
+        name: "update_project",
+      })
+
+    for (const request of [read(), write()]) {
+      const response = await handleMcpRequest(request, config)
+      expect((await readRpc(response)).result).toMatchObject({
+        isError: true,
+        structuredContent: { code: "TIMEOUT", key: "errors.common.timeout" },
+      })
+    }
+    const stored = await db.query.project.findFirst({
+      where: eq(schema.project.id, project.id),
+    })
+    expect(stored).toMatchObject({
+      description: "Stored description",
+      name: "Bridge configuration fixture",
+    })
+
+    const response = await handleMcpRequest(write(), {
+      ...config,
+      COLLAB_ENABLED: "false",
+    })
+    expect((await readRpc(response)).result.structuredContent).toMatchObject({
+      description: "New description",
+      name: "New name",
+    })
+  })
+
+  test("signed live-room calls bind the real MCP actor and preserve the hub's outcomes", async () => {
+    const actor = await requireActor(db, { userId: OWNER_ID, workspaceId })
+    const project = await createProject(db, {
+      actor,
+      description: "Stored description",
+      name: "Signed room fixture",
+    })
+    const key = await issueKey(["workspace:read", "projects:write"])
+    const secret = "fixture-live-room-rpc-secret-32-bytes"
+    const config = {
+      ...env,
+      COLLAB_ENABLED: "true",
+      COLLAB_LIVE_RPC_SECRET: secret,
+      COLLAB_LIVE_RPC_URL: "http://127.0.0.1:4990",
+    }
+    const replay = createLiveRoomReplayGuard()
+    const observed: LiveRoomRpcRequest[] = []
+    let reply: Response
+    const fetchBridge = vi.fn(async (input: Request) => {
+      expect(input.url).toBe("http://127.0.0.1:4990/live-room")
+      expect(input.headers.has("authorization")).toBe(false)
+      expect(input.headers.has("x-api-key")).toBe(false)
+      expect((await input.clone().text()).includes(key)).toBe(false)
+      const verified = await executeLiveRoomRpc(input, {
+        handler: async (message) => {
+          const authorized = await authorizeLiveRoomRpc(message, db, Date.now)
+          expect(authorized).toMatchObject({
+            kind: "ai_agent",
+            userId: actor.userId,
+            workspaceId: actor.workspaceId,
+          })
+          expect(message.target).toEqual({ id: project.id, kind: "project" })
+          observed.push(message)
+          return { output: null, status: "ok" }
+        },
+        nowMs: Date.now,
+        replay,
+        secret,
+      })
+      expect(verified.status).toBe("ok")
+      return reply.clone()
+    })
+    vi.stubGlobal("fetch", fetchBridge)
+
+    const liveText = "Description in the room only"
+    const liveHash = await contentHash(liveText)
+    const read = async (result: Response) => {
+      reply = result
+      return (
+        await readRpc(
+          await handleMcpRequest(
+            rpc("tools/call", key, {
+              arguments: { projectId: project.id },
+              name: "get_project",
+            }),
+            config,
+          ),
+        )
+      ).result
+    }
+    try {
+      const live = await read(
+        Response.json({
+          content: liveText,
+          contentHash: liveHash,
+          status: "ok",
+        }),
+      )
+      expect(live.structuredContent.project).toMatchObject({
+        description: liveText,
+        descriptionHash: liveHash,
+        name: project.name,
+      })
+      const absent = await read(
+        Response.json({ status: "room-absent" }, { status: 404 }),
+      )
+      expect(absent.structuredContent.project).toMatchObject({
+        description: project.description,
+        descriptionHash: project.descriptionHash,
+      })
+      for (const [response, code, errorKey] of [
+        [
+          Response.json({ status: "forbidden" }, { status: 403 }),
+          "FORBIDDEN",
+          "errors.workspace.forbidden",
+        ],
+        [
+          Response.json({ status: "expired" }, { status: 401 }),
+          "TIMEOUT",
+          "errors.common.timeout",
+        ],
+        [
+          Response.json({ status: "room-absent" }, { status: 502 }),
+          "TIMEOUT",
+          "errors.common.timeout",
+        ],
+      ] as const) {
+        expect(await read(response)).toMatchObject({
+          isError: true,
+          structuredContent: { code, key: errorKey },
+        })
+      }
+
+      const conflict = { code: "CONFLICT", key: "errors.common.staleContent" }
+      reply = Response.json({ ...conflict, status: "error" }, { status: 409 })
+      const write = await handleMcpRequest(
+        rpc("tools/call", key, {
+          arguments: {
+            description: "Proposed description",
+            expectedDescriptionHash: liveHash,
+            name: "Proposed name",
+            projectId: project.id,
+          },
+          name: "update_project",
+        }),
+        config,
+      )
+      expect((await readRpc(write)).result).toMatchObject({
+        isError: true,
+        structuredContent: conflict,
+      })
+      expect(observed.map((message) => message.action)).toEqual([
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "write",
+      ])
+      expect(observed.at(-1)).toMatchObject({
+        baseHash: liveHash,
+        content: "Proposed description",
+        metadata: { name: "Proposed name" },
+      })
+      expect(
+        await db.query.project.findFirst({
+          where: eq(schema.project.id, project.id),
+        }),
+      ).toMatchObject({ description: project.description, name: project.name })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   test("invalid, foreign-prefix and bearer-less credentials answer the same 401", async () => {

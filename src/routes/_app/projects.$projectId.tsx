@@ -13,6 +13,7 @@ import {
   type ArtifactSummary,
 } from "@/components/app/artifact-list"
 import { AttachmentPanel } from "@/components/app/attachment-panel"
+import { CollabDescription } from "@/components/app/collab-description"
 import { CycleBurnup } from "@/components/app/cycle-burnup"
 import { IconButton } from "@/components/app/icon-button"
 import {
@@ -67,6 +68,7 @@ import { ProgressRing } from "@/components/ui/progress-ring"
 import { RichEditor } from "@/components/ui/rich-editor"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { loadCollabEnabled } from "@/lib/collab-config"
 import { useI18n } from "@/lib/i18n/context"
 import { translateError } from "@/lib/i18n/errors"
 import {
@@ -125,18 +127,26 @@ type ProjectTab = (typeof projectTabs)[number]
 
 type ProjectSearch = {
   milestone?: string
+  tab?: ProjectTab
 }
 
 type ProjectArtifactPage = Awaited<ReturnType<typeof listArtifactsFn>>
 type ProjectArtifactCursor = NonNullable<ProjectArtifactPage["nextCursor"]>
 
 function projectSearch(search: Record<string, unknown>): ProjectSearch {
+  const parsed: ProjectSearch = {}
   const raw = search.milestone
   const value = Array.isArray(raw) ? raw[0] : raw
-  if (typeof value !== "string") return {}
-  const milestone = value.split(",")[0]?.trim() ?? ""
-  if (!milestone || milestone.length > 64) return {}
-  return { milestone }
+  if (typeof value === "string") {
+    const milestone = value.split(",")[0]?.trim() ?? ""
+    if (milestone && milestone.length <= 64) parsed.milestone = milestone
+  }
+  // A decision link can open a tab by name; an unknown value falls back to
+  // the default overview, never to an arbitrary string.
+  const rawTab = search.tab
+  const tabValue = Array.isArray(rawTab) ? rawTab[0] : rawTab
+  if (isProjectTab(tabValue)) parsed.tab = tabValue
+  return parsed
 }
 
 function isProjectTab(value: unknown): value is ProjectTab {
@@ -207,6 +217,7 @@ export const Route = createFileRoute("/_app/projects/$projectId")({
       activity,
       artifacts,
       pendingWeekly,
+      collabEnabled,
     ] = await Promise.all([
       listProjectIssuesFn({ data: { projectId: params.projectId } }),
       listIssuesFn({ data: {} }),
@@ -242,6 +253,7 @@ export const Route = createFileRoute("/_app/projects/$projectId")({
       listProjectActivityFn({ data: { projectId: params.projectId } }),
       listArtifactsFn({ data: { limit: 50, projectId: params.projectId } }),
       pendingWeeklyProjectUpdateFn({ data: { projectId: params.projectId } }),
+      loadCollabEnabled(),
     ])
     // The initiative list does not carry project ids. A project belongs to
     // at most one initiative, so the detail that includes this project is it.
@@ -258,6 +270,7 @@ export const Route = createFileRoute("/_app/projects/$projectId")({
       activity,
       artifacts,
       allIssues,
+      collabEnabled,
       initiatives,
       linkedInitiativeId: linked?.id ?? null,
       linkedIssues,
@@ -346,7 +359,7 @@ function ProjectDetailPage() {
   const [linking, setLinking] = React.useState(false)
   const [composerOpen, setComposerOpen] = React.useState(false)
   const [tab, setTab] = React.useState<ProjectTab>(
-    search.milestone ? "issues" : "overview",
+    search.milestone ? "issues" : (search.tab ?? "overview"),
   )
   const [artifactDialogOpen, setArtifactDialogOpen] = React.useState(false)
   const [extraArtifacts, setExtraArtifacts] = React.useState<ArtifactSummary[]>(
@@ -397,6 +410,15 @@ function ProjectDetailPage() {
   React.useEffect(() => {
     if (milestoneParam) setTab("issues")
   }, [milestoneParam])
+  // A decision link on another screen can deep-link a tab; follow the
+  // parameter when it changes, without fighting a manual tab click
+  // (the parameter does not move on a manual switch).
+  const tabParam = search.tab ?? ""
+  React.useEffect(() => {
+    // The milestone filter keeps its existing precedence over the tab.
+    if (milestoneParam) return
+    if (isProjectTab(tabParam)) setTab(tabParam)
+  }, [milestoneParam, tabParam])
   const [initiativeError, setInitiativeError] = React.useState<string | null>(
     null,
   )
@@ -820,6 +842,94 @@ function ProjectDetailPage() {
       <PlusIcon data-icon="inline-start" />
       {t("artifacts.new")}
     </Button>
+  )
+
+  // The normal description flow (S1b): the editor, the dirty-draft actions
+  // and the conflict alert. Under the flag it is the CollabDescription
+  // fallback, so save, cancel and conflict resolution exist only when
+  // collaborative mode is not live (CIN-89 S3); autosave is the hub's
+  // checkpoint there. Archived projects follow the S2 hub contract (the
+  // room opens read-only), so the fallback editor stays read-only too.
+  const normalDescription = (
+    <>
+      <div className="mt-3">
+        <RichEditor
+          aria-label={t("project.description")}
+          disabled={
+            trashed ||
+            (data.collabEnabled && archived) ||
+            saving ||
+            descriptionActionPending
+          }
+          placeholder={t("project.descriptionPlaceholder")}
+          testId="project-description"
+          value={description}
+          variant="document"
+          onChange={setDescription}
+        />
+      </div>
+      {descriptionDirty ? (
+        <div className="mt-2 flex gap-2">
+          <Button
+            disabled={saving || descriptionActionPending}
+            size="sm"
+            type="button"
+            onClick={() => {
+              void saveProject("text", { description })
+            }}
+          >
+            {t("project.save")}
+          </Button>
+          <Button
+            disabled={saving || descriptionActionPending}
+            size="sm"
+            type="button"
+            variant="ghost"
+            onClick={() => {
+              setDescription(project.description ?? "")
+              serverDescription.current = project.description ?? ""
+              descriptionBaseHash.current = project.descriptionHash
+              freshDescription.current = null
+              setDescriptionRemoteChanged(false)
+              setDescriptionConflict(false)
+              setSaveError("text", null)
+            }}
+          >
+            {t("project.cancel")}
+          </Button>
+        </div>
+      ) : null}
+      {descriptionRemoteChanged || descriptionConflict ? (
+        <Alert className="mt-2">
+          <AlertDescription>
+            {descriptionConflict
+              ? t("common.descriptionConflict")
+              : t("common.descriptionChangedWhileEditing")}
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button
+                disabled={saving || descriptionActionPending}
+                size="sm"
+                type="button"
+                variant="outline"
+                onClick={() => void reloadDescription()}
+              >
+                {t("common.reloadDescription")}
+              </Button>
+              {descriptionConflict ? (
+                <Button
+                  disabled={saving || descriptionActionPending}
+                  size="sm"
+                  type="button"
+                  onClick={() => void saveDescriptionAnyway()}
+                >
+                  {t("common.saveDescriptionAnyway")}
+                </Button>
+              ) : null}
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+    </>
   )
 
   return (
@@ -1280,79 +1390,22 @@ function ProjectDetailPage() {
             />
           </div>
 
-          <div className="mt-3">
-            <RichEditor
-              aria-label={t("project.description")}
-              disabled={trashed || saving || descriptionActionPending}
-              placeholder={t("project.descriptionPlaceholder")}
-              testId="project-description"
+          {data.collabEnabled &&
+          !trashed &&
+          context.shell.authenticated &&
+          !context.shell.needsWorkspace ? (
+            <CollabDescription
+              entity="project"
+              entityId={project.id}
+              fallback={normalDescription}
+              readonly={archived}
+              user={context.shell.user}
               value={description}
-              variant="document"
               onChange={setDescription}
             />
-          </div>
-
-          {descriptionDirty ? (
-            <div className="mt-2 flex gap-2">
-              <Button
-                disabled={saving || descriptionActionPending}
-                size="sm"
-                type="button"
-                onClick={() => {
-                  void saveProject("text", { description })
-                }}
-              >
-                {t("project.save")}
-              </Button>
-              <Button
-                disabled={saving || descriptionActionPending}
-                size="sm"
-                type="button"
-                variant="ghost"
-                onClick={() => {
-                  setDescription(project.description ?? "")
-                  serverDescription.current = project.description ?? ""
-                  descriptionBaseHash.current = project.descriptionHash
-                  freshDescription.current = null
-                  setDescriptionRemoteChanged(false)
-                  setDescriptionConflict(false)
-                  setSaveError("text", null)
-                }}
-              >
-                {t("project.cancel")}
-              </Button>
-            </div>
-          ) : null}
-          {descriptionRemoteChanged || descriptionConflict ? (
-            <Alert className="mt-2">
-              <AlertDescription>
-                {descriptionConflict
-                  ? t("common.descriptionConflict")
-                  : t("common.descriptionChangedWhileEditing")}
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <Button
-                    disabled={saving || descriptionActionPending}
-                    size="sm"
-                    type="button"
-                    variant="outline"
-                    onClick={() => void reloadDescription()}
-                  >
-                    {t("common.reloadDescription")}
-                  </Button>
-                  {descriptionConflict ? (
-                    <Button
-                      disabled={saving || descriptionActionPending}
-                      size="sm"
-                      type="button"
-                      onClick={() => void saveDescriptionAnyway()}
-                    >
-                      {t("common.saveDescriptionAnyway")}
-                    </Button>
-                  ) : null}
-                </div>
-              </AlertDescription>
-            </Alert>
-          ) : null}
+          ) : (
+            normalDescription
+          )}
 
           <div
             className="mt-4 flex flex-wrap items-center gap-1.5"

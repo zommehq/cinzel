@@ -5,10 +5,11 @@ import {
   redirect,
   useRouter,
 } from "@tanstack/react-router"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { AttachmentPanel } from "@/components/app/attachment-panel"
 import { CollabDescription } from "@/components/app/collab-description"
 import { IconButton, POPUP_OPEN_CLASS } from "@/components/app/icon-button"
+import { IssueGithubPrPanel } from "@/components/app/issue-github-pr-panel"
 import {
   AssigneePicker,
   CyclePicker,
@@ -97,6 +98,11 @@ import {
   unarchiveIssueFn,
   updateIssueContentFn,
 } from "@/server/fns"
+import {
+  getIssueGithubPrFn,
+  linkIssueGithubPrFn,
+  removeIssueGithubPrFn,
+} from "@/server/github-pr-fns"
 import ArchiveIcon from "~icons/tabler/archive"
 import EllipsisIcon from "~icons/tabler/dots"
 import GitBranchIcon from "~icons/tabler/git-branch"
@@ -164,10 +170,11 @@ export const Route = createFileRoute("/_app/issues/$issueId")({
       }
       throw error
     }
-    const [members, projects, collabEnabled] = await Promise.all([
+    const [members, projects, collabEnabled, githubPr] = await Promise.all([
       listMembersFn(),
       listProjectsFn(),
       loadCollabEnabled(),
+      getIssueGithubPrFn({ data: { issueId: detail.issue.id } }),
     ])
     const milestones = detail.issue.projectId
       ? await listMilestonesFn({
@@ -181,6 +188,7 @@ export const Route = createFileRoute("/_app/issues/$issueId")({
       projects,
       liveCursor,
       collabEnabled,
+      githubPr,
     }
   },
   remountDeps: ({ params }) => params.issueId,
@@ -215,6 +223,11 @@ function IssueDetailPage() {
   })
   const titleInput = useRef<HTMLTextAreaElement>(null)
   const router = useRouter()
+  const issueId = data.issue.id
+  const reloadGithubPr = useCallback(
+    () => getIssueGithubPrFn({ data: { issueId } }),
+    [issueId],
+  )
   const { t, formatDateTime } = useI18n()
   // Instants are formatted in the browser's zone only: the worker's zone
   // would differ and break hydration.
@@ -925,6 +938,22 @@ function IssueDetailPage() {
               />
             </PropertyRow>
           </dl>
+          <IssueGithubPrPanel
+            key={`${data.issue.workspaceId}:${issueId}`}
+            initialState={data.githubPr}
+            linkPr={async (url) => {
+              const link = await linkIssueGithubPrFn({ data: { issueId, url } })
+              void router.invalidate()
+              return link
+            }}
+            readOnly={trashed}
+            reload={reloadGithubPr}
+            unlinkPr={async (linkId) => {
+              await removeIssueGithubPrFn({ data: { issueId, linkId } })
+              void router.invalidate()
+              return null
+            }}
+          />
         </aside>
         <div className="min-w-0 flex-1 p-4">
           {data.issue.parent ? (

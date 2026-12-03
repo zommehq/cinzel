@@ -137,7 +137,9 @@ export async function assertInitiativeOwnerInWorkspace(
   }
 }
 
-async function loadInitiativeInWorkspace(
+// Exported for the collaborative description commands, which scope the
+// target to the actor's workspace the same way (`collab-description-target`).
+export async function loadInitiativeInWorkspace(
   db: AppDatabase,
   actor: WorkspaceActor,
   initiativeId: string,

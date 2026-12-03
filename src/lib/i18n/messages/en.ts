@@ -26,6 +26,8 @@ export const en: Dictionary = {
     descriptionChanged: "changed the description",
     dueDateChanged: "changed the due date",
     estimateChanged: "changed the estimate",
+    githubPrLinked: "linked a GitHub pull request",
+    githubPrUnlinked: "removed the GitHub pull request link",
     labelsChanged: "changed the labels",
     milestoneChanged: "changed the milestone",
     milestoneCompleted: "completed the milestone",
@@ -204,6 +206,18 @@ export const en: Dictionary = {
   artifacts: {
     aiBadge: "AI",
     cancelTrash: "Cancel",
+    collabChangesNotSaved:
+      "The latest changes were not saved. Live editing has restarted.",
+    collabDenied:
+      "Live editing has ended. Check your access before opening this document again.",
+    collabFinish: "Done editing",
+    collabSaveFailed:
+      "We couldn't save the latest changes. They're still here, and we'll try again.",
+    collabSending: "Sending changes…",
+    collabSynchronized: "Synced",
+    collabSynchronizing: "Syncing…",
+    collabUnavailable:
+      "Live editing is unavailable for this text. Use the normal save action.",
     compare: "Compare",
     create: "Create",
     createTitle: "New document",
@@ -643,6 +657,15 @@ export const en: Dictionary = {
     title: "Title",
     weekly: {
       body: "Update text",
+      decided: {
+        applied:
+          "The weekly draft was already approved in review. The update was published.",
+        at: "Decision recorded on {{ when }}.",
+        atBy: "Decision recorded by {{ name }} on {{ when }}.",
+        rejected:
+          "The weekly draft was already rejected in review. Nothing was published.",
+        trail: "View the project activity",
+      },
       health: "Suggested health",
       missing: "Missing data: {{ fields }}",
       missingField: {
@@ -660,6 +683,9 @@ export const en: Dictionary = {
   },
   errors: {
     live: { cursorInvalid: "Invalid live update cursor." },
+    pendingDecision: {
+      cursorInvalid: "Invalid pending-decision cursor.",
+    },
     auth: {
       signupClosed: "Sign-ups are closed: access is invite-only",
     },
@@ -799,6 +825,13 @@ export const en: Dictionary = {
       teamRequired: "Choose a team",
       textTooLong: "Text can have up to 200,000 characters.",
     },
+    githubPr: {
+      notFound: "Pull request not found in that repository.",
+      refMismatch: "The GitHub answer does not confirm this pull request.",
+      repoNotGranted: "That repository is not connected to this workspace.",
+      urlInvalid:
+        "Provide a GitHub pull request URL in the form https://github.com/<owner>/<repo>/pull/<number>.",
+    },
     issue: {
       projectDeleted: "Restore the project before restoring this issue.",
       archived: "This issue is archived",
@@ -899,6 +932,13 @@ export const en: Dictionary = {
       notFound: "Update not found",
       projectClosed: "A completed or canceled project takes no updates",
     },
+    telegramConnection: {
+      botUnavailable: "The Telegram bot is not configured on this server",
+      chatIdInvalid: "Invalid chat identifier",
+      codeInvalid: "Invalid, expired or already used link code",
+      humanOnly: "The Telegram link requires a human session",
+      membershipRequired: "You are no longer a member of this workspace",
+    },
     team: {
       invalidColor: "Invalid team color",
       invalidIcon: "Invalid team icon",
@@ -953,6 +993,38 @@ export const en: Dictionary = {
       nameRequired: "Workspace name is required",
       notFound: "Workspace not found",
     },
+  },
+  githubPr: {
+    title: "GitHub pull request",
+    linkAction: "Link pull request",
+    urlLabel: "Pull request URL",
+    urlPlaceholder: "https://github.com/<owner>/<repo>/pull/<number>",
+    confirm: "Link",
+    cancel: "Cancel",
+    openAria: "Open pull request on GitHub",
+    prNumber: "Pull request #{{ number }}",
+    stateLabel: "State",
+    checksLabel: "Checks",
+    lastReadLabel: "Last read",
+    waiting: "Waiting for the first read",
+    fresh: "Recent read",
+    stale: "Outdated read",
+    unavailable: "Link unavailable",
+    prState: {
+      open: "Open",
+      closed: "Closed",
+      merged: "Merged",
+    },
+    ci: {
+      none: "No checks",
+      pending: "Checks pending",
+      failed: "Checks failed",
+      succeeded: "Checks passed",
+      neutral: "Checks neutral",
+      unknown: "Checks state unknown",
+    },
+    relink: "Change pull request",
+    remove: "Unlink",
   },
   inbox: {
     all: "All",
@@ -1157,8 +1229,7 @@ export const en: Dictionary = {
     cancel: "Cancel",
     collabChangesNotSaved:
       "The latest changes were not saved. Live editing has restarted.",
-    collabDenied:
-      "Live editing has ended. Check your access before opening this issue again.",
+    collabDenied: "Live editing has ended. Check your access before reopening.",
     collabSaveFailed:
       "We couldn't save the latest changes. They're still here, and we'll try again.",
     collabSynchronized: "Synced",
@@ -1330,6 +1401,11 @@ export const en: Dictionary = {
     },
     tabsAria: "Quick filters",
     visibility: "Visibility",
+  },
+  issueRelease: {
+    decisionsAria: "{{ count }} decisions to open",
+    detailsAria: "Pull request #{{ number }} details",
+    noPr: "No PR",
   },
   kind: {
     bug: "Bug",
@@ -2174,6 +2250,24 @@ export const en: Dictionary = {
       statusChanged: "Status changes",
       statusChangedHint: "When the status of an issue you follow changes.",
       subtitle: "Which events land in your inbox.",
+      telegram: "Telegram",
+      telegramCodeExpired:
+        "The link expired before it was confirmed. Generate a new link.",
+      telegramConnect: "Connect to Telegram",
+      telegramConnected: "Account connected.",
+      telegramDescription:
+        "Get the events marked below on Telegram, in a private chat.",
+      telegramDisconnect: "Disconnect",
+      telegramDisconnected: "Account disconnected.",
+      telegramLinkOnce:
+        "The link was single-use and already shown. Generate another to open Telegram.",
+      telegramOpen: "Open Telegram",
+      telegramOptIn:
+        "Every event needs its own opt-in; nothing is sent while the account is not connected.",
+      telegramPending: "Open Telegram to confirm the link.",
+      telegramRegenerate: "Generate a new link",
+      telegramSwitchAria: "{{ event }} (Telegram)",
+      telegramUnavailable: "The Telegram bot is not configured on this server.",
     },
   },
   skills: {

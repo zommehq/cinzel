@@ -1,6 +1,9 @@
 // Namespace import: under `bun --bun` the `{ z }` alias of zod 4 is `undefined`.
 import * as z from "zod"
-import { notificationEvents } from "@/lib/notification-fields"
+import {
+  notificationChannels,
+  notificationEvents,
+} from "@/lib/notification-fields"
 import {
   deleteNotifications,
   markAllRead,
@@ -8,7 +11,10 @@ import {
   markNotificationsUnread,
   notificationIdsMax,
 } from "@/server/commands/notification"
-import { setNotificationPreference } from "@/server/commands/notification-preference"
+import {
+  setNotificationPreference,
+  setTelegramNotificationPreference,
+} from "@/server/commands/notification-preference"
 import { setPreference } from "@/server/commands/preference"
 import type { McpTool } from "../types"
 import { emptyInput, tool } from "./shared"
@@ -21,6 +27,20 @@ const notificationIdList = z
   .array(z.string().min(1).max(64))
   .min(1)
   .max(notificationIdsMax)
+
+/**
+ * Which channel a notification preference read or write applies to (CIN-76):
+ * a closed enum over `notificationChannels`, inbox by default so calls made
+ * before Telegram existed keep their historical meaning. The channels are
+ * stored and toggled independently; the preference tools carry no chat id,
+ * link code or connection state (the link flow is UI-only).
+ */
+export const notificationChannelInput = z
+  .enum(notificationChannels)
+  .default("inbox")
+  .describe(
+    "Delivery channel whose choice this reads or writes: inbox (the in-app inbox, the default when omitted) or telegram; each channel is stored and toggled independently, and the choice is the caller's own",
+  )
 
 /** Tools of the personal area: the caller's own inbox and preferences. */
 export const PERSONAL_TOOLS: ReadonlyArray<McpTool<unknown>> = [
@@ -108,14 +128,15 @@ export const PERSONAL_TOOLS: ReadonlyArray<McpTool<unknown>> = [
   }),
   tool({
     description:
-      "Turns one kind of inbox notification on or off for the caller in this workspace and returns { event, enabled }; later notifications of that kind are created or skipped accordingly (existing rows stay). get_notification_preferences reads the current choices. The write is self-only.",
+      "Turns one kind of notification on or off for the caller in this workspace on one channel and returns { event, enabled }; the write is self-only. channel inbox (the default): later inbox notifications of that kind are created or skipped accordingly (existing rows stay); kinds never stored are on. channel telegram: the Telegram-side choice of the same event, independent of the inbox and opt-in per event (never stored means off); the choice can be made before any chat is linked — the confirmed link is required to deliver, not to choose. get_notification_preferences reads the current choices of either channel. A channel outside inbox or telegram fails schema validation.",
     id: "set_notification_preference",
     input: z
       .object({
+        channel: notificationChannelInput,
         enabled: z
           .boolean()
           .describe(
-            "true to receive this kind of notification, false to stop receiving it",
+            "true to receive this kind of notification on the chosen channel, false to stop receiving it there",
           ),
         event: z
           .enum(notificationEvents)
@@ -125,10 +146,15 @@ export const PERSONAL_TOOLS: ReadonlyArray<McpTool<unknown>> = [
       })
       .strict(),
     run: ({ actor, db }, input) =>
-      setNotificationPreference(db, actor, {
-        enabled: input.enabled,
-        event: input.event,
-      }),
+      input.channel === "telegram"
+        ? setTelegramNotificationPreference(db, actor, {
+            enabled: input.enabled,
+            event: input.event,
+          })
+        : setNotificationPreference(db, actor, {
+            enabled: input.enabled,
+            event: input.event,
+          }),
     scope: "preferences:write",
     title: "Set notification preference",
   }),

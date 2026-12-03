@@ -8,6 +8,45 @@ export const ApprovedSecretNames = [
   "ATTACHMENTS_S3_SECRET_ACCESS_KEY",
 ] as const
 
+/**
+ * CIN-89: vault name of the live-RPC bridge secret. The distribution template
+ * keeps the seven approved names; this one is optional and the installer adds
+ * it once only when the operator configures a hub origin. The value stays in
+ * the EdgeR vault: it must never appear as an `env:` key, whatever the config.
+ */
+export const BridgeSecretName = "COLLAB_LIVE_RPC_SECRET"
+
+/**
+ * CIN-76: vault name of the Telegram bot token. Optional like the bridge
+ * name: the installer adds it once only when the operator configures a bot
+ * username, and the value stays in the EdgeR vault — the installer never
+ * reads or carries it, so it must never appear as an `env:` key either.
+ */
+export const TelegramSecretName = "TELEGRAM_BOT_TOKEN"
+
+/**
+ * CIN-139: vault names of the GitHub App material — the PKCS#8 signing key
+ * and the workspace/repository bindings. Optional as a pair: the installer
+ * adds both once only when the operator configures the public App id (the
+ * bindings may name private repositories, so they are vault material too).
+ * The values stay in the EdgeR vault: the installer never reads or carries
+ * them, so neither may appear as an `env:` key, whatever the config.
+ */
+export const GithubPrivateKeySecretName = "GITHUB_APP_PRIVATE_KEY"
+export const GithubBindingsSecretName = "GITHUB_APP_BINDINGS"
+
+/**
+ * What the manifest's secrets block may declare for one optional vault name:
+ * `forbidden` is the template rule (exactly the seven approved names),
+ * `allowed` accepts the name once (input seen while the operator configured
+ * the feature), `required` is the filled-manifest rule in that configuration
+ * (the name must be present once).
+ */
+export type OptionalSecretState = "forbidden" | "allowed" | "required"
+
+/** CIN-89 name kept for the bridge state; same semantics, same values. */
+export type BridgeSecretPolicy = OptionalSecretState
+
 /** The installer accepts the template's block YAML syntax and fails closed on other forms. */
 export function manifestSecretNames(template: string): string[] {
   for (let index = 0; index < template.length; index += 1) {
@@ -55,8 +94,15 @@ export function manifestSecretNames(template: string): string[] {
 }
 
 export function assertNoSecretEnvCollision(template: string): void {
+  // The bridge, Telegram and GitHub App names join the collision set
+  // unconditionally: their values come from the vault in any configuration,
+  // so no manifest may carry any of them in env, configured or not.
   const names = new Set<string>([
     ...ApprovedSecretNames,
+    BridgeSecretName,
+    TelegramSecretName,
+    GithubPrivateKeySecretName,
+    GithubBindingsSecretName,
     ...manifestSecretNames(template),
   ])
   let inEnv = false
@@ -78,11 +124,29 @@ export function assertNoSecretEnvCollision(template: string): void {
   }
 }
 
-export function assertManifestSecrets(template: string): void {
+export function assertManifestSecrets(
+  template: string,
+  bridge: BridgeSecretPolicy = "forbidden",
+  telegram: OptionalSecretState = "forbidden",
+  github: OptionalSecretState = "forbidden",
+): void {
   const names = manifestSecretNames(template)
+  const optional: ReadonlyArray<readonly [string, OptionalSecretState]> = [
+    [BridgeSecretName, bridge],
+    [TelegramSecretName, telegram],
+    // CIN-139: the App material is optional as a pair — one state governs
+    // both names; a manifest with only one of them is a mismatch.
+    [GithubPrivateKeySecretName, github],
+    [GithubBindingsSecretName, github],
+  ]
   const approved = new Set<string>(ApprovedSecretNames)
+  const required: string[] = [...ApprovedSecretNames]
+  for (const [name, state] of optional) {
+    if (state !== "forbidden") approved.add(name)
+    if (state === "required") required.push(name)
+  }
   const seen = new Set(names)
-  const missing = ApprovedSecretNames.filter((name) => !seen.has(name))
+  const missing = required.filter((name) => !seen.has(name))
   const repeated = names.filter((name, index) => names.indexOf(name) !== index)
   const extra = names.filter((name) => !approved.has(name))
   if (missing.length || repeated.length || extra.length) {

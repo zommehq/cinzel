@@ -1,4 +1,5 @@
 import { rootTokenConfigured } from "./auth/root-token"
+import { LIVE_ROOM_RPC_MIN_SECRET_BYTES } from "./collab/live-room-rpc"
 import type { AppEnv } from "./env"
 
 const requiredNames = ["APP_URL", "BETTER_AUTH_SECRET", "DATABASE_URL"] as const
@@ -35,6 +36,26 @@ function readSignupPolicy(): string | undefined {
   if (!value) return undefined
   if (value !== "open" && value !== "invite") {
     throw new Error('AUTH_SIGNUP must be "open" or "invite"')
+  }
+  return value
+}
+
+/**
+ * The live-room RPC bridge secret (CIN-89). Absent stays undefined and the
+ * hub endpoint stays off. Anything below the MAC path's own minimum
+ * (`LIVE_ROOM_RPC_MIN_SECRET_BYTES`, measured on the encoded bytes the crypto
+ * path uses) fails startup naming the variable only — a startup failure never
+ * echoes a secret's value.
+ */
+function readLiveRpcSecret(): string | undefined {
+  const value = readEnv("COLLAB_LIVE_RPC_SECRET")
+  if (!value) return undefined
+  if (
+    new TextEncoder().encode(value).byteLength < LIVE_ROOM_RPC_MIN_SECRET_BYTES
+  ) {
+    throw new Error(
+      `COLLAB_LIVE_RPC_SECRET must be at least ${LIVE_ROOM_RPC_MIN_SECRET_BYTES} bytes`,
+    )
   }
   return value
 }
@@ -80,12 +101,19 @@ export function getEnv(): AppEnv {
     CLOUDFLARE_ACCOUNT_ID: readEnv("CLOUDFLARE_ACCOUNT_ID"),
     CLOUDFLARE_EMAIL_API_TOKEN: readEnv("CLOUDFLARE_EMAIL_API_TOKEN"),
     COLLAB_ENABLED: readEnv("COLLAB_ENABLED"),
+    COLLAB_LIVE_RPC_SECRET: readLiveRpcSecret(),
+    COLLAB_LIVE_RPC_URL: readEnv("COLLAB_LIVE_RPC_URL"),
     DATABASE_AUTH_TOKEN: readEnv("DATABASE_AUTH_TOKEN"),
     DATABASE_URL: required.DATABASE_URL,
+    GITHUB_APP_ID: readEnv("GITHUB_APP_ID"),
+    GITHUB_APP_PRIVATE_KEY: readEnv("GITHUB_APP_PRIVATE_KEY"),
+    GITHUB_APP_BINDINGS: readEnv("GITHUB_APP_BINDINGS"),
     ENV: readEnv("ENV") ?? "production",
     CINZEL_MCP_API_KEY: readEnv("CINZEL_MCP_API_KEY"),
     OPENCODE_CINZEL_API_KEY: readEnv("OPENCODE_CINZEL_API_KEY"),
     CINZEL_ROOT_TOKEN: readEnv("CINZEL_ROOT_TOKEN"),
+    TELEGRAM_BOT_TOKEN: readEnv("TELEGRAM_BOT_TOKEN"),
+    TELEGRAM_BOT_USERNAME: readEnv("TELEGRAM_BOT_USERNAME"),
     TRUSTED_ORIGINS: readEnv("TRUSTED_ORIGINS"),
     WEBHOOK_ALLOWED_HOSTS: readEnv("WEBHOOK_ALLOWED_HOSTS"),
   }

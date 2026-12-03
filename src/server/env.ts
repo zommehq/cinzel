@@ -33,10 +33,34 @@ export interface AppEnv extends BlobEnv {
   AUTH_IP_HEADERS?: string
   /** `open` lets anyone sign up; `invite` requires a pending workspace invite. */
   AUTH_SIGNUP?: string
-  /** Only the literal true enables collaborative issue descriptions. */
+  /** Only the literal true enables collaborative descriptions and documents. */
   COLLAB_ENABLED?: string
+  /**
+   * Shared hub↔app secret of the signed live-room bridge. Absent
+   * keeps the hub endpoint off (the exact RPC path stays a 404). Present
+   * and below the crypto minimum, the provider fails by name and never
+   * echoes the value. Set on the app and on the hub process, never read
+   * from a request and never logged.
+   */
+  COLLAB_LIVE_RPC_SECRET?: string
+  /**
+   * Trusted base URL for the app's signed requests to the hub. The hub
+   * process ignores it. The app reads it only from process configuration.
+   */
+  COLLAB_LIVE_RPC_URL?: string
   DATABASE_URL?: string
   DATABASE_AUTH_TOKEN?: string
+  /**
+   * GitHub App integration (CIN-139): the three settings are optional
+   * together. Without a valid trio (`parseGithubAppConfig`), the issue card
+   * reads the feature off and the server functions make no network call. The
+   * private key is PKCS#8 PEM text and the bindings are the JSON pairing
+   * workspace → installation → repositories; neither value ever leaves the
+   * server and neither appears in a response or an error.
+   */
+  GITHUB_APP_ID?: string
+  GITHUB_APP_PRIVATE_KEY?: string
+  GITHUB_APP_BINDINGS?: string
   CINZEL_MCP_API_KEY?: string
   /** Fallback key (OpenCode Zen) until the gateway switch is proven. */
   OPENCODE_CINZEL_API_KEY?: string
@@ -45,6 +69,14 @@ export interface AppEnv extends BlobEnv {
    * turns `POST /auth/root-token/sign-in` into a 404.
    */
   CINZEL_ROOT_TOKEN?: string
+  /**
+   * Telegram bot (CIN-76): one bot per instance, both settings optional.
+   * Without both, or with a username the deep link cannot carry, the
+   * settings section reads unavailable and starting a link is refused.
+   * The token never leaves the server.
+   */
+  TELEGRAM_BOT_USERNAME?: string
+  TELEGRAM_BOT_TOKEN?: string
   /**
    * Hosts a local webhook endpoint may target, `ENV=local` only (DJA-612):
    * a comma list of `host` (any port) or `host:port`, compared lowercase,

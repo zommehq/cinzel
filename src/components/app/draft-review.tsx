@@ -37,6 +37,7 @@ import {
   projectUpdateBodyMax,
   projectUpdateHealths,
 } from "@/lib/project-fields"
+import { useHydrated } from "@/lib/use-hydrated"
 import { cn } from "@/lib/utils"
 import {
   parseWeeklyProjectUpdateDraft,
@@ -104,6 +105,9 @@ export async function loadDraftArtifacts(
 interface DraftReviewProps {
   contextLabel?: string
   currentArtifacts: DraftArtifactsByTarget
+  /** Names for decided weekly drafts, keyed by draft id: the member data
+   * the run page already loaded, used only to render the decision author. */
+  decidedByNames?: Readonly<Record<string, string>>
   drafts: readonly AgentDraft[]
   onRefresh: () => Promise<void>
   onRegenerate?: () => void
@@ -256,13 +260,17 @@ function DraftCard(props: {
   appliedArtifactAvailable: boolean
   contextLabel?: string
   currentArtifact?: CurrentArtifact | null
+  /** Resolved from member data the page already loaded; absent when the
+   * deciding member is unknown, and then only the moment renders. */
+  decidedByName?: string
   draft: AgentDraft
   onRefresh: () => Promise<void>
   onRegenerate?: () => void
   run: AgentRun
   teams: readonly DraftReviewTeam[]
 }) {
-  const { t } = useI18n()
+  const { formatDateTime, t } = useI18n()
+  const hydrated = useHydrated()
   const payload = parseDraftPayload(props.draft.payload)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -285,6 +293,24 @@ function DraftCard(props: {
     props.draft.kind === WEEKLY_UPDATE_DRAFT_KIND
       ? parseWeeklyProjectUpdateDraft(props.draft.payload)
       : null
+  // A weekly draft a concurrent review already decided explains itself on
+  // the run page: the state found, the decision moment as the loaded
+  // contract carries it, and a real link to the project activity trail.
+  const weeklyDecided =
+    props.draft.kind === WEEKLY_UPDATE_DRAFT_KIND &&
+    (props.draft.status === "applied" || props.draft.status === "rejected")
+      ? props.draft.status
+      : null
+  // Any decided weekly draft points at the project whose activity tab
+  // carries the decision event: the target the draft names, else the run
+  // context. The applied card keeps its separate record link alongside.
+  const weeklyTrailProjectId = weeklyDecided
+    ? props.draft.targetType === "project" && props.draft.targetId
+      ? props.draft.targetId
+      : props.run.contextType === "project" && props.run.contextId
+        ? props.run.contextId
+        : null
+    : null
 
   const before = props.currentArtifact?.bodyMarkdown
   const after = payload.bodyMarkdown
@@ -732,6 +758,39 @@ function DraftCard(props: {
             ))}
           </section>
         ) : null}
+        {weeklyDecided ? (
+          <div className="space-y-1" data-weekly-decided={weeklyDecided}>
+            <p className="text-xs/relaxed text-muted-foreground">
+              {t(
+                weeklyDecided === "applied"
+                  ? "drafts.weekly.decided.applied"
+                  : "drafts.weekly.decided.rejected",
+              )}
+            </p>
+            {hydrated && props.draft.decidedAt ? (
+              <p className="text-muted-foreground text-xs">
+                {props.decidedByName
+                  ? t("drafts.weekly.decided.atBy", {
+                      name: props.decidedByName,
+                      when: formatDateTime(props.draft.decidedAt),
+                    })
+                  : t("drafts.weekly.decided.at", {
+                      when: formatDateTime(props.draft.decidedAt),
+                    })}
+              </p>
+            ) : null}
+            {weeklyTrailProjectId ? (
+              <Link
+                className="w-fit text-primary text-xs underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                params={{ projectId: weeklyTrailProjectId }}
+                search={{ tab: "activity" }}
+                to="/projects/$projectId"
+              >
+                {t("drafts.weekly.decided.trail")}
+              </Link>
+            ) : null}
+          </div>
+        ) : null}
         {props.draft.status === "applied" ? (
           <p className="text-xs text-muted-foreground">
             {t("drafts.applied")}{" "}
@@ -886,6 +945,7 @@ function DraftReview(props: DraftReviewProps) {
               currentArtifact={
                 draft.targetId ? props.currentArtifacts[draft.targetId] : null
               }
+              decidedByName={props.decidedByNames?.[draft.id]}
               draft={draft}
               key={draft.id}
               onRefresh={props.onRefresh}

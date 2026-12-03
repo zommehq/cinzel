@@ -26,14 +26,24 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
+import { normalizeTelegramBotUsername } from "../src/lib/telegram-bot-username"
 import { resolveBlobLocation } from "../src/server/blob/config"
+import {
+  CLIENT_SECRET_PATTERNS,
+  configuredNeedles,
+  scanForSecrets,
+} from "./check-client-secrets"
 import { buildChildEnv } from "./lib/child-env"
 import {
   assertManifestSecrets,
   assertNoSecretEnvCollision,
+  BridgeSecretName,
+  GithubBindingsSecretName,
+  GithubPrivateKeySecretName,
   manifestSecretNames,
+  TelegramSecretName,
 } from "./lib/edger-manifest"
 import { type RedactEnv, redactSecrets } from "./lib/redact"
 
@@ -58,6 +68,9 @@ const ENV_KEYS = [
   "AUTH_IP_HEADERS",
   "AUTH_SIGNUP",
   "COLLAB_ENABLED",
+  "COLLAB_LIVE_RPC_URL",
+  "TELEGRAM_BOT_USERNAME",
+  "GITHUB_APP_ID",
   "OPENCODE_CINZEL_API_KEY",
   "AI_API_KEY",
   "AI_GATEWAY_API_KEY",
@@ -91,6 +104,9 @@ const OPTIONAL_ENV = [
   "AUTH_IP_HEADERS",
   "AUTH_SIGNUP",
   "COLLAB_ENABLED",
+  "COLLAB_LIVE_RPC_URL",
+  "TELEGRAM_BOT_USERNAME",
+  "GITHUB_APP_ID",
   "AI_BASE_URL",
   "AI_CHAT_BASE_URL",
   "AI_CHAT_MODELS",
@@ -211,6 +227,162 @@ export function assertSemver(version: string): string {
   return version
 }
 
+const IPV6_HOST = /^\[[0-9a-f:.]+\]$/
+const IPV4_HOST = /^\d{1,3}(\.\d{1,3}){3}$/
+const DNS_LABEL = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+const DNS_HOST = new RegExp(`^${DNS_LABEL}(\\.${DNS_LABEL})*\\.?$`)
+
+/**
+ * One host literal after WHATWG parsing: a bracketed IPv6, a dotted IPv4 or a
+ * DNS name. WHATWG keeps `,` and `*` in the host (Bun decodes even `%2C`), so
+ * the allowlist is what refuses wildcards and punctuation: the EdgeR
+ * serialization of the manifest into a Deno list must never split one grant or
+ * read an additional one out of it.
+ */
+function exactHost(hostname: string): boolean {
+  if (hostname.length === 0 || hostname.length > 253) return false
+  if (IPV6_HOST.test(hostname)) return true
+  if (IPV4_HOST.test(hostname))
+    return hostname.split(".").every((octet) => Number(octet) <= 255)
+  return DNS_HOST.test(hostname)
+}
+
+/**
+ * CIN-89: the operator-configured hub origin. The validation mirrors the
+ * client's `fixedEndpoint` contract (`src/server/collab/live-room-client.ts`):
+ * an http(s) origin with no credentials, no path outside the root, no query
+ * and no fragment, and one exact host literal (`exactHost`). Returns the
+ * canonical origin for `env:` and the exact host:port destination (default
+ * port included) for `allowNet:`. The error names the option, never the value.
+ */
+function hubBridge(value: string): { destination: string; origin: string } {
+  const message =
+    "COLLAB_LIVE_RPC_URL must be an http(s) origin without credentials, path, query or fragment"
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    throw new Error(message)
+  }
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    (url.pathname !== "" && url.pathname !== "/") ||
+    !exactHost(url.hostname)
+  ) {
+    throw new Error(message)
+  }
+  const port = url.port || (url.protocol === "https:" ? "443" : "80")
+  return {
+    destination: `${url.hostname}:${port}`,
+    origin: url.origin,
+  }
+}
+
+/**
+ * CIN-76: the operator-configured public bot username. The rule lives in
+ * `src/lib/telegram-bot-username.ts`, shared with the settings section and
+ * the runtime scheduler: one ASCII segment of letters, digits and
+ * underscores, 5–32 characters, starting with a letter — the shape Telegram
+ * itself issues, so `@`, URLs, slashes, inner spaces and any YAML structure
+ * are refused. Surrounding blanks are tolerated and dropped, whatever
+ * spelling the fill reaches. The error names the option, never the value.
+ */
+function botUsername(value: string): string {
+  const name = normalizeTelegramBotUsername(value)
+  if (name === null) {
+    throw new Error(
+      "TELEGRAM_BOT_USERNAME must be 5 to 32 ASCII letters, digits or underscores, starting with a letter",
+    )
+  }
+  return name
+}
+
+/**
+ * CIN-139: the operator-configured public App id — the only configuration
+ * signal for the GitHub integration. The rule mirrors the runtime parser's
+ * `normalizeDecimalId` (`src/server/github/config.ts`) boundary for the
+ * string form: a positive safe-integer decimal without leading zeros, which
+ * is already its canonical form. Surrounding blanks are tolerated and
+ * dropped, whatever spelling the fill reaches. The private key and the
+ * bindings are vault material and never read here: their raw presence in the
+ * environment configures nothing. The error names the option, never the
+ * value.
+ */
+const GITHUB_APP_ID = /^[1-9][0-9]{0,15}$/
+function githubAppId(value: string): string {
+  const id = value.trim()
+  if (!GITHUB_APP_ID.test(id) || !Number.isSafeInteger(Number(id))) {
+    throw new Error(
+      "GITHUB_APP_ID must be a positive decimal App id without leading zeros",
+    )
+  }
+  return id
+}
+
+/** The one `allowNet:` item spelling that grants `destination`, or null. */
+function manifestGrantDestination(
+  template: string,
+  destination: string,
+): string {
+  const lines = template.replaceAll("\r\n", "\n").split("\n")
+  const headers = lines.flatMap((line, index) =>
+    /^allowNet:/.test(line) ? [index] : [],
+  )
+  const header = headers[0]
+  if (
+    headers.length !== 1 ||
+    header === undefined ||
+    !/^allowNet:\s*(?:#.*)?$/.test(lines[header] ?? "")
+  ) {
+    throw new Error("manifest template is missing allowNet")
+  }
+  // A self-hosted template may indent its items differently: join the list
+  // at the indentation of its own items, never at a fixed two spaces.
+  let indent = ""
+  for (let index = header + 1; index < lines.length; index++) {
+    const line = lines[index] ?? ""
+    if (/^\S/.test(line) && !line.startsWith("#")) break
+    const item = /^\s+-\s+(.+?)\s*$/.exec(line)?.[1]
+    if (!item) continue
+    if (indent === "") indent = /^[ \t]+/.exec(line)?.[0] ?? "  "
+    const scalar = item
+      .replace(/\s+#.*$/, "")
+      .trim()
+      .toLowerCase()
+    if ([destination, `"${destination}"`, `'${destination}'`].includes(scalar))
+      return template
+  }
+  lines.splice(header + 1, 0, `${indent || "  "}- ${yamlQuote(destination)}`)
+  return lines.join("\n")
+}
+
+/** Appends `name` to the `secrets:` block unless the block already lists it. */
+function manifestGrantSecret(template: string, name: string): string {
+  const lines = template.split("\n")
+  // Same header shape the parser accepts: block list, trailing blanks allowed.
+  const header = lines.findIndex((line) => /^secrets:[ \t]*$/.test(line))
+  if (header === -1) throw new Error("manifest template is missing secrets")
+  let last = header
+  // Same rule as the grant insertion: the new declaration joins the block
+  // at the indentation of its existing items.
+  let indent = "  "
+  for (let index = header + 1; index < lines.length; index++) {
+    const line = lines[index] ?? ""
+    if (/^[^ \t]/.test(line) && !line.startsWith("#")) break
+    const declared = /^([ \t]+)-[ \t]+([A-Z_][A-Z0-9_]*)[ \t]*$/u.exec(line)
+    if (!declared?.[2]) continue
+    if (declared[2] === name) return template
+    indent = declared[1] ?? indent
+    last = index
+  }
+  lines.splice(last + 1, 0, `${indent}- ${name}`)
+  return lines.join("\n")
+}
+
 export function collectInstallEnv(env: RedactEnv): Map<EnvKey, string> {
   // Only the public location: the two credentials are vault names and never
   // reach the installer (`secrets:` in the template).
@@ -230,6 +402,29 @@ export function collectInstallEnv(env: RedactEnv): Map<EnvKey, string> {
   const signup = values.get("AUTH_SIGNUP")
   if (signup !== undefined && signup !== "open" && signup !== "invite") {
     throw new Error('AUTH_SIGNUP must be "open" or "invite"')
+  }
+  // CIN-89: the hub origin only makes sense with the flag on, and reaches
+  // the package as the canonical origin; the vault keeps the secret value.
+  const liveRpcUrl = values.get("COLLAB_LIVE_RPC_URL")
+  if (liveRpcUrl !== undefined) {
+    if (values.get("COLLAB_ENABLED") !== "true") {
+      throw new Error("COLLAB_LIVE_RPC_URL requires COLLAB_ENABLED=true")
+    }
+    values.set("COLLAB_LIVE_RPC_URL", hubBridge(liveRpcUrl).origin)
+  }
+  // CIN-76: the public bot username only; the token is a vault name and never
+  // reaches the installer, so its raw presence in the environment configures
+  // nothing here.
+  const botName = values.get("TELEGRAM_BOT_USERNAME")
+  if (botName !== undefined) {
+    values.set("TELEGRAM_BOT_USERNAME", botUsername(botName))
+  }
+  // CIN-139: the public App id only; the private key and the bindings are
+  // vault names and never reach the installer, so their raw presence in the
+  // environment configures nothing here.
+  const appId = values.get("GITHUB_APP_ID")
+  if (appId !== undefined) {
+    values.set("GITHUB_APP_ID", githubAppId(appId))
   }
   if (values.get("ENV") === "production") {
     const databaseUrl = values.get("DATABASE_URL") ?? ""
@@ -385,8 +580,40 @@ export function fillManifest(
   for (const key of REQUIRED_ENV) {
     if (!envValues.has(key)) throw new Error(`${key} is required`)
   }
+  // CIN-89: a hub origin was validated in `collectInstallEnv`, but the map
+  // may come from a direct caller, so the fill re-checks it and refuses an
+  // origin offered without the flag on.
+  const liveRpcUrl = envValues.get("COLLAB_LIVE_RPC_URL")
+  let bridge: { destination: string; origin: string } | undefined
+  if (liveRpcUrl !== undefined && liveRpcUrl !== "") {
+    if (envValues.get("COLLAB_ENABLED") !== "true") {
+      throw new Error("COLLAB_LIVE_RPC_URL requires COLLAB_ENABLED=true")
+    }
+    bridge = hubBridge(liveRpcUrl)
+  }
+  // CIN-76: the map may come from a direct caller, so the fill re-validates
+  // the bot username and refuses any other shape. The token value is never
+  // read here: the vault holds it, the manifest only carries the name.
+  const botNameValue = envValues.get("TELEGRAM_BOT_USERNAME")
+  let bot: string | undefined
+  if (botNameValue !== undefined && botNameValue !== "") {
+    bot = botUsername(botNameValue)
+  }
+  // CIN-139: the map may come from a direct caller, so the fill re-validates
+  // the App id and refuses any other shape: an invalid string never reaches
+  // the manifest, so it grants nothing. The vault values are never read here.
+  const appIdValue = envValues.get("GITHUB_APP_ID")
+  let github: string | undefined
+  if (appIdValue !== undefined && appIdValue !== "") {
+    github = githubAppId(appIdValue)
+  }
   assertNoSecretEnvCollision(template)
-  assertManifestSecrets(template)
+  assertManifestSecrets(
+    template,
+    bridge ? "allowed" : "forbidden",
+    bot ? "allowed" : "forbidden",
+    github ? "allowed" : "forbidden",
+  )
   const secretNames = new Set(manifestSecretNames(template))
   const lines = template.replaceAll("\r\n", "\n").split("\n")
   const out: string[] = []
@@ -420,7 +647,16 @@ export function fillManifest(
       out.push("env:")
       for (const key of ENV_KEYS) {
         if (secretNames.has(key)) continue
-        const value = envValues.get(key)
+        // The hub origin, the bot name and the App id are emitted
+        // canonical, whatever spelling the map holds.
+        const value =
+          key === "COLLAB_LIVE_RPC_URL"
+            ? bridge?.origin
+            : key === "TELEGRAM_BOT_USERNAME"
+              ? bot
+              : key === "GITHUB_APP_ID"
+                ? github
+                : envValues.get(key)
         if (!value) continue
         out.push(`  ${key}: ${yamlQuote(value)}`)
       }
@@ -434,9 +670,34 @@ export function fillManifest(
   if (!versionWritten) throw new Error("manifest template is missing version")
   if (!hostsMarkerSeen) throw new Error("manifest template is missing hosts")
   if (!envWritten) throw new Error("manifest template is missing env")
-  const filled = `${out.join("\n").replace(/\n+$/, "")}\n`
+  let filled = `${out.join("\n").replace(/\n+$/, "")}\n`
+  if (bridge) {
+    // One exact host:port grant and the vault name, neither duplicated. The
+    // value itself never enters the manifest: the EdgeR vault supplies it.
+    filled = manifestGrantDestination(filled, bridge.destination)
+    filled = manifestGrantSecret(filled, BridgeSecretName)
+  }
+  if (bot) {
+    // CIN-76: same mechanism — one exact grant for the Telegram API and the
+    // vault name once. The token value never comes from the installer.
+    filled = manifestGrantDestination(filled, "api.telegram.org:443")
+    filled = manifestGrantSecret(filled, TelegramSecretName)
+  }
+  if (github) {
+    // CIN-139: same mechanism — one exact grant for the GitHub API (the one
+    // public destination, never a host from provider input or return) and
+    // the two vault names once each. Neither value comes from the installer.
+    filled = manifestGrantDestination(filled, "api.github.com:443")
+    filled = manifestGrantSecret(filled, GithubPrivateKeySecretName)
+    filled = manifestGrantSecret(filled, GithubBindingsSecretName)
+  }
   assertNoSecretEnvCollision(filled)
-  assertManifestSecrets(filled)
+  assertManifestSecrets(
+    filled,
+    bridge ? "required" : "forbidden",
+    bot ? "required" : "forbidden",
+    github ? "required" : "forbidden",
+  )
   return filled
 }
 
@@ -520,16 +781,38 @@ export function createInstallPackage(options: PackageOptions): InstallPackage {
   }
 }
 
+/**
+ * The `build:edger` entry, spawned as the script itself under the `bun`
+ * that PATH resolves (the same binary the operator's `bun run
+ * edger:install` used; the test workers of this repo are Node, so
+ * `process.execPath` would not name a runtime that can load the script).
+ * Bun auto-loads `.env` from the working directory for every script it
+ * runs, and `--no-env-file` keeps that reload from pulling vault-shaped
+ * values back into the build process after the filtered `env` left them
+ * out. The build script guards its own subprocesses the same way.
+ * `--directory-only` makes the child deliver the output directory without
+ * a ZIP of its own: the scan below inspects the assets first, and only
+ * `createInstallPackage` compresses, so a rejected asset leaves no ZIP on
+ * disk. The flag carries no configuration value.
+ */
 function runBuild(repoRoot: string, env: RedactEnv): void {
-  const built = spawnSync(process.execPath, ["run", "build:edger"], {
-    cwd: repoRoot,
-    env: buildChildEnv(env) as NodeJS.ProcessEnv,
-    stdio: "inherit",
-  })
+  const built = spawnSync(
+    "bun",
+    [
+      "--no-env-file",
+      join(repoRoot, "scripts/build-edger.ts"),
+      "--directory-only",
+    ],
+    {
+      cwd: repoRoot,
+      env: buildChildEnv(env) as NodeJS.ProcessEnv,
+      stdio: "inherit",
+    },
+  )
   if (built.error) {
-    throw new Error(`bun run build:edger failed: ${built.error.message}`)
+    throw new Error(`build:edger failed: ${built.error.message}`)
   }
-  if (built.status !== 0) throw new Error("bun run build:edger failed")
+  if (built.status !== 0) throw new Error("build:edger failed")
 }
 
 function readJsonString(body: string, key: string): string | undefined {
@@ -660,6 +943,30 @@ export async function installEdger(options: InstallRunOptions): Promise<void> {
   if (options.build) runBuild(options.repoRoot ?? root, options.env)
   if (!existsSync(join(options.artifactDir, "manifest.yaml"))) {
     throw new Error("missing dist/edger/manifest.yaml. Run without --no-build.")
+  }
+  // The client scan runs in this process, on the values this process' own
+  // config loader resolved and the caller handed in `options.env` (under
+  // `bun run edger:install` that is Bun's dotenv loader, so quotes,
+  // comments and expansion are already applied; a partial dotenv re-parse
+  // would drift from it). The build child runs on the allowlisted
+  // environment and sees no configured values, so this scan — before the
+  // package is zipped or sent — is what keeps a configured value out of
+  // the uploaded artifact. Matches are reported by file path only.
+  const clientDir = join(options.artifactDir, "client")
+  if (existsSync(clientDir)) {
+    const leaked = scanForSecrets(
+      clientDir,
+      configuredNeedles(options.env),
+      CLIENT_SECRET_PATTERNS,
+    )
+    if (leaked.length > 0) {
+      const from = options.repoRoot ?? root
+      throw new Error(
+        `Client bundle contains a configured secret: ${leaked
+          .map((path) => relative(from, path))
+          .join(", ")}`,
+      )
+    }
   }
 
   let pkg: InstallPackage | undefined

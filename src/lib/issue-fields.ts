@@ -161,6 +161,8 @@ const activityKeys: Record<string, MessageKey> = {
   "issue.description_changed": "activity.descriptionChanged",
   "issue.due_date_changed": "activity.dueDateChanged",
   "issue.estimate_changed": "activity.estimateChanged",
+  "issue.github_pr_linked": "activity.githubPrLinked",
+  "issue.github_pr_unlinked": "activity.githubPrUnlinked",
   "issue.labels_changed": "activity.labelsChanged",
   "issue.milestone_changed": "activity.milestoneChanged",
   "milestone.completed": "activity.milestoneCompleted",

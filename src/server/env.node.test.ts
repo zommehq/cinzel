@@ -13,6 +13,8 @@ const keys = [
   "AUTH_EMAIL_FROM",
   "AUTH_SIGNUP",
   "AUTH_IP_HEADERS",
+  "COLLAB_LIVE_RPC_SECRET",
+  "COLLAB_LIVE_RPC_URL",
   "PLANNER_MCP_API_KEY",
   "CINZEL_MCP_API_KEY",
   "ROOT_TOKEN",
@@ -27,6 +29,11 @@ const keys = [
   "AI_MODEL",
   "AI_TRANSCRIPTION_MODEL",
   "AI_PROVIDER",
+  "TELEGRAM_BOT_USERNAME",
+  "TELEGRAM_BOT_TOKEN",
+  "GITHUB_APP_ID",
+  "GITHUB_APP_PRIVATE_KEY",
+  "GITHUB_APP_BINDINGS",
   "NODE_ENV",
   "VITEST",
   "VITEST_POOL_ID",
@@ -103,17 +110,70 @@ describe("env.node", () => {
       BETTER_AUTH_SECRET: "secret-value",
       CLOUDFLARE_ACCOUNT_ID: undefined,
       CLOUDFLARE_EMAIL_API_TOKEN: undefined,
+      COLLAB_LIVE_RPC_SECRET: undefined,
+      COLLAB_LIVE_RPC_URL: undefined,
       DATABASE_AUTH_TOKEN: "token-value",
       DATABASE_URL: "libsql://db.example",
+      GITHUB_APP_BINDINGS: undefined,
+      GITHUB_APP_ID: undefined,
+      GITHUB_APP_PRIVATE_KEY: undefined,
       ENV: "production",
       CINZEL_MCP_API_KEY: "cinzel-mcp-key",
       OPENCODE_CINZEL_API_KEY: "cinzel-ai-key",
       CINZEL_ROOT_TOKEN: undefined,
+      TELEGRAM_BOT_TOKEN: undefined,
+      TELEGRAM_BOT_USERNAME: undefined,
       TRUSTED_ORIGINS: "https://cinzel.example",
     })
 
     process.env.ENV = "local"
     expect(getEnv().ENV).toBe("local")
+  })
+
+  test("reads the Telegram bot settings trimmed and undefined when blank", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+
+    process.env.TELEGRAM_BOT_USERNAME = " cinzel_demo_bot "
+    process.env.TELEGRAM_BOT_TOKEN = " 123456:token-value "
+    expect(getEnv()).toMatchObject({
+      TELEGRAM_BOT_TOKEN: "123456:token-value",
+      TELEGRAM_BOT_USERNAME: "cinzel_demo_bot",
+    })
+
+    process.env.TELEGRAM_BOT_USERNAME = "   "
+    expect(getEnv()).toMatchObject({
+      TELEGRAM_BOT_TOKEN: "123456:token-value",
+      TELEGRAM_BOT_USERNAME: undefined,
+    })
+  })
+
+  test("reads the GitHub App settings trimmed and undefined when blank", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+
+    process.env.GITHUB_APP_ID = " 777 "
+    process.env.GITHUB_APP_PRIVATE_KEY =
+      " -----BEGIN PRIVATE KEY----------END PRIVATE KEY----- "
+    process.env.GITHUB_APP_BINDINGS = ' [{"workspaceId":"x"}] '
+    expect(getEnv()).toMatchObject({
+      GITHUB_APP_BINDINGS: '[{"workspaceId":"x"}]',
+      GITHUB_APP_ID: "777",
+      GITHUB_APP_PRIVATE_KEY:
+        "-----BEGIN PRIVATE KEY----------END PRIVATE KEY-----",
+    })
+
+    // Blank is absent: the optional trio never reaches the parser as "".
+    process.env.GITHUB_APP_ID = "   "
+    process.env.GITHUB_APP_PRIVATE_KEY = ""
+    expect(getEnv()).toMatchObject({
+      GITHUB_APP_ID: undefined,
+      GITHUB_APP_PRIVATE_KEY: undefined,
+    })
   })
 
   test("passes AUTH_SIGNUP through and refuses unknown values", () => {
@@ -151,6 +211,45 @@ describe("env.node", () => {
 
     process.env.CINZEL_ROOT_TOKEN = "short"
     expect(getEnv().CINZEL_ROOT_TOKEN).toBe("short")
+  })
+
+  test("leaves the live-room bridge unset without its variables", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+
+    const env = getEnv()
+    expect(env.COLLAB_LIVE_RPC_SECRET).toBeUndefined()
+    expect(env.COLLAB_LIVE_RPC_URL).toBeUndefined()
+  })
+
+  test("passes the live-room secret and hub URL through after trimming", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+    process.env.COLLAB_LIVE_RPC_SECRET = `  ${"s".repeat(32)}  `
+    process.env.COLLAB_LIVE_RPC_URL = " http://127.0.0.1:3001 "
+
+    expect(getEnv().COLLAB_LIVE_RPC_SECRET).toBe("s".repeat(32))
+    expect(getEnv().COLLAB_LIVE_RPC_URL).toBe("http://127.0.0.1:3001")
+  })
+
+  test("refuses a short live-room secret by name and does not echo it", () => {
+    clearEnv()
+    process.env.APP_URL = "https://cinzel.example"
+    process.env.BETTER_AUTH_SECRET = "secret-value"
+    process.env.DATABASE_URL = "libsql://db.example"
+    process.env.COLLAB_LIVE_RPC_SECRET = "too-short-bridge-secret"
+
+    expect(() => getEnv()).toThrow("COLLAB_LIVE_RPC_SECRET")
+    try {
+      getEnv()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      expect(message).not.toContain("too-short-bridge-secret")
+    }
   })
 
   test("does not warn in local or test runtimes", () => {

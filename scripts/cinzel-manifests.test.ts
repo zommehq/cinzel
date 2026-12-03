@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { expect, test } from "vitest"
+import { parse as parseYaml } from "yaml"
 import { ApprovedSecretNames } from "./lib/edger-manifest"
 
 function read(path: string): string {
@@ -183,6 +184,70 @@ test("the pending-decision scan runs hourly on the internal route", () => {
   expect(worker).toContain(
     '  - schedule: "@every 1h"\n    path: /_internal/pending-decisions/scan\n    method: POST',
   )
+})
+
+// CIN-76 (F4): the tuple itself, not just "a telegram entry exists". The Node
+// timer pins 15 s in `telegram-cron.test.ts`; the tick's queue budget assumes
+// the 15 s cadence and the 30 s route ceiling, so a schedule, method or route
+// edited on only one side must fail here (mutation captured: retiming this
+// stanza to 20 s alone left every manifest test green before the pin).
+test("the Telegram tick runs every 15 s as a POST on the internal route", () => {
+  const worker = read("edger/manifest.yaml")
+  expect(worker).toContain(
+    '  - schedule: "@every 15s"\n    path: /_internal/telegram/tick\n    method: POST',
+  )
+})
+
+// CIN-139 (mutation captured before the stanza existed: with no GitHub entry
+// in the template this assertion was red, and removing or re-routing the
+// stanza later fails it the same way). The tuple itself, like the Telegram
+// pin above: the refresh cadence is the same 15 s the Node scheduler pins in
+// `src/server/github-pr-cron.test.ts`, so the schedule, the method or the
+// route edited on one side alone must fail here. The cron route stays one
+// entry per path: every window calls the same tick. Declaring the cron
+// grants no egress — the vault pair and api.github.com:443 follow the
+// public App id in `edger:install`, and the unconfigured handler answers
+// `off` without opening the database or the network (the wrapper's own
+// suite proves that part).
+test("the GitHub PR tick runs every 15 s as a POST on the internal route", () => {
+  const worker = read("edger/manifest.yaml")
+  expect(worker).toContain(
+    '  - schedule: "@every 15s"\n    path: /_internal/github-pr/tick\n    method: POST',
+  )
+  // F3 (review cin139runtime-rev): parse the template, take every cron
+  // entry on the GitHub path and compare the whole list with the single
+  // expected tuple. Counting only the exact-tuple spelling let a second
+  // entry on the same path survive with another method or cadence; the
+  // parsed selection fails on any duplicate, whatever it says.
+  const cron = (parseYaml(worker) as { cron: unknown }).cron
+  expect(Array.isArray(cron)).toBe(true)
+  const github = (cron as Array<Record<string, unknown>>).filter(
+    (entry) => entry.path === "/_internal/github-pr/tick",
+  )
+  expect(github).toEqual([
+    {
+      schedule: "@every 15s",
+      path: "/_internal/github-pr/tick",
+      method: "POST",
+    },
+  ])
+})
+
+// CIN-139: the canonical template ships GitHub off. The public App id is the
+// only configuration signal and reaches `env:` through the installer; the
+// private key and the bindings join `secrets:` only when the id is set, and
+// the api.github.com grant follows the same condition. The tick stanza is
+// declared (it answers `off` unconfigured), so the rule is checked on the
+// declaration lines, not on prose: a template edit that pre-declares any of
+// them ships the egress or the vault material even on installs without a
+// GitHub App.
+test("the worker manifest ships GitHub off: no id, no vault name, no grant", () => {
+  const worker = read("edger/manifest.yaml")
+  // `env:` keys, `secrets:` entries and `allowNet:` items only — comments
+  // may name the settings (the tick stanza does).
+  expect(worker).not.toMatch(/^ {2}GITHUB_APP_[A-Z_]+:/m)
+  expect(worker).not.toMatch(/^ {2}- GITHUB_APP_[A-Z_]+[ \t]*$/m)
+  expect(worker).not.toMatch(/^ {2}- ["']?api\.github\.com:443/m)
 })
 
 // Mutation captured: the versioned allowNet carries the maintainers' own database

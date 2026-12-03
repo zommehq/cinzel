@@ -19,6 +19,7 @@ import {
   intakeClarification,
   intakePromotion,
   issue,
+  issueGithubPr,
   issueKeyAlias,
   issueLabel,
   issueRelation,
@@ -2105,7 +2106,7 @@ async function runMoveBatch(
   )
   // One fan-out for the whole batch, in the destination, instead of one
   // per event: the same audience and the `issue_updates` preference, with
-  // three statements instead of three per event. The predicate names this
+  // four statements instead of four per event. The predicate names this
   // attempt's own event ids, which only exist when the claim held, and it
   // also carries `claim.claimed`, so a lost claim leaves every statement
   // of the batch writing nothing. The team's departure and arrival events
@@ -2131,6 +2132,18 @@ async function runMoveBatch(
   push(teamUpdate)
   const teamUpdateIndex = statements.length - 1
   push(teamIssueUpdate)
+  // The source GitHub installation does not authorize links in the destination.
+  push(
+    db
+      .delete(issueGithubPr)
+      .where(
+        and(
+          eq(issueGithubPr.workspaceId, src),
+          sql`${issueGithubPr.issueId} in (${movingIssues})`,
+          claim.claimed,
+        ),
+      ),
+  )
   if (sequenceBump) push(sequenceBump)
   for (const statement of renumberedUpdates) push(statement)
   for (const statement of renumberedAliases) push(statement)

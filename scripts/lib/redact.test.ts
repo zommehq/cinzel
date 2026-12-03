@@ -83,3 +83,28 @@ test("redacts the Vercel Gateway credential from release diagnostics", () => {
     redactSecrets(`upstream echoed ${key}`, { AI_GATEWAY_API_KEY: key }),
   ).toBe("upstream echoed [redacted]")
 })
+
+// CIN-139 (mutation captured: leaving the App material out of secretEnvNames
+// would print the vault value when a runtime error echoes it): the vault
+// supplies both names to the worker; if the operator's own environment
+// carries the value, installer output must still mask it — the private key
+// with its line breaks and the bindings with the private repo names.
+test("redacts the GitHub App private key with its line breaks", () => {
+  const key =
+    "-----BEGIN PRIVATE KEY-----\nZm9yZ2VkLXN5bnRoZXRpYy1rZXk=\n-----END PRIVATE KEY-----"
+  expect(
+    redactSecrets(`jwt import failed: ${key}`, {
+      GITHUB_APP_PRIVATE_KEY: key,
+    }),
+  ).toBe("jwt import failed: [redacted]")
+})
+
+test("redacts the GitHub App bindings value", () => {
+  const bindings =
+    '[{"workspaceId":"0f5f6c9e-2c9b-4d4e-9b7a-1f0e2d3c4b5a","installationId":"42","repositories":[{"id":"84","fullName":"zommehq/private-repo-fixture"}]}]'
+  expect(
+    redactSecrets(`bindings rejected: ${bindings}`, {
+      GITHUB_APP_BINDINGS: bindings,
+    }),
+  ).toBe("bindings rejected: [redacted]")
+})

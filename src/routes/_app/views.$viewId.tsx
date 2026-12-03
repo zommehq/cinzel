@@ -108,8 +108,6 @@ import { cn } from "@/lib/utils"
 import {
   assignIssueFn,
   deleteViewFn,
-  getViewFn,
-  listIssuesFn,
   listLabelsFn,
   listMembersFn,
   listProjectsFn,
@@ -118,6 +116,7 @@ import {
   updateIssueStatusFn,
   updateViewFn,
 } from "@/server/fns"
+import { getViewPageFn } from "@/server/view-page-fns"
 import SlidersHorizontalIcon from "~icons/tabler/adjustments-horizontal"
 import ChevronRightIcon from "~icons/tabler/chevron-right"
 import LayoutGridIcon from "~icons/tabler/layout-grid"
@@ -170,21 +169,24 @@ function effectiveQuery(
 export const Route = createFileRoute("/_app/views/$viewId")({
   component: ViewPage,
   errorComponent: ViewError,
+  // Reopening a view must re-read PR checks and decisions resolved elsewhere.
+  staleTime: 0,
   loader: async ({ deps, params }) => {
-    const view = await getViewFn({ data: { viewId: params.viewId } })
-    const [issues, labels, members, projects] = await Promise.all([
-      listIssuesFn({ data: effectiveQuery(deps.search, view.query) }),
+    const override = hasOverride(deps.search)
+      ? parseIssueQuery(deps.search)
+      : undefined
+    const [page, labels, members, projects] = await Promise.all([
+      getViewPageFn({ data: { override, viewId: params.viewId } }),
       listLabelsFn(),
       listMembersFn(),
       listProjectsFn({ data: { includeArchived: true } }),
     ])
     return {
-      issues,
+      ...page,
       labels,
       members,
       filterProjects: projects,
       projects: projects.filter((row) => row.archivedAt === null),
-      view,
     }
   },
   // The settings modal's keys are not the page's: opening it must not
@@ -196,7 +198,10 @@ export const Route = createFileRoute("/_app/views/$viewId")({
     serializeIssueQuery(parseIssueQuery(search)),
 })
 
-type LoadedIssue = Awaited<ReturnType<typeof listIssuesFn>>[number]
+type LoadedView = Awaited<ReturnType<typeof getViewPageFn>>
+type LoadedIssue = LoadedView["issues"][number]
+
+const emptyRelease = { decisions: [], github: null } as const
 
 interface IssueGroup {
   composerDefaults: IssueComposerDefaults
@@ -699,6 +704,7 @@ function ViewPage() {
           onSettled={() => router.invalidate({ sync: true })}
           options={filterOptions}
           query={query}
+          release={data.release}
           rowModel={toIssueRow}
           title={view.name}
         />
@@ -735,6 +741,7 @@ function ViewList({
   onSettled,
   options,
   query,
+  release,
   rowModel,
   title,
 }: {
@@ -742,6 +749,7 @@ function ViewList({
   issues: LoadedIssue[]
   options: IssueFilterOptions
   query: IssueQuery
+  release: LoadedView["release"]
   rowModel: (row: LoadedIssue) => IssueRowModel
   title: string
   onSettled: () => Promise<void>
@@ -1023,6 +1031,11 @@ function ViewList({
                         })
                         await onSettled()
                       }}
+                      release={
+                        release === null
+                          ? undefined
+                          : (release[issue.id] ?? emptyRelease)
+                      }
                       selectable
                       selected={selection.isSelected(issue.id)}
                     />

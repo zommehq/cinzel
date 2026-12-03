@@ -1,5 +1,21 @@
-import { expect, type Page, test } from "@playwright/test"
+import { type BrowserContext, expect, type Page, test } from "@playwright/test"
 import { checkAndConfirm } from "./helpers/controls"
+import {
+  FIXED_INSTALLATION_ID,
+  FIXED_REPOSITORY_ID,
+  issueIdByTitle,
+  makeProjectOverdue,
+  openFixtureDb,
+  projectIdByName,
+  SYNTHETIC_HEAD_SHA,
+  seedFixtureWorkspace,
+  seedPendingDraft,
+  seedPrProjection,
+  UNAVAILABLE_PR_ID,
+  UNBOUND_REPOSITORY_ID,
+  userIdByEmail,
+} from "./helpers/release-view-fixture"
+import { workspaceMenuItem } from "./helpers/user-menu"
 
 const password = "Cinzel#2026!"
 
@@ -685,4 +701,645 @@ test("a view salva com label não avisa leitura solta", async ({ page }) => {
     row(page, "PLA-1").locator("[data-slot=issue-label]"),
   ).toBeVisible()
   await expect.poll(() => diagnostics.join("\n")).toBe("")
+})
+
+// ─── CIN-141: aceite da visão de release ─────────────────────────────────────
+//
+// The release view is a saved issue view over the milestones of two delivery
+// projects. The proof drives the whole path through the UI over a fixture
+// workspace with a fixed id (the launcher's synthetic `GITHUB_APP_BINDINGS`
+// name it), seeds the PR projections and the pending drafts into the runner's
+// own SQLite, and reads everything back through the product server — no mock
+// of a listing, a grant or a projection. Contract fixed with the UI slice: the
+// row stays `[data-slot="issue-row"]`, the PR summary is
+// `[data-testid="release-pr"][data-state]` over `none|fresh|stale|unavailable`
+// (a red on the base is the summary's absence), and every decision — one or
+// many — opens a popover behind `release-decisions` whose links carry the run
+// and project destinations. External GitHub navigation is guarded at the
+// browser context, so even a popup's first request is recorded, not fetched.
+//
+// One spec serves both rounds. The common CI round runs with no GitHub
+// integration: every linked row reads `unavailable` (the server finds the
+// integration unconfigured) and the unlinked row reads `none`; no CI secret or
+// .env file is needed. Exporting `CINZEL_E2E_RELEASE_VIEW_GITHUB=1` together
+// with the synthetic trio (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` with a
+// PKCS#8-shape PEM, `GITHUB_APP_BINDINGS` = `FIXTURE_GITHUB_APP_BINDINGS`)
+// additionally proves `fresh`/`stale` with the checks label and the canonical
+// hrefs, and exercises the compact 390x667 layout (F2). F1 — the reopened
+// view's HTML carries neither the synthetic head SHA nor the unavailable
+// link's id — runs in both modes, before any row action could fetch details.
+
+/** Opt-in for the locally configured round; see the brief's exact command. */
+const GITHUB_CONFIGURED = process.env.CINZEL_E2E_RELEASE_VIEW_GITHUB === "1"
+
+const FIXTURE_WS_NAME = "Workspace Release"
+
+async function switchWorkspace(page: Page, name: string) {
+  await page.getByTestId("workspace-switcher").first().click()
+  await workspaceMenuItem(page, name).click()
+  await expect(page.getByTestId("workspace-switcher").first()).toContainText(
+    name,
+  )
+}
+
+/**
+ * The rehearsal patch's project/milestone/issue flow, reusable over a second
+ * milestone of an existing project (`newProject: false` skips the form).
+ */
+async function createMilestoneIssue(
+  page: Page,
+  input: {
+    issue: string
+    milestone: string
+    newProject: boolean
+    project: string
+  },
+) {
+  if (input.newProject) {
+    await gotoHydrated(page, "/projects")
+    await page.locator("#new-project-button").click()
+    await page.getByRole("textbox", { name: "Nome" }).fill(input.project)
+    await page
+      .locator("form")
+      .getByRole("button", { name: "Novo projeto" })
+      .click()
+    await expect(page).toHaveURL(/\/projects\/[0-9a-f-]+$/)
+    await gotoHydrated(page, page.url())
+    await page.getByTestId("milestone-name").fill(input.milestone)
+    await page.getByTestId("milestone-create").click()
+    await expect(
+      page.getByTestId("milestone-row").filter({ hasText: input.milestone }),
+    ).toBeVisible()
+  }
+  await createIssue(page, input.issue)
+  await page.getByTestId("picker-project").click()
+  await page.getByRole("option", { name: input.project, exact: true }).click()
+  await expect(page.getByTestId("picker-project")).toContainText(input.project)
+  await page.getByTestId("picker-milestone").click()
+  await page.getByRole("option", { name: input.milestone }).click()
+  await expect(page.getByTestId("picker-milestone")).toContainText(
+    input.milestone,
+  )
+}
+
+/** Decodes a `/_serverFn/<id>` request path into the function's name. */
+function serverFnName(url: string): string {
+  const id = new URL(url).pathname.split("/")[2] ?? ""
+  try {
+    return Buffer.from(id.replace(/-/g, "+").replace(/_/g, "/"), "base64")
+      .toString("utf8")
+      .slice(0, 96)
+  } catch {
+    return id
+  }
+}
+
+/**
+ * Blocks (and records) every real external request a PR link could reach, at
+ * the context level so a popup's first request is guarded too. Fulfilled
+ * locally: an attempted navigation answers synthetic body, never the network.
+ */
+async function guardExternalGithub(context: BrowserContext): Promise<string[]> {
+  const attempted: string[] = []
+  for (const pattern of [
+    "https://github.com/**",
+    "https://api.github.com/**",
+    "https://codeload.github.com/**",
+  ]) {
+    await context.route(pattern, (route) => {
+      attempted.push(route.request().url())
+      return route.fulfill({ status: 418, body: "cinzel-proof-blocked" })
+    })
+  }
+  return attempted
+}
+
+/** The fixture row of one issue: the existing issue row, by its title. */
+function releaseRow(page: Page, title: string) {
+  return page
+    .locator('[data-slot="issue-row"]')
+    .filter({ has: page.getByText(title, { exact: true }) })
+}
+
+/** Filters the list by exactly these milestones and saves the view. */
+async function saveMilestoneView(
+  page: Page,
+  input: { milestones: string[]; name: string },
+): Promise<string> {
+  await page.getByTestId("issue-filters-trigger").click()
+  await page.getByRole("menuitem", { name: "Milestone", exact: true }).click()
+  for (const milestone of input.milestones) {
+    await checkAndConfirm(
+      page.getByRole("menuitemcheckbox", { name: new RegExp(milestone) }),
+    )
+  }
+  await page.keyboard.press("Escape")
+  return saveView(page, { name: input.name, visibility: "Workspace" })
+}
+
+test("a visão de release reúne dois milestones e lê os estados de PR autorizados", async ({
+  browser,
+  context,
+  page,
+}) => {
+  test.setTimeout(240_000)
+  const ownerEmail = uniqueEmail("release-owner")
+  const memberEmail = uniqueEmail("release-member")
+  // UI-created records carry a per-run suffix so a runner re-run over the
+  // same database never collides on a name or resolves to an older row.
+  const nonce = ownerEmail.split("@")[0].slice(-6)
+  const t = (base: string) => `${base}-${nonce}`
+  const projetos = {
+    aplicativo: t("Entrega Aplicativo"),
+    plataforma: t("Entrega Plataforma"),
+  }
+  const marcos = {
+    aplicativo: t("Marco Aplicativo"),
+    plataforma: t("Marco Plataforma"),
+  }
+  const cartoes = {
+    atual: t("Cartão atual da release"),
+    atrasado: t("Cartão atrasado da release"),
+    indisponivel: t("Cartão indisponível"),
+    semVinculo: t("Cartão sem vínculo"),
+    fora: t("Cartão fora da visão de release"),
+  }
+  const rascunhos = {
+    atual: t("Rascunho do cartão de release"),
+    indisponivel: t("Rascunho do cartão indisponível"),
+    orfa: t("Rascunho sem vínculo"),
+  }
+  const viewName = t("Visão de release")
+  const personalName = t("Pessoal da release")
+  // Without the synthetic trio the integration reads unconfigured, so every
+  // linked row collapses to `unavailable`; only the trio unlocks fresh/stale.
+  const expected: [string, string][] = [
+    [cartoes.atual, GITHUB_CONFIGURED ? "fresh" : "unavailable"],
+    [cartoes.atrasado, GITHUB_CONFIGURED ? "stale" : "unavailable"],
+    [cartoes.semVinculo, "none"],
+    [cartoes.indisponivel, "unavailable"],
+  ]
+  const attempted = await guardExternalGithub(context)
+  // GET and POST both count: a server function may be called either way (the
+  // view's own `getViewPageFn` is a GET), and the release row must reach
+  // neither. The row's silence is measured on this page — while the reopened
+  // view idles and while a decisions popover opens — so no second fixture
+  // preparation races the server's writes over one database.
+  const serverCalls: string[] = []
+  page.on("request", (request) => {
+    const method = request.method()
+    if (method !== "GET" && method !== "POST") return
+    const url = new URL(request.url())
+    if (url.pathname.startsWith("/_serverFn/"))
+      serverCalls.push(`${method} ${serverFnName(request.url())}`)
+  })
+  let teamId = ""
+
+  await test.step("conta, workspace da conta e fixture no banco", async () => {
+    await activateAccount(page, "Pessoa de Release", ownerEmail)
+    await createWorkspace(page, "Workspace Pessoal")
+    const db = await openFixtureDb()
+    try {
+      const ownerId = await userIdByEmail(db, ownerEmail)
+      // One seeding pass only; the projections step reuses this team id, so
+      // the fixture never writes the same rows twice against the live server.
+      teamId = (await seedFixtureWorkspace(db, { ownerId, ownerEmail })).teamId
+    } finally {
+      db.close()
+    }
+    await gotoHydrated(page, "/issues")
+    await switchWorkspace(page, FIXTURE_WS_NAME)
+  })
+
+  await test.step("dois projetos, dois milestones, cinco cartões", async () => {
+    await createMilestoneIssue(page, {
+      issue: cartoes.atual,
+      milestone: marcos.aplicativo,
+      newProject: true,
+      project: projetos.aplicativo,
+    })
+    await createMilestoneIssue(page, {
+      issue: cartoes.atrasado,
+      milestone: marcos.aplicativo,
+      newProject: false,
+      project: projetos.aplicativo,
+    })
+    await createMilestoneIssue(page, {
+      issue: cartoes.semVinculo,
+      milestone: marcos.plataforma,
+      newProject: true,
+      project: projetos.plataforma,
+    })
+    await createMilestoneIssue(page, {
+      issue: cartoes.indisponivel,
+      milestone: marcos.plataforma,
+      newProject: false,
+      project: projetos.plataforma,
+    })
+    await createIssue(page, cartoes.fora)
+  })
+
+  const RUN_ATUAL = "c1ee15f0-0000-4000-8000-0000000000a1"
+  const DRAFT_ATUAL = "c1ee15f1-0000-4000-8000-0000000000a1"
+  const RUN_INDISP = "c1ee15f0-0000-4000-8000-0000000000a2"
+  const DRAFT_INDISP = "c1ee15f1-0000-4000-8000-0000000000a2"
+  const RUN_ORFA = "c1ee15f0-0000-4000-8000-0000000000a3"
+  const DRAFT_ORFA = "c1ee15f1-0000-4000-8000-0000000000a3"
+  let aplicativoId = ""
+
+  await test.step("projeções, pendência e rascunhos no banco", async () => {
+    const db = await openFixtureDb()
+    try {
+      const ownerId = await userIdByEmail(db, ownerEmail)
+      const clock = Date.now()
+      const atual = await issueIdByTitle(db, cartoes.atual)
+      const atrasado = await issueIdByTitle(db, cartoes.atrasado)
+      const indisponivel = await issueIdByTitle(db, cartoes.indisponivel)
+      const aplicativo = await projectIdByName(db, projetos.aplicativo)
+      aplicativoId = aplicativo
+      await seedPrProjection(db, {
+        availability: "available",
+        checkState: "succeeded",
+        failStreak: 0,
+        headSha: SYNTHETIC_HEAD_SHA,
+        id: "c1ee15f2-0000-4000-8000-0000000000a1",
+        installationId: FIXED_INSTALLATION_ID,
+        issueId: atual,
+        lastReadAt: clock,
+        prNumber: 41,
+        prState: "open",
+        prUrl: "https://github.com/cinzel-proof/app/pull/41",
+        repositoryId: FIXED_REPOSITORY_ID,
+      })
+      await seedPrProjection(db, {
+        availability: "available",
+        checkState: "pending",
+        failStreak: 0,
+        headSha: SYNTHETIC_HEAD_SHA,
+        id: "c1ee15f2-0000-4000-8000-0000000000a2",
+        installationId: FIXED_INSTALLATION_ID,
+        issueId: atrasado,
+        lastReadAt: clock - 600_000,
+        prNumber: 42,
+        prState: "open",
+        prUrl: "https://github.com/cinzel-proof/app/pull/42",
+        repositoryId: FIXED_REPOSITORY_ID,
+      })
+      // Same installation, a repository the binding does not list: the grant
+      // diverged and the whole link hides behind `unavailable`. The id is
+      // fixed because F1 asserts its absence from the view HTML.
+      await seedPrProjection(db, {
+        availability: "available",
+        checkState: "succeeded",
+        failStreak: 0,
+        headSha: SYNTHETIC_HEAD_SHA,
+        id: UNAVAILABLE_PR_ID,
+        installationId: FIXED_INSTALLATION_ID,
+        issueId: indisponivel,
+        lastReadAt: clock,
+        prNumber: 43,
+        prState: "open",
+        prUrl: "https://github.com/cinzel-proof/unbound/pull/43",
+        repositoryId: UNBOUND_REPOSITORY_ID,
+      })
+      // "Cartão sem vínculo" gets no row at all: the `none` state.
+      await makeProjectOverdue(db, {
+        leadUserId: ownerId,
+        projectId: aplicativo,
+      })
+      await seedPendingDraft(db, {
+        actorUserId: ownerId,
+        draftId: DRAFT_ATUAL,
+        runId: RUN_ATUAL,
+        targetIssueId: atual,
+        teamId,
+        title: rascunhos.atual,
+      })
+      await seedPendingDraft(db, {
+        actorUserId: ownerId,
+        draftId: DRAFT_INDISP,
+        runId: RUN_INDISP,
+        targetIssueId: indisponivel,
+        teamId,
+        title: rascunhos.indisponivel,
+      })
+      // A draft without the explicit link: the Inbox keeps it, the row must
+      // not project it.
+      await seedPendingDraft(db, {
+        actorUserId: ownerId,
+        draftId: DRAFT_ORFA,
+        runId: RUN_ORFA,
+        targetIssueId: null,
+        teamId,
+        title: rascunhos.orfa,
+      })
+    } finally {
+      db.close()
+    }
+  })
+
+  let viewUrl = ""
+  let personalUrl = ""
+  await test.step("salva a view dos dois milestones e uma pessoal", async () => {
+    await gotoHydrated(page, "/issues")
+    await expect(row(page, cartoes.fora)).toBeVisible()
+    viewUrl = await saveMilestoneView(page, {
+      milestones: [marcos.aplicativo, marcos.plataforma],
+      name: viewName,
+    })
+    const chips = page.getByTestId("issue-filter-chips")
+    await expect(chips).toContainText(marcos.aplicativo)
+    await expect(chips).toContainText(marcos.plataforma)
+    await expect(row(page, cartoes.fora)).toHaveCount(0)
+    await gotoHydrated(page, "/issues")
+    personalUrl = await saveView(page, {
+      name: personalName,
+      visibility: "Pessoal",
+    })
+    await gotoHydrated(page, viewUrl)
+  })
+
+  await test.step("release-pr em cada linha da visão (red na base)", async () => {
+    for (const [title] of expected) {
+      await expect
+        .soft(releaseRow(page, title).locator('[data-testid="release-pr"]'))
+        .toHaveCount(1)
+    }
+  })
+
+  await test.step("F1: o HTML da reabertura não vaza detalhes do vínculo", async () => {
+    // Runs before any row action: the only HTML so far is the reopened view.
+    const response = await page.goto(viewUrl)
+    if (!response) throw new Error("Missing saved view document response")
+    await page.locator("html[data-hydrated]").waitFor()
+    const html = await response.text()
+    expect.soft(html).not.toContain(SYNTHETIC_HEAD_SHA)
+    expect.soft(html).not.toContain(UNAVAILABLE_PR_ID)
+  })
+
+  await test.step("estados de PR: vínculo, ausência e colapso", async () => {
+    const atual = releaseRow(page, cartoes.atual)
+    await expect
+      .soft(atual.locator('[data-testid="release-pr"]'))
+      .toHaveAttribute("data-state", expected[0][1])
+    if (GITHUB_CONFIGURED) {
+      await expect
+        .soft(
+          atual.locator(
+            'a[href="https://github.com/cinzel-proof/app/pull/41"]',
+          ),
+        )
+        .toHaveCount(1)
+      await expect.soft(atual).toContainText(/#?41/)
+      await expect.soft(atual).toContainText("Verificações aprovadas")
+    } else {
+      await expect.soft(atual.locator('a[href*="github.com"]')).toHaveCount(0)
+    }
+    const atrasado = releaseRow(page, cartoes.atrasado)
+    await expect
+      .soft(atrasado.locator('[data-testid="release-pr"]'))
+      .toHaveAttribute("data-state", expected[1][1])
+    if (GITHUB_CONFIGURED) {
+      await expect
+        .soft(
+          atrasado.locator(
+            'a[href="https://github.com/cinzel-proof/app/pull/42"]',
+          ),
+        )
+        .toHaveCount(1)
+    } else {
+      await expect
+        .soft(atrasado.locator('a[href*="github.com"]'))
+        .toHaveCount(0)
+    }
+    const semVinculo = releaseRow(page, cartoes.semVinculo)
+    await expect
+      .soft(semVinculo.locator('[data-testid="release-pr"]'))
+      .toHaveAttribute("data-state", "none")
+    await expect
+      .soft(semVinculo.locator('a[href^="https://github.com/"]'))
+      .toHaveCount(0)
+    const indisponivel = releaseRow(page, cartoes.indisponivel)
+    await expect
+      .soft(indisponivel.locator('[data-testid="release-pr"]'))
+      .toHaveAttribute("data-state", "unavailable")
+    await expect
+      .soft(indisponivel.locator('a[href*="github.com"]'))
+      .toHaveCount(0)
+  })
+
+  await test.step("rede: linha ociosa não emite requisição própria", async () => {
+    // The view has been hydrated (F1 reloaded it) and no action followed the
+    // state reads: a row that queried PRs or decisions on its own would add
+    // a server call inside this window.
+    const mark = serverCalls.length
+    await page.waitForTimeout(2_000)
+    expect.soft(serverCalls.slice(mark)).toEqual([])
+  })
+
+  await test.step("persistência: reabrir a view reproduz seleção e estados", async () => {
+    await gotoHydrated(page, "/issues")
+    await expect(row(page, cartoes.fora)).toBeVisible()
+    await gotoHydrated(page, viewUrl)
+    const chips = page.getByTestId("issue-filter-chips")
+    await expect(chips).toContainText(marcos.aplicativo)
+    await expect(chips).toContainText(marcos.plataforma)
+    for (const [title, state] of expected) {
+      await expect.soft(releaseRow(page, title)).toHaveCount(1)
+      await expect
+        .soft(releaseRow(page, title).locator('[data-testid="release-pr"]'))
+        .toHaveAttribute("data-state", state)
+    }
+  })
+
+  if (GITHUB_CONFIGURED) {
+    await test.step("F2: em 390x667 o controle compacto substitui a âncora", async () => {
+      const atual = releaseRow(page, cartoes.atual)
+      const summary = atual.getByTestId("release-pr")
+      const anchor = atual.locator(
+        'a[href="https://github.com/cinzel-proof/app/pull/41"]',
+      )
+      // The compact control is the one button inside the release-pr summary.
+      const compact = summary.locator("button")
+      await expect.soft(anchor).toBeVisible()
+      await expect.soft(compact).toHaveCount(1)
+      if ((await compact.count()) === 1) {
+        // Desktop: the compact control is out of the layout, not just faded.
+        await expect.soft(compact).toBeHidden()
+        await page.setViewportSize({ height: 667, width: 390 })
+        // Waiting on the swapped visibility is waiting on the transition.
+        await expect.soft(compact).toBeVisible()
+        await expect.soft(anchor).toBeHidden()
+        const [rowBox, prBox, decisionsBox] = await Promise.all([
+          atual.boundingBox(),
+          compact.boundingBox(),
+          atual.getByTestId("release-decisions").boundingBox(),
+        ])
+        if (!rowBox || !prBox || !decisionsBox) {
+          throw new Error("Release row actions have no layout box at 390px")
+        }
+        expect(prBox.x + prBox.width).toBeLessThanOrEqual(decisionsBox.x)
+        expect(decisionsBox.x + decisionsBox.width).toBeLessThanOrEqual(
+          rowBox.x + rowBox.width,
+        )
+        await compact.focus()
+        await page.keyboard.press("Enter")
+        const popover = page.locator("[data-slot='popover-content']")
+        await expect
+          .soft(
+            popover.locator(
+              'a[href="https://github.com/cinzel-proof/app/pull/41"]',
+            ),
+          )
+          .toHaveCount(1)
+        await page.keyboard.press("Escape")
+        await expect.soft(compact).toBeFocused()
+      }
+      // Back to the Desktop Chrome viewport before the rest of the proof.
+      await page.setViewportSize({ height: 720, width: 1280 })
+      await expect.soft(anchor).toBeVisible()
+    })
+  }
+
+  await test.step("entrada pelo link da linha preserva o link da issue", async () => {
+    await row(page, cartoes.atual).getByRole("link").first().click()
+    await expect(page).toHaveURL(/\/issues\/[0-9a-f-]+$/)
+    await gotoHydrated(page, viewUrl)
+  })
+
+  await test.step("decisões: popover com uma e com duas, destino run sem efeito", async () => {
+    // The popover is opened on a fresh load of the saved view, so the list it
+    // shows is exactly what the view loader carried.
+    await gotoHydrated(page, viewUrl)
+    // One decision on "Cartão indisponível" (the draft alone): the same
+    // release-decisions popover.
+    const indisponivel = releaseRow(page, cartoes.indisponivel)
+    const triggerOne = indisponivel.getByTestId("release-decisions")
+    await expect.soft(triggerOne).toHaveCount(1)
+    if ((await triggerOne.count()) === 1) {
+      const mark = serverCalls.length
+      await triggerOne.click()
+      await expect
+        .soft(page.locator(`a[href$="/assistant/runs/${RUN_INDISP}"]`))
+        .toHaveCount(1)
+      // Opening the popover renders the list the loader carried: no fetch.
+      await page.waitForTimeout(1_000)
+      expect.soft(serverCalls.slice(mark)).toEqual([])
+      await page.keyboard.press("Escape")
+    }
+    // Two decisions on "Cartão atual da release" (the draft + the overdue
+    // update of the aplicativo project): the popover lists both destinations.
+    const atual = releaseRow(page, cartoes.atual)
+    const triggerTwo = atual.getByTestId("release-decisions")
+    await expect.soft(triggerTwo).toHaveCount(1)
+    if ((await triggerTwo.count()) === 1) {
+      const mark = serverCalls.length
+      await triggerTwo.click()
+      const runLink = page.locator(`a[href$="/assistant/runs/${RUN_ATUAL}"]`)
+      await expect.soft(runLink).toHaveCount(1)
+      await expect
+        .soft(page.locator(`a[href$="/projects/${aplicativoId}"]`))
+        .toHaveCount(1)
+      // An unlinked draft reaches the Inbox but not the row.
+      await expect.soft(page.getByText(rascunhos.orfa)).toHaveCount(0)
+      // The window closes before the click that navigates: the destination
+      // page's own traffic is not the row's, and is not measured.
+      await page.waitForTimeout(1_000)
+      expect.soft(serverCalls.slice(mark)).toEqual([])
+      // Navigation to the run destination; afterwards the decision is still
+      // offered: the check changed nothing at the destination.
+      await runLink.click()
+      await expect(page).toHaveURL(/\/assistant\/runs\//)
+      await expect.soft(page.getByText(rascunhos.atual)).toBeVisible()
+      await gotoHydrated(page, viewUrl)
+      await expect.soft(atual.getByTestId("release-decisions")).toHaveCount(1)
+    }
+  })
+
+  await test.step("fila: o Inbox do dono lista as quatro esperas", async () => {
+    await gotoHydrated(page, "/inbox?tab=decisions")
+    await expect.soft(page.getByTestId("pending-decision-row")).toHaveCount(4)
+    for (const waiting of [
+      rascunhos.atual,
+      rascunhos.indisponivel,
+      rascunhos.orfa,
+      // The overdue project surfaces by name; the run-draft titles above are
+      // already per-run unique.
+      projetos.aplicativo,
+    ]) {
+      await expect
+        .soft(
+          page.getByTestId("pending-decision-row").filter({ hasText: waiting }),
+        )
+        .toHaveCount(1)
+    }
+  })
+
+  const memberContext = await browser.newContext({ locale: "pt-BR" })
+  await test.step("segundo leitor por convite real: PRs, nada de ação pessoal", async () => {
+    // The owner invites through the release workspace's members screen — the
+    // product's real path for a second reader — and the invite is accepted by
+    // signing up with the invited e-mail, exactly as in the personal-view
+    // scenario. No second seeding pass, hence no write race with the server.
+    await gotoHydrated(page, "/settings/members")
+    const panel = page.locator("section", {
+      has: page.getByRole("heading", { name: "Membros" }),
+    })
+    await panel.getByRole("textbox", { name: "E-mail" }).fill(memberEmail)
+    await panel.getByRole("button", { exact: true, name: "Papel" }).click()
+    await page.getByRole("option", { exact: true, name: "Membro" }).click()
+    await panel.getByRole("button", { name: "Convidar" }).click()
+    await expect(panel.getByRole("status")).toHaveText(
+      "Convite enviado por e-mail.",
+    )
+    await guardExternalGithub(memberContext)
+    const memberPage = await memberContext.newPage()
+    await activateAccount(memberPage, "Segundo Leitor", memberEmail)
+    // The accepted invite lands the member inside the release workspace.
+    await expect(memberPage).toHaveURL(/\/issues$/)
+    await expect
+      .soft(memberPage.getByTestId("workspace-switcher").first())
+      .toContainText(FIXTURE_WS_NAME)
+    await memberPage.goto(viewUrl)
+    await memberPage.locator("html[data-hydrated]").waitFor()
+    await expect(
+      memberPage.getByRole("heading", { name: viewName }),
+    ).toBeVisible()
+    for (const [title, state] of expected.slice(0, 2)) {
+      await expect.soft(releaseRow(memberPage, title)).toHaveCount(1)
+      await expect
+        .soft(
+          releaseRow(memberPage, title).locator('[data-testid="release-pr"]'),
+        )
+        .toHaveAttribute("data-state", state)
+    }
+    if (GITHUB_CONFIGURED) {
+      await expect
+        .soft(
+          memberPage.locator(
+            'a[href="https://github.com/cinzel-proof/app/pull/41"]',
+          ),
+        )
+        .toHaveCount(1)
+    }
+    await expect
+      .soft(memberPage.getByTestId("release-decisions"))
+      .toHaveCount(0)
+    // The owner's personal view stays unreachable, and the member's own
+    // decision inbox stays empty.
+    await memberPage.goto(personalUrl)
+    await memberPage.locator("html[data-hydrated]").waitFor()
+    await expect(memberPage.getByRole("alert")).toHaveText(
+      "View não encontrada",
+    )
+    await gotoHydrated(memberPage, "/inbox?tab=decisions")
+    await expect
+      .soft(memberPage.getByTestId("pending-decision-row"))
+      .toHaveCount(0)
+    await memberContext.close()
+  })
+
+  await test.step("nenhuma navegação externa a GitHub foi tentada", async () => {
+    expect(attempted).toEqual([])
+  })
 })

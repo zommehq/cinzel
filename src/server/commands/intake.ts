@@ -260,6 +260,13 @@ function claimTransition(
   input: {
     actor: WorkspaceActor
     extraGuard?: SQL
+    /**
+     * Internal ids added to the event payload beyond the status pair (the
+     * clarification under `requestIntakeClarification`). Keys not in the
+     * public projection (`activity-payload.ts`) stay server-side: they pin
+     * the notice to the exact occurrence it announces (CIN-140).
+     */
+    extraPayload?: Record<string, string>
     from: IntakeStatus
     intakeId: string
     now: Date
@@ -281,7 +288,11 @@ function claimTransition(
     createdAt: input.now,
     id: eventId,
     issueId: null,
-    payload: JSON.stringify({ from: input.from, to: input.to }),
+    payload: JSON.stringify({
+      from: input.from,
+      to: input.to,
+      ...input.extraPayload,
+    }),
     targetId: input.intakeId,
     targetType: "intake",
     type: input.type,
@@ -1096,6 +1107,11 @@ export async function requestIntakeClarification(
   const clarificationId = generateId()
   const claim = claimTransition(db, {
     actor,
+    // The notice is pinned to this question (CIN-140): a later question on
+    // the same intake cannot revive the old delivery, and the consumer
+    // checks this occurrence (unanswered, latest) before sending. Internal
+    // key: the public payload projection never carries it out.
+    extraPayload: { clarificationId },
     from: "open",
     intakeId: current.id,
     now,
