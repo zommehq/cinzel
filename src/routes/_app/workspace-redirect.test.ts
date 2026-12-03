@@ -12,6 +12,7 @@ import {
   getProjectFn,
   locateRecordInOtherWorkspacesFn,
 } from "@/server/fns"
+import { getIssueGithubPrFn } from "@/server/github-pr-fns"
 
 vi.mock("@/lib/collab-config", () => ({
   loadCollabEnabled: vi.fn(async () => false),
@@ -26,6 +27,12 @@ vi.mock("@/server/fns", () => ({
   listMilestonesFn: vi.fn(async () => []),
   listProjectsFn: vi.fn(async () => []),
   locateRecordInOtherWorkspacesFn: vi.fn(),
+}))
+
+vi.mock("@/server/github-pr-fns", () => ({
+  getIssueGithubPrFn: vi.fn(async () => ({ enabled: false, link: null })),
+  linkIssueGithubPrFn: vi.fn(),
+  removeIssueGithubPrFn: vi.fn(),
 }))
 
 // Imported after the mocks so the bindings are the mock functions.
@@ -67,6 +74,7 @@ test("an issue id that moved with its team redirects to the new workspace", asyn
   expect((error as { options: { href: string } }).options.href).toBe(
     "/target-slug/issues/moved-id",
   )
+  expect(getIssueGithubPrFn).not.toHaveBeenCalled()
 })
 
 test("a project id that moved redirects to the new workspace", async () => {
@@ -142,5 +150,9 @@ test("a readable issue in the current workspace does not redirect", async () => 
   })
   expect(error).toBeNull()
   expect((value as { issue: { id: string } }).issue.id).toBe("here-id")
+  expect(getIssueGithubPrFn).toHaveBeenCalledExactlyOnceWith({
+    data: { issueId: "here-id" },
+  })
+  expect(value).toMatchObject({ githubPr: { enabled: false, link: null } })
   expect(vi.mocked(locateRecordInOtherWorkspacesFn)).not.toHaveBeenCalled()
 })
