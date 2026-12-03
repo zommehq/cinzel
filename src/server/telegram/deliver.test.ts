@@ -3,10 +3,23 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { eq } from "drizzle-orm"
 import { describe, expect, test } from "vitest"
+import type { NotificationEvent } from "@/lib/notification-fields"
 import type { WorkspaceActor } from "@/server/commands/actor"
+import { proposeDraft, rejectDraft } from "@/server/commands/agent-draft"
+import { startAgentRun } from "@/server/commands/agent-run"
+import {
+  createIntake,
+  requestIntakeClarification,
+  respondToIntakeClarification,
+} from "@/server/commands/intake"
+import { removeMember } from "@/server/commands/membership"
 import { setTelegramNotificationPreference } from "@/server/commands/notification-preference"
+import { emitOverdueUpdateReminders } from "@/server/commands/pending-decisions"
+import { createProject, updateProject } from "@/server/commands/project"
+import { postProjectUpdate } from "@/server/commands/project-update"
 import {
   confirmTelegramConnection,
+  disconnectTelegramConnection,
   startTelegramConnection,
 } from "@/server/commands/telegram-connection"
 import type { AppDatabase } from "@/server/commands/types"
@@ -32,6 +45,7 @@ import {
   TelegramTransportError,
 } from "./bot-api"
 import { deliverDueTelegram, type TelegramPrepareMessage } from "./deliver"
+import { prepareTelegramMessage } from "./message"
 
 /**
  * The delivery worker over a synthetic SQLite and a fake Bot API: what a
@@ -1367,5 +1381,518 @@ describe("integration delivery timing", () => {
       leaseUntil: null,
       status: "pending",
     })
+  })
+})
+
+/**
+ * CIN-140: the three pending-decision notices go through this worker with
+ * the real projection, the real fan-out of the writing commands and the
+ * real resolver, whose decision arms re-check the pinned occurrence at
+ * every look — before the claim and immediately before `sendMessage`. The
+ * transport is the same synthetic bot: what it observes (zero sends for a
+ * resolved or superseded occurrence, the canonical link for an eligible
+ * one) is the contract asserted here. Row-closing codes are the worker's
+ * existing ones: `link_ineligible` when the first lookup already refuses,
+ * `link_stale` when the decision moves while the projection is in flight.
+ */
+describe("decision notices through the real resolver (CIN-140)", () => {
+  const DAY = 86_400_000
+  const NOW2 = new Date(NOW.getTime() + 60_000)
+  const WORKSPACE_SLUG = "acme-engineering"
+
+  interface DecisionBase {
+    bruno: Link
+    owner: { actor: WorkspaceActor; teamId: string; workspaceId: string }
+  }
+
+  /** A member linked to Telegram with one decision switch on. */
+  async function seedDecisionBase(
+    db: AppDatabase,
+    event: NotificationEvent,
+  ): Promise<DecisionBase> {
+    const owner = await seedOwner(db, { now: NOW })
+    const member = await seedMember(db, {
+      name: "Bruno",
+      now: NOW,
+      role: "member",
+      workspaceId: owner.workspaceId,
+    })
+    await setTelegramNotificationPreference(db, member.actor, {
+      enabled: true,
+      event,
+      now: NOW,
+    })
+    const { code } = await startTelegramConnection(db, member.actor, {
+      now: NOW,
+    })
+    await confirmTelegramConnection(db, {
+      authSecret,
+      chatId: CHAT_A,
+      code,
+      now: NOW,
+    })
+    const [row] = await db
+      .select({
+        authVersion: telegramConnection.authVersion,
+        connectionId: telegramConnection.id,
+      })
+      .from(telegramConnection)
+      .where(eq(telegramConnection.userId, member.userId))
+    return {
+      bruno: {
+        actor: member.actor,
+        authVersion: row?.authVersion ?? "",
+        connectionId: row?.connectionId ?? "",
+        userId: member.userId,
+        workspaceId: owner.workspaceId,
+      },
+      owner: {
+        actor: owner.actor,
+        teamId: owner.teamId,
+        workspaceId: owner.workspaceId,
+      },
+    }
+  }
+
+  /** Proposes a draft through the real command; its fan-out queues Bruno. */
+  async function queueDraftNotice(
+    db: AppDatabase,
+    base: DecisionBase,
+  ): Promise<{ draftId: string; runId: string }> {
+    const run = await startAgentRun(db, base.bruno.actor, {
+      contextType: "none",
+      model: "test-model",
+      prompt: "Draft",
+      provider: "fake",
+    })
+    const draft = await proposeDraft(db, {
+      kind: "intake.create",
+      payload: {
+        context: "contexto privado",
+        expectedOutcome: "resultado",
+        teamId: base.owner.teamId,
+        title: "intake do rascunho",
+      },
+      run,
+    })
+    return { draftId: draft.id, runId: run.id }
+  }
+
+  /** Queues the overdue reminder for a project led by Bruno (cron path). */
+  async function queueOverdueNotice(
+    db: AppDatabase,
+    base: DecisionBase,
+  ): Promise<string> {
+    const created = await createProject(db, {
+      actor: base.owner.actor,
+      leadUserId: base.bruno.userId,
+      name: "Rota semanal",
+      now: new Date(NOW.getTime() - 8 * DAY),
+    })
+    await postProjectUpdate(db, {
+      actor: base.owner.actor,
+      body: "Ciclo aberto.",
+      health: "on_track",
+      now: new Date(NOW.getTime() - 8 * DAY),
+      projectId: created.id,
+    })
+    const emitted = await emitOverdueUpdateReminders(db, { now: NOW })
+    expect(emitted.emitted).toBe(1)
+    return created.id
+  }
+
+  async function rowFor(db: AppDatabase, userId: string) {
+    const [row] = await db
+      .select({
+        id: telegramDelivery.id,
+        lastError: telegramDelivery.lastError,
+        status: telegramDelivery.status,
+      })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.userId, userId))
+    return row
+  }
+
+  /**
+   * The real projection, and optionally a side effect taken while it runs:
+   * the seam that proves the resolver's second look sees a decision taken
+   * mid-projection ([shared]).
+   */
+  function realProjection(then?: (db: AppDatabase) => Promise<void>) {
+    const prepare: TelegramPrepareMessage = async (db, context) => {
+      const prepared = await prepareTelegramMessage(db, context)
+      await then?.(db)
+      return prepared
+    }
+    return prepare
+  }
+
+  function runDeliver(
+    db: AppDatabase,
+    bot: ReturnType<typeof makeBot>["bot"],
+    options: { now?: Date; prepareMessage?: TelegramPrepareMessage } = {},
+  ) {
+    return deliverDueTelegram(db, {
+      appUrl: APP_URL,
+      authSecret,
+      bot,
+      botId: BOT_ID,
+      now: options.now ?? new Date(),
+      prepareMessage: options.prepareMessage ?? realProjection(),
+    })
+  }
+
+  test("a real draft proposal goes out once carrying the run's canonical link", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const { runId } = await queueDraftNotice(db, base)
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    expect(result.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+    // AC2: the payload that reaches the synthetic transport carries the
+    // supported in-app route for this decision kind.
+    expect(calls[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/assistant/runs/${runId})`,
+    )
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({ lastError: null, status: "succeeded" })
+  })
+
+  test("a draft decided before the batch closes the row without a send", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const { draftId } = await queueDraftNotice(db, base)
+    await rejectDraft(db, base.bruno.actor, { draftId })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  test("a decision taken while the projection runs stops the second look", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const { draftId } = await queueDraftNotice(db, base)
+    const { bot, calls } = makeBot()
+
+    // The human rejects the draft after the projection read, before the
+    // worker's final `resolveTelegramDelivery`. The synthetic bot must see
+    // zero sends: the resolver's last read carries the decision arms too.
+    const result = await runDeliver(db, bot, {
+      prepareMessage: realProjection(async (dbArg) => {
+        await rejectDraft(dbArg, base.bruno.actor, { draftId })
+      }),
+    })
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({ lastError: "link_stale", status: "failed" })
+  })
+
+  test("a clarification notice goes out carrying the creator's intake link", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "intake_clarification")
+    const created = await createIntake(db, {
+      actor: base.bruno.actor,
+      now: NOW,
+      teamId: base.owner.teamId,
+      title: "intake privada",
+    })
+    await requestIntakeClarification(db, {
+      actor: base.owner.actor,
+      intakeId: created.id,
+      now: NOW,
+      question: "Qual escopo?",
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, { now: NOW })
+    expect(result.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/intakes/${created.id})`,
+    )
+    // Private surface: the transport sees the link, never intake text.
+    expect(calls[0]?.text).not.toContain("intake privada")
+    expect(calls[0]?.text).not.toContain("Qual escopo")
+  })
+
+  test("a clarification answered before the batch closes the row without a send", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "intake_clarification")
+    const created = await createIntake(db, {
+      actor: base.bruno.actor,
+      now: NOW,
+      teamId: base.owner.teamId,
+      title: "intake privada",
+    })
+    const asked = await requestIntakeClarification(db, {
+      actor: base.owner.actor,
+      intakeId: created.id,
+      now: NOW,
+      question: "Qual escopo?",
+    })
+    await respondToIntakeClarification(db, {
+      actor: base.bruno.actor,
+      clarificationId: asked.clarifications[0]?.id ?? "",
+      intakeId: created.id,
+      now: NOW2,
+      response: "O escopo é a fila.",
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, { now: NOW })
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  test("two clarifications of one intake coexist: the answered row dies, the live one goes", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "intake_clarification")
+    const created = await createIntake(db, {
+      actor: base.bruno.actor,
+      now: NOW,
+      teamId: base.owner.teamId,
+      title: "intake privada",
+    })
+    const first = await requestIntakeClarification(db, {
+      actor: base.owner.actor,
+      intakeId: created.id,
+      now: NOW,
+      question: "Qual escopo?",
+    })
+    await respondToIntakeClarification(db, {
+      actor: base.bruno.actor,
+      clarificationId: first.clarifications[0]?.id ?? "",
+      intakeId: created.id,
+      now: new Date(NOW.getTime() + 1_000),
+      response: "O escopo é a fila.",
+    })
+    const second = await requestIntakeClarification(db, {
+      actor: base.owner.actor,
+      intakeId: created.id,
+      now: new Date(NOW.getTime() + 2_000),
+      question: "E as janelas?",
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 2_000),
+    })
+    // One send: only the second question's row is still eligible.
+    expect(result).toMatchObject({ discarded: 1, succeeded: 1 })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/intakes/${created.id})`,
+    )
+    expect(second.clarifications[1]).toBeDefined()
+    const rows = await db
+      .select({
+        lastError: telegramDelivery.lastError,
+        status: telegramDelivery.status,
+      })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.userId, base.bruno.userId))
+    expect(rows).toHaveLength(2)
+    expect(
+      rows.some(
+        (r) => r.status === "failed" && r.lastError === "link_ineligible",
+      ),
+    ).toBe(true)
+    expect(rows.some((r) => r.status === "succeeded")).toBe(true)
+  })
+
+  test("an overdue reminder goes out carrying the project's canonical link", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, { now: NOW })
+    expect(result.succeeded).toBe(1)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/projects/${projectId})`,
+    )
+  })
+
+  test("a cycle superseded while the row waits sends nothing, and a moved clock does not reopen it", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    // The cycle the event pinned is replaced by a newer update.
+    await postProjectUpdate(db, {
+      actor: base.owner.actor,
+      body: "Ciclo novo.",
+      health: "on_track",
+      now: NOW2,
+      projectId,
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, { now: NOW })
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    // Clock jump: past the cadence again at a far instant, the closed row
+    // stays closed — the resolver compares the pinned cycle instant with
+    // the stored `lastUpdateAt`, never a clock.
+    const second = await runDeliver(db, bot, {
+      now: new Date(NOW.getTime() + 30 * DAY),
+    })
+    expect(second.succeeded).toBe(0)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  test("a reassigned lead or a closed project ends the overdue notice", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "project_update_overdue")
+    const projectId = await queueOverdueNotice(db, base)
+    await updateProject(db, {
+      actor: base.owner.actor,
+      leadUserId: base.owner.actor.userId,
+      now: NOW2,
+      projectId,
+    })
+    const { bot, calls } = makeBot()
+    const result = await runDeliver(db, bot, { now: NOW })
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+
+    const db2 = createMemoryDb()
+    const base2 = await seedDecisionBase(db2, "project_update_overdue")
+    const projectId2 = await queueOverdueNotice(db2, base2)
+    await updateProject(db2, {
+      actor: base2.owner.actor,
+      now: NOW2,
+      projectId: projectId2,
+      status: "completed",
+    })
+    const { bot: bot2, calls: calls2 } = makeBot()
+    const result2 = await runDeliver(db2, bot2, { now: NOW })
+    expect(result2.discarded).toBe(1)
+    expect(calls2).toHaveLength(0)
+  })
+
+  test("a retried attempt rechecks the decision: resolved ends it, waiting sends", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const first = await queueDraftNotice(db, base)
+    const second = await queueDraftNotice(db, base)
+    const { bot, calls } = makeBot(() => {
+      throw new TelegramTransportError()
+    })
+
+    const result = await runDeliver(db, bot)
+    expect(result.retried).toBe(1)
+    expect(calls).toHaveLength(1)
+
+    // Between attempts the first draft is decided; the second still waits.
+    // The retried batch re-reads both: the rejected one closes with no
+    // send, the waiting one goes out.
+    await rejectDraft(db, base.bruno.actor, { draftId: first.draftId })
+    const { bot: bot2, calls: calls2 } = makeBot()
+    const retry = await runDeliver(db, bot2, {
+      now: new Date(Date.now() + 31_000),
+    })
+    expect(retry).toMatchObject({ discarded: 1, succeeded: 1 })
+    expect(calls2).toHaveLength(1)
+    expect(calls2[0]?.text).toContain(
+      `(${APP_URL}/${WORKSPACE_SLUG}/assistant/runs/${second.runId})`,
+    )
+  })
+
+  test("a killed run's expired lease resumes into a discard for the resolved decision", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    const { draftId } = await queueDraftNotice(db, base)
+    // Simulate the killed worker: the row was claimed, the lease never
+    // released, the send never recorded.
+    await db
+      .update(telegramDelivery)
+      .set({ leaseUntil: new Date(Date.now() + 10_000) })
+      .where(eq(telegramDelivery.userId, base.bruno.userId))
+    await rejectDraft(db, base.bruno.actor, { draftId })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot, {
+      now: new Date(Date.now() + 61_000),
+    })
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  test("a revoked link takes the queued decision notice out with the link", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    await queueDraftNotice(db, base)
+    await disconnectTelegramConnection(db, base.bruno.actor)
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    // The link's cascade already took the row; nothing is due, nothing goes.
+    expect(result.outcome).toBe("idle")
+    expect(calls).toHaveLength(0)
+    expect(await rowFor(db, base.bruno.userId)).toBeUndefined()
+  })
+
+  test("a withdrawn decision opt-in closes the notice without a send", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    await queueDraftNotice(db, base)
+    await setTelegramNotificationPreference(db, base.bruno.actor, {
+      enabled: false,
+      event: "agent_draft_review",
+      now: new Date(),
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    expect(result.discarded).toBe(1)
+    expect(calls).toHaveLength(0)
+    const row = await rowFor(db, base.bruno.userId)
+    expect(row).toMatchObject({
+      lastError: "link_ineligible",
+      status: "failed",
+    })
+  })
+
+  test("a lost membership takes the queued decision notice out", async () => {
+    const db = createMemoryDb()
+    const base = await seedDecisionBase(db, "agent_draft_review")
+    await queueDraftNotice(db, base)
+    await removeMember(db, {
+      actor: base.owner.actor,
+      now: new Date(),
+      userId: base.bruno.userId,
+    })
+    const { bot, calls } = makeBot()
+
+    const result = await runDeliver(db, bot)
+    expect(result.outcome).toBe("idle")
+    expect(calls).toHaveLength(0)
+    expect(await rowFor(db, base.bruno.userId)).toBeUndefined()
   })
 })

@@ -63,6 +63,7 @@ import {
   setNotificationPreference,
   setTelegramNotificationPreference,
 } from "./notification-preference"
+import { emitOverdueUpdateReminders } from "./pending-decisions"
 import { createProject, setIssueProject, updateProject } from "./project"
 import { postProjectUpdate } from "./project-update"
 import { addIssueRelation, removeIssueRelation } from "./relation"
@@ -2077,5 +2078,154 @@ describe("Telegram fan-out (CIN-76)", () => {
     })
     await runAtomic(db, [fanOut.telegram])
     expect(await queued(db, bruno.userId)).toEqual([])
+  })
+})
+
+const DAY_MS = 86_400_000
+
+/**
+ * CIN-140, AC1: the three decision switches queue through the same normal
+ * fan-out as everything else. The tests here prove the queue-side promises
+ * the consumer cannot show on its own — the channel opt-ins are
+ * independent of the Inbox, one event lands at most one row per link, and
+ * the reminder re-run dedups per occurrence. Delivery itself is proven
+ * against the real worker in `telegram/deliver.test.ts`.
+ */
+describe("decision notices queue through the normal fan-out (CIN-140)", () => {
+  async function link(db: AppDatabase, actor: WorkspaceActor) {
+    const { code } = await startTelegramConnection(db, actor, { now })
+    const { connectionId } = await confirmTelegramConnection(db, {
+      authSecret: "test-server-secret-0123456789abcdef-32",
+      chatId: "6123456789",
+      code,
+      now,
+    })
+    return connectionId
+  }
+
+  async function queued(
+    db: AppDatabase,
+    userId: string,
+  ): Promise<{ eventId: string }[]> {
+    return db
+      .select({ eventId: telegramDelivery.eventId })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.userId, userId))
+  }
+
+  test("a Telegram-only member queues the draft review with no Inbox item", async () => {
+    const db = createMemoryDb()
+    const { bruno } = await seed(db)
+    await link(db, bruno.actor)
+    await setNotificationPreference(db, bruno.actor, {
+      enabled: false,
+      event: "agent_draft_review",
+      now,
+    })
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "agent_draft_review",
+      now,
+    })
+    const run = await startAgentRun(db, bruno.actor, {
+      contextType: "none",
+      model: "test-model",
+      prompt: "Draft a spec",
+      provider: "fake",
+    })
+    await proposeDraft(db, {
+      kind: "artifact.create",
+      payload: { bodyMarkdown: "# x", kind: "spec", title: "x" },
+      run,
+    })
+
+    expect(await queued(db, bruno.userId)).toHaveLength(1)
+    expect(await rowsFor(db, bruno.userId)).toEqual([])
+    // The reverse preference set proves the other direction: Inbox on,
+    // Telegram off queues nothing.
+    const db2 = createMemoryDb()
+    const base2 = await seed(db2)
+    await link(db2, base2.bruno.actor)
+    await setTelegramNotificationPreference(db2, base2.bruno.actor, {
+      enabled: false,
+      event: "intake_clarification",
+      now,
+    })
+    const created = await createIntake(db2, {
+      actor: base2.bruno.actor,
+      teamId: base2.owner.teamId,
+      title: "Inbox only",
+    })
+    await requestIntakeClarification(db2, {
+      actor: base2.owner.actor,
+      intakeId: created.id,
+      question: "Qual prazo?",
+    })
+    expect(await rowsFor(db2, base2.bruno.userId)).toHaveLength(1)
+    expect(await queued(db2, base2.bruno.userId)).toEqual([])
+  })
+
+  test("re-running the reminder sweep does not duplicate the row of an open cycle", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor)
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now,
+    })
+    const created = await createProject(db, {
+      actor: owner.actor,
+      leadUserId: bruno.userId,
+      name: "Rota semanal",
+      now: new Date(now.getTime() - 8 * DAY_MS),
+    })
+    await postProjectUpdate(db, {
+      actor: owner.actor,
+      body: "Ciclo aberto.",
+      health: "on_track",
+      now: new Date(now.getTime() - 8 * DAY_MS),
+      projectId: created.id,
+    })
+
+    const first = await emitOverdueUpdateReminders(db, { now })
+    expect(first.emitted).toBe(1)
+    expect(await queued(db, bruno.userId)).toHaveLength(1)
+    // The sweep runs again (cron re-entry): the event and the row dedup —
+    // the same occurrence never queues twice on the same link.
+    const second = await emitOverdueUpdateReminders(db, { now })
+    expect(second.emitted).toBe(0)
+    expect(await queued(db, bruno.userId)).toHaveLength(1)
+  })
+
+  test("two eligible projects get one row each, never one shared row", async () => {
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    await link(db, bruno.actor)
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now,
+    })
+    for (const name of ["Rota A", "Rota B"]) {
+      const created = await createProject(db, {
+        actor: owner.actor,
+        leadUserId: bruno.userId,
+        name,
+        now: new Date(now.getTime() - 8 * DAY_MS),
+      })
+      await postProjectUpdate(db, {
+        actor: owner.actor,
+        body: "Ciclo aberto.",
+        health: "on_track",
+        now: new Date(now.getTime() - 8 * DAY_MS),
+        projectId: created.id,
+      })
+    }
+    const emitted = await emitOverdueUpdateReminders(db, { now })
+    expect(emitted.emitted).toBe(2)
+    const rows = await queued(db, bruno.userId)
+    expect(rows).toHaveLength(2)
+    expect(new Set(rows.map((row) => row.eventId)).size).toBe(2)
   })
 })

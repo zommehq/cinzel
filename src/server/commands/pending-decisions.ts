@@ -153,6 +153,38 @@ function comparePendingDecisions(
 }
 
 /**
+ * The decision queue's draft-target guard, correlated with the draft table
+ * and a workspace value or column (same shape as
+ * `listPendingAgentDraftRuns`' target guard): a draft whose record left
+ * this workspace (or its trash) hides from the decision surfaces; unknown
+ * target types and targetless drafts stay. Exported for the delivery
+ * resolver (CIN-140), which re-checks a queued draft notice at send time
+ * under exactly the queue's terms — one predicate, two consumers.
+ */
+export function pendingDraftTargetGuard(workspaceId: SQLWrapper): SQL {
+  return sql`(
+    ${agentDraft.targetId} is null
+    or ${agentDraft.targetType} is null
+    or ${agentDraft.targetType} not in ('issue', 'artifact', 'team', 'project', 'initiative')
+    or (${agentDraft.targetType} = 'issue' and exists (
+      select 1 from ${issue} where ${issue.id} = ${agentDraft.targetId}
+        and ${issue.workspaceId} = ${workspaceId} and ${issue.deletedAt} is null))
+    or (${agentDraft.targetType} = 'artifact' and exists (
+      select 1 from ${artifact} where ${artifact.id} = ${agentDraft.targetId}
+        and ${artifact.workspaceId} = ${workspaceId} and ${artifact.deletedAt} is null))
+    or (${agentDraft.targetType} = 'project' and exists (
+      select 1 from ${project} where ${project.id} = ${agentDraft.targetId}
+        and ${project.workspaceId} = ${workspaceId} and ${project.deletedAt} is null))
+    or (${agentDraft.targetType} = 'initiative' and exists (
+      select 1 from ${initiative} where ${initiative.id} = ${agentDraft.targetId}
+        and ${initiative.workspaceId} = ${workspaceId}))
+    or (${agentDraft.targetType} = 'team' and exists (
+      select 1 from ${team} where ${team.id} = ${agentDraft.targetId}
+        and ${team.workspaceId} = ${workspaceId}))
+  )`
+}
+
+/**
  * The actor's pending decisions, oldest wait first, in pages (CIN-136).
  * Nothing here writes: reading the queue — or reading a notice, or any
  * page — never resolves an item.
@@ -199,29 +231,7 @@ export async function listPendingDecisions(
   // One row past the page, per source: the continuation proof.
   const probeLimit = limit + 1
 
-  // Same shape as `listPendingAgentDraftRuns`' target guard: a draft whose
-  // record left this workspace (or its trash) hides from the decision
-  // surfaces; unknown target types and targetless drafts stay.
-  const targetStillHere = sql`(
-    ${agentDraft.targetId} is null
-    or ${agentDraft.targetType} is null
-    or ${agentDraft.targetType} not in ('issue', 'artifact', 'team', 'project', 'initiative')
-    or (${agentDraft.targetType} = 'issue' and exists (
-      select 1 from ${issue} where ${issue.id} = ${agentDraft.targetId}
-        and ${issue.workspaceId} = ${actor.workspaceId} and ${issue.deletedAt} is null))
-    or (${agentDraft.targetType} = 'artifact' and exists (
-      select 1 from ${artifact} where ${artifact.id} = ${agentDraft.targetId}
-        and ${artifact.workspaceId} = ${actor.workspaceId} and ${artifact.deletedAt} is null))
-    or (${agentDraft.targetType} = 'project' and exists (
-      select 1 from ${project} where ${project.id} = ${agentDraft.targetId}
-        and ${project.workspaceId} = ${actor.workspaceId} and ${project.deletedAt} is null))
-    or (${agentDraft.targetType} = 'initiative' and exists (
-      select 1 from ${initiative} where ${initiative.id} = ${agentDraft.targetId}
-        and ${initiative.workspaceId} = ${actor.workspaceId}))
-    or (${agentDraft.targetType} = 'team' and exists (
-      select 1 from ${team} where ${team.id} = ${agentDraft.targetId}
-        and ${team.workspaceId} = ${actor.workspaceId}))
-  )`
+  const targetStillHere = pendingDraftTargetGuard(sql`${actor.workspaceId}`)
 
   const draftRows = (
     await db

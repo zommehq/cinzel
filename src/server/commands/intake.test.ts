@@ -1017,7 +1017,13 @@ describe("intake commands", () => {
       actorCredentialId: "key_intake",
       actorKind: "ai_agent",
       actorUserId: owner.userId,
-      payload: JSON.stringify({ from: "open", to: "needs_info" }),
+      // CIN-140: the event pins the notification to this exact question —
+      // the id is internal (the public projection drops it, below).
+      payload: JSON.stringify({
+        from: "open",
+        to: "needs_info",
+        clarificationId,
+      }),
       targetType: "intake",
       workspaceId: owner.workspaceId,
     })
