@@ -182,7 +182,13 @@ export interface DeliverDueTelegramOptions {
   now?: Date
 }
 
-/** How the call ended for this process: gate held by another batch, nothing due, or a batch ran. */
+/**
+ * How the call ended for this process: gate held by another batch, nothing
+ * changed anywhere in the queue, or the batch did work. `idle` covers only
+ * a tick with no due candidate and no sweep verdict written: a suspension
+ * the sweep closed or freed counts as `ran` even when no send followed,
+ * because the queue it reports on really changed (F2).
+ */
 export type TelegramBatchOutcome = "busy" | "idle" | "ran"
 
 /**
@@ -193,8 +199,10 @@ export type TelegramBatchOutcome = "busy" | "idle" | "ran"
  * rejected text, or a suspension the sweep found sealed by a newer cycle,
  * a revoked grant or an opt-out); `deferred` due rows were left pending
  * unclaimed (the batch's chat was already served, the batch deadline
- * passed, a 429 stopped the batch, or another instance took the row
- * first); `suspended` due rows were parked by a reversible interruption
+ * passed, a 429 stopped the batch, another instance took the row first, or
+ * the write parking a mid-projection suspension itself failed — a
+ * pre-transport hold that consumes no attempt and leaves the row to lease
+ * recovery); `suspended` due rows were parked by a reversible interruption
  * (claimed or not, no attempt consumed, sendable again only through the
  * sweep). No path to `deferred` consumes an attempt.
  */
@@ -479,9 +487,19 @@ export async function deliverDueTelegram(
       if (fresh !== null && "decision" in fresh) {
         // The interruption landed while the projection was in flight: the
         // row goes back pending and parked, not failed — the send simply
-        // does not happen, and the sweep owns the row from here.
-        await settle(deliveryId, { lastError: telegramDecisionSuspended })
-        return "suspended"
+        // does not happen, and the sweep owns the row from here. A failure
+        // of the park write itself is pre-transport like the suspension it
+        // records: no attempt is consumed (the row never reached the wire
+        // and may sit on its final try), and no retry is forced either —
+        // the row keeps its due instant and this run's lease, and the lease
+        // expiry hands it back to a later batch, which parks it or sends it
+        // as the state now proves.
+        try {
+          await settle(deliveryId, { lastError: telegramDecisionSuspended })
+          return "suspended"
+        } catch {
+          return "deferred"
+        }
       }
       if (freshFailure === "query") {
         // A read outage at the last gate is not a revocation: the row is
@@ -590,10 +608,16 @@ export async function deliverDueTelegram(
     // before any due work is chosen: a cycle that came back sends on this
     // tick, one a newer cycle sealed closes now instead of parking forever.
     // Best-effort — a failed sweep costs only this round, never an attempt.
+    // Any verdict the sweep actually wrote is real work for this batch
+    // (F2): a reactivation whose row only becomes due on a later tick
+    // changed the queue here even though no send followed.
+    let sweepWorked = false
     try {
-      result.discarded += await reactivateSuspendedTelegramDeliveries(db, {
+      const swept = await reactivateSuspendedTelegramDeliveries(db, {
         limit: telegramDeliveryBatch,
       })
+      result.discarded += swept.closed
+      sweepWorked = swept.closed + swept.reactivated > 0
     } catch {
       // The next batch retries; suspended rows are inert meanwhile.
     }
@@ -708,7 +732,10 @@ export async function deliverDueTelegram(
         break
       }
     }
-    if (candidates.length === 0) result.outcome = "idle"
+    // No due candidate and the sweep changed nothing: only that is an idle
+    // batch. Sweep verdicts (a closed suspension, a reactivation due only
+    // later) are work and keep the outcome `ran` (F2).
+    if (candidates.length === 0 && !sweepWorked) result.outcome = "idle"
     return result
   } finally {
     // A full second after the attempt that actually closed the batch,

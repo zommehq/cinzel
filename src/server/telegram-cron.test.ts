@@ -15,6 +15,10 @@ import { describe, expect, test } from "vitest"
 import type { WorkspaceActor } from "@/server/commands/actor"
 import { addComment, createIssue } from "@/server/commands/issue"
 import { setTelegramNotificationPreference } from "@/server/commands/notification-preference"
+import { emitOverdueUpdateReminders } from "@/server/commands/pending-decisions"
+import { createProject } from "@/server/commands/project"
+import { archiveProject } from "@/server/commands/project-lifecycle"
+import { postProjectUpdate } from "@/server/commands/project-update"
 import {
   confirmTelegramConnection,
   disconnectTelegramConnection,
@@ -399,6 +403,88 @@ describe("runTelegramTick: queue delivery", () => {
     expect(third).toMatchObject({ delivery: { succeeded: 1 } })
     const [row] = await deliveryRows(f.db)
     expect(row).toMatchObject({ attempts: 2, status: "succeeded" })
+  })
+
+  test("a sweep-only close answers the tick contract as ran, layout unchanged", async () => {
+    // F2 at the cron boundary: a tick whose only work is the sweep closing
+    // a suspension a newer cycle sealed answers `outcome: "ran"` with the
+    // unchanged result layout (every field, counts only), and the control
+    // tick after it answers the same layout as `idle`.
+    const f = await fixture()
+    await link(f.db, f.member.actor)
+    await setTelegramNotificationPreference(f.db, f.member.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: T0,
+    })
+    const created = await createProject(f.db, {
+      actor: f.owner.actor,
+      leadUserId: f.member.userId,
+      name: "Rota do tick",
+      now: new Date(T0.getTime() - 8 * 86_400_000),
+    })
+    await postProjectUpdate(f.db, {
+      actor: f.owner.actor,
+      body: "Ciclo aberto.",
+      health: "on_track",
+      now: new Date(T0.getTime() - 8 * 86_400_000),
+      projectId: created.id,
+    })
+    await emitOverdueUpdateReminders(f.db, { now: T0 })
+    await archiveProject(f.db, {
+      actor: f.owner.actor,
+      now: T0,
+      projectId: created.id,
+    })
+    f.api.enqueueGetUpdates([])
+    const parked = await tick(f.db, f.api, T0)
+    expect(parked).toMatchObject({ delivery: { outcome: "ran", suspended: 1 } })
+
+    // The cycle is replaced while suspended: the next sweep pass closes
+    // the row and nothing is due — sweep work, so `ran` in the full shape.
+    await postProjectUpdate(f.db, {
+      actor: f.owner.actor,
+      body: "Ciclo novo.",
+      health: "on_track",
+      now: TICK_15S,
+      projectId: created.id,
+    })
+    f.api.enqueueGetUpdates([])
+    const swept = await tick(f.db, f.api, TICK_15S)
+    expect(swept).toEqual({
+      delivery: {
+        claimed: 0,
+        deferred: 0,
+        discarded: 1,
+        failed: 0,
+        outcome: "ran",
+        retried: 0,
+        suspended: 0,
+        succeeded: 0,
+      },
+      poll: { confirmed: 0, failure: null, processed: 0, status: "empty" },
+      status: "ran",
+    })
+    expect(
+      f.api.calls.filter((call) => call.method === "sendMessage"),
+    ).toHaveLength(0)
+
+    f.api.enqueueGetUpdates([])
+    const quiet = await tick(f.db, f.api, new Date(T0.getTime() + 30_000))
+    expect(quiet).toEqual({
+      delivery: {
+        claimed: 0,
+        deferred: 0,
+        discarded: 0,
+        failed: 0,
+        outcome: "idle",
+        retried: 0,
+        suspended: 0,
+        succeeded: 0,
+      },
+      poll: { confirmed: 0, failure: null, processed: 0, status: "empty" },
+      status: "ran",
+    })
   })
 
   test("an opt-out revokes the queued delivery before it is sent", async () => {

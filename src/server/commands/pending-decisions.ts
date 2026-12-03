@@ -10,6 +10,8 @@ import {
   type SQLWrapper,
   sql,
 } from "drizzle-orm"
+import { alias } from "drizzle-orm/sqlite-core"
+import { notificationPreferenceOn } from "@/lib/notification-fields"
 import {
   closedProjectStatuses,
   isProjectUpdateHealth,
@@ -27,12 +29,20 @@ import {
   issue,
   project,
   team,
+  telegramConnection,
+  telegramDelivery,
   user,
+  userPreference,
+  workspaceMembership,
 } from "@/server/db/schema"
 import { insertWhen, runAtomic } from "@/server/db/transaction"
 import { ValidationError } from "@/server/errors"
 import type { WorkspaceActor } from "./actor"
-import { directedNotificationFanOut, fanOutEvent } from "./notification"
+import {
+  directedNotificationFanOut,
+  fanOutEvent,
+  preferenceKeyCaseSql,
+} from "./notification"
 import type { AppDatabase } from "./types"
 
 const dayMs = 86_400_000
@@ -415,6 +425,57 @@ export interface OverdueCycleCandidate {
   workspaceId: string
 }
 
+/** The already-written announcement of one (cycle, recipient) occurrence. */
+const announcedEvent = alias(activityEvent, "announced_event")
+const requeueLink = alias(telegramConnection, "requeue_link")
+const requeueMember = alias(workspaceMembership, "requeue_member")
+const requeueRow = alias(telegramDelivery, "requeue_row")
+
+/** The event that already announced this project's current cycle to its lead. */
+const announcedOccurrenceMatch = and(
+  eq(announcedEvent.workspaceId, project.workspaceId),
+  eq(announcedEvent.targetId, project.id),
+  eq(announcedEvent.type, updateOverdueActivityType),
+  sql`json_extract(${announcedEvent.payload}, '$.cycleKey') = cast(${project.lastUpdateAt} as text)`,
+  sql`json_extract(${announcedEvent.payload}, '$.recipientUserId') = ${project.leadUserId}`,
+)
+const announcedOccurrence = sql`exists (
+  select 1 from ${activityEvent} as ${announcedEvent}
+  where ${announcedOccurrenceMatch})`
+
+/**
+ * A queued reminder of an announced occurrence whose Telegram admission is
+ * still owed (F1): the event stands for this exact (cycle, recipient) pair,
+ * the recipient is still a member with a live link and the category switch
+ * on, and that link carries no queue row for the event — the per-link
+ * admission quota refused the fan-out in the batch that wrote the event.
+ * The next pass re-offers the admission against the same event; the row
+ * (whatever the worker later makes of it) settles the debt, so the alert
+ * is durable, returns when a slot opens, and never duplicates the event or
+ * the queue row.
+ */
+const pendingTelegramAdmission = sql`exists (
+  select 1 from ${activityEvent} as ${announcedEvent}
+  join ${telegramConnection} as ${requeueLink} on ${requeueLink.userId} = json_extract(${announcedEvent.payload}, '$.recipientUserId')
+    and ${requeueLink.workspaceId} = ${announcedEvent.workspaceId}
+    and ${requeueLink.chatIdCipher} is not null
+    and ${requeueLink.authVersion} is not null
+  join ${workspaceMembership} as ${requeueMember} on ${requeueMember.userId} = ${requeueLink.userId}
+    and ${requeueMember.workspaceId} = ${requeueLink.workspaceId}
+  where ${announcedOccurrenceMatch}
+    and not exists (
+      select 1 from ${telegramDelivery} as ${requeueRow}
+      where ${requeueRow.connectionId} = ${requeueLink.id}
+        and ${requeueRow.eventId} = ${announcedEvent.id}
+    )
+    and exists (
+      select 1 from ${userPreference}
+      where ${userPreference.userId} = ${requeueLink.userId}
+        and ${userPreference.workspaceId} = ${requeueLink.workspaceId}
+        and ${userPreference.value} = ${notificationPreferenceOn}
+        and ${userPreference.key} = ${preferenceKeyCaseSql(announcedEvent.type, "telegram")}
+    ))`
+
 /**
  * One bounded cron cycle (CIN-133): projects waiting past the cadence get
  * one `project.update_overdue` event and its inbox row for the lead. The
@@ -429,7 +490,11 @@ export interface OverdueCycleCandidate {
  * told writes nothing. Posting an update moves `lastUpdateAt`, which retires
  * the queue row and opens a future cycle the next cron can announce. The
  * event is written by the scheduler (`ai_agent`, no user), so the
- * actor-exclusion never cuts the lead.
+ * actor-exclusion never cuts the lead. An announced occurrence whose
+ * Telegram row the per-link cap refused stays a candidate for the queue
+ * re-admission alone (F1): a later pass re-runs the Telegram fan-out for
+ * the same event — no second event, no second notice — until the row lands
+ * or the recipient's eligibility ends.
  */
 export async function emitOverdueUpdateReminders(
   db: AppDatabase,
@@ -449,6 +514,7 @@ export async function emitOverdueUpdateReminders(
       lastUpdateAt: project.lastUpdateAt,
       leadUserId: project.leadUserId,
       projectId: project.id,
+      requeue: sql<number>`(${pendingTelegramAdmission})`,
       workspaceId: project.workspaceId,
     })
     .from(project)
@@ -456,17 +522,13 @@ export async function emitOverdueUpdateReminders(
       and(
         overdueProjectCondition(dueBefore),
         // Cheap pre-filter of announced (cycle, recipient) occurrences: a
-        // lead who was already told about this cycle is not re-candidate.
-        // The per-write guard below stays authoritative (two crons racing
-        // never double-write the same occurrence).
-        sql`not exists (
-          select 1 from ${activityEvent} as done
-          where done.workspaceId = ${project.workspaceId}
-            and done.targetId = ${project.id}
-            and done.type = ${updateOverdueActivityType}
-            and json_extract(done.payload, '$.cycleKey') = cast(${project.lastUpdateAt} as text)
-            and json_extract(done.payload, '$.recipientUserId') = ${project.leadUserId}
-        )`,
+        // lead who was already told about this cycle is not re-candidate —
+        // unless the occurrence's Telegram admission is still owed (F1):
+        // the event was written but the per-link queue cap refused its
+        // row, and the pass must come back for it below, against the same
+        // event. The per-write guard below stays authoritative (two crons
+        // racing never double-write the same occurrence).
+        sql`(not ${announcedOccurrence} or ${pendingTelegramAdmission})`,
       ),
     )
     .orderBy(asc(project.lastUpdateAt))
@@ -478,6 +540,29 @@ export async function emitOverdueUpdateReminders(
     // types are nullable, so narrow them before using them as cycle identity.
     if (!candidate.lastUpdateAt || !candidate.leadUserId) continue
     const cycleKey = String(candidate.lastUpdateAt.getTime())
+    if (candidate.requeue > 0) {
+      // The event stands; only its queue row is owed (F1): re-run the
+      // Telegram fan-out for the occurrence's own event. No event insert,
+      // no inbox insert (the notice went with the first pass), no prune.
+      // The (link, event) exclusion and the admission quotas are the same
+      // ones the first pass met, so a re-offer never duplicates the alert
+      // and never overfills the backlog; a cycle that moved meanwhile
+      // still meets the resolver's refusal on claim.
+      const retry = directedNotificationFanOut(db, {
+        events: and(
+          eq(fanOutEvent.workspaceId, candidate.workspaceId),
+          eq(fanOutEvent.targetId, candidate.projectId),
+          eq(fanOutEvent.type, updateOverdueActivityType),
+          sql`json_extract(${fanOutEvent.payload}, '$.cycleKey') = ${cycleKey}`,
+          sql`json_extract(${fanOutEvent.payload}, '$.recipientUserId') = ${candidate.leadUserId}`,
+        ) as SQL,
+        now,
+        recipients: sql`select ${candidate.leadUserId}`,
+        workspaceId: candidate.workspaceId,
+      })
+      await runAtomic(db, [retry.telegram])
+      continue
+    }
     const eventId = generateId()
     const eventRow = {
       actorCredentialId: null,

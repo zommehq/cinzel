@@ -342,12 +342,15 @@ export async function resolveTelegramDelivery(
  * reactivation — the occurrence's own state, so a racing change only ever
  * costs one round-trip: a reactivated row that went bad again is closed or
  * re-suspended by the resolver on claim, and a duplicate sweep is a no-op
- * against `lastError`. Returns the number of rows closed.
+ * against `lastError`. The counts separate the two verdicts (F2): the
+ * caller reports a closed row as discarded work and needs the reactivation
+ * count too, because a row freed for a later tick is still real sweep work
+ * even when nothing goes out this batch.
  */
 export async function reactivateSuspendedTelegramDeliveries(
   db: AppDatabase,
   input: { limit: number },
-): Promise<number> {
+): Promise<{ closed: number; reactivated: number }> {
   const shouldClose = or(
     isNull(telegramConnection.id),
     isNull(workspaceMembership.userId),
@@ -400,8 +403,12 @@ export async function reactivateSuspendedTelegramDeliveries(
   const close = verdicts
     .filter((row) => row.verdict === "close")
     .map((row) => row.id)
+  let reactivated = 0
   if (reactivate.length > 0) {
-    await db
+    // `returning` counts only the rows whose mark actually cleared: the
+    // write-time re-check can lose a race, and a lost race is not sweep
+    // work (F2 feeds this count into the batch outcome).
+    const cleared = await db
       .update(telegramDelivery)
       .set({ lastError: null })
       .where(
@@ -422,8 +429,10 @@ export async function reactivateSuspendedTelegramDeliveries(
           )`,
         ),
       )
+      .returning({ id: telegramDelivery.id })
+    reactivated = cleared.length
   }
-  if (close.length === 0) return 0
+  if (close.length === 0) return { closed: 0, reactivated }
   const closed = await db
     .update(telegramDelivery)
     .set({ lastError: "link_ineligible", status: "failed" })
@@ -435,5 +444,5 @@ export async function reactivateSuspendedTelegramDeliveries(
       ),
     )
     .returning({ id: telegramDelivery.id })
-  return closed.length
+  return { closed: closed.length, reactivated }
 }

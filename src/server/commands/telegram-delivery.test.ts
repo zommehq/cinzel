@@ -789,6 +789,42 @@ describe("decision notice eligibility in the resolver (CIN-140)", () => {
     await refuses(db, deliveryId)
   })
 
+  test("a legacy event refuses when the live question at its instant is another author's", async () => {
+    const db = createMemoryDb()
+    const world = await seedWorld(db)
+    const carla = await seedMember(db, {
+      name: "Carla",
+      now,
+      role: "member",
+      workspaceId: world.owner.workspaceId,
+    })
+    const intakeId = await insertIntake(db, world)
+    // The mirror of the pairing control above, isolating the author clause
+    // in the selection: the event's author does have a question at the
+    // event's instant (so the one-per-author count is satisfied), but the
+    // intake's live latest question at that instant is Carla's — the
+    // author's own question lost the same-ms ordering tiebreak. Pairing an
+    // event to another author's live question would send Bruno Carla's
+    // notice, so the legacy arm must refuse: the selection is by the
+    // question's instant AND author, not by the instant alone with the
+    // author only counted.
+    await insertQuestion(db, world, intakeId, {
+      by: world.owner.userId,
+      id: "aaa-owner-question",
+    })
+    await insertQuestion(db, world, intakeId, {
+      by: carla.userId,
+      id: "zzz-carla-question",
+    })
+    const deliveryId = await queueEvent(db, world, {
+      payload: JSON.stringify({ from: "open", to: "needs_info" }),
+      targetId: intakeId,
+      targetType: "intake",
+      type: "intake.clarification_requested",
+    })
+    await refuses(db, deliveryId)
+  })
+
   test("a legacy event matching no question instant resolves to nothing", async () => {
     const db = createMemoryDb()
     const world = await seedWorld(db)

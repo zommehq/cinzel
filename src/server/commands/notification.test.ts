@@ -71,6 +71,7 @@ import {
   confirmTelegramConnection,
   startTelegramConnection,
 } from "./telegram-connection"
+import { telegramDecisionSuspended } from "./telegram-delivery"
 import type { AppDatabase } from "./types"
 import { createWorkspaceWithOwner, requireActor } from "./workspace"
 
@@ -2060,6 +2061,108 @@ describe("Telegram fan-out (CIN-76)", () => {
     // Replaying the batch adds no row and takes no room under the cap.
     await runAtomic(db, [fanOut.telegram])
     expect(await queued(db, bruno.userId)).toHaveLength(telegramPendingCap)
+  })
+
+  test("parked suspensions hold only their own quota, and a freed slot lets the owed alert in", async () => {
+    // F1 boundary: the link's actionable quota is measured over rows the
+    // worker can act on; rows parked under `decision_suspended` wait for
+    // the sweep, not the consumer, and may only fill their own quota. At
+    // the cap/cap−1 frontier a fresh alert still finds exactly the room the
+    // actionable quota guarantees, and when a parked row leaves the queue
+    // the owed alert gets in through the same fan-out — never a duplicate.
+    const db = createMemoryDb()
+    const { bruno, owner } = await seed(db)
+    const connectionId = await link(db, bruno.actor, "6123456789")
+    await setTelegramNotificationPreference(db, bruno.actor, {
+      enabled: true,
+      event: "commented",
+      now,
+    })
+    const issue = await createIssue(db, {
+      actor: bruno.actor,
+      now,
+      teamId: owner.teamId,
+      title: "Parked wall",
+    })
+    const [linkRow] = await db
+      .select({ authVersion: telegramConnection.authVersion })
+      .from(telegramConnection)
+      .where(eq(telegramConnection.id, connectionId))
+    const parked = Array.from(
+      { length: telegramPendingCap - 1 },
+      (_, index) => `parked-${index}`,
+    )
+    await db.insert(activityEvent).values(
+      parked.map((id) => ({
+        createdAt: now,
+        id,
+        issueId: issue.id,
+        payload: "{}",
+        targetId: issue.id,
+        targetType: "issue",
+        type: "issue.commented",
+        workspaceId: owner.workspaceId,
+      })),
+    )
+    await db.insert(telegramDelivery).values(
+      parked.map((eventId) => ({
+        authVersion: linkRow?.authVersion ?? "",
+        connectionId,
+        createdAt: now,
+        eventId,
+        id: generateId(),
+        lastError: telegramDecisionSuspended,
+        nextAttemptAt: now,
+        userId: bruno.userId,
+        workspaceId: owner.workspaceId,
+      })),
+    )
+
+    // Parked at cap−1 and nothing actionable: exactly one of the two fresh
+    // events fits (one parked slot of headroom), the other waits.
+    await db.insert(activityEvent).values(
+      ["owed-a", "owed-b"].map((id) => ({
+        createdAt: now,
+        id,
+        issueId: issue.id,
+        payload: "{}",
+        targetId: issue.id,
+        targetType: "issue",
+        type: "issue.commented",
+        workspaceId: owner.workspaceId,
+      })),
+    )
+    const fanOut = notificationFanOut(db, {
+      actor: { userId: owner.userId, workspaceId: owner.workspaceId },
+      events: inArray(fanOutEvent.id, ["owed-a", "owed-b"]),
+      now,
+    })
+    await runAtomic(db, [fanOut.telegram])
+    let rows = await queued(db, bruno.userId)
+    expect(rows.filter((row) => row.eventId === "owed-a")).toHaveLength(1)
+    expect(rows.filter((row) => row.eventId === "owed-b")).toHaveLength(0)
+
+    // The sweep closes one parked row (the sealed-cycle verdict): the space
+    // it frees is actionable room, and the owed alert comes in through the
+    // same fan-out without duplicating the admitted one.
+    await db
+      .update(telegramDelivery)
+      .set({ lastError: "link_ineligible", status: "failed" })
+      .where(eq(telegramDelivery.eventId, "parked-0"))
+    await runAtomic(db, [fanOut.telegram])
+    rows = await queued(db, bruno.userId)
+    expect(rows.filter((row) => row.eventId === "owed-a")).toHaveLength(1)
+    expect(rows.filter((row) => row.eventId === "owed-b")).toHaveLength(1)
+    // No replay duplicated anything: two fresh events, two rows, the rest
+    // still parked (one closed).
+    expect(rows.filter((row) => row.eventId.startsWith("owed-"))).toHaveLength(
+      2,
+    )
+    const stillParked = await db
+      .select({ id: telegramDelivery.id })
+      .from(telegramDelivery)
+      .where(eq(telegramDelivery.lastError, telegramDecisionSuspended))
+    expect(stillParked).toHaveLength(telegramPendingCap - 2)
   })
 
   test("a lost claim queues nothing", async () => {

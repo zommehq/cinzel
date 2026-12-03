@@ -9,6 +9,8 @@ import {
   notification,
   project,
   team,
+  telegramConnection,
+  telegramDelivery,
   workspaceMembership,
 } from "@/server/db/schema"
 import { createMemoryDb, seedMember, seedOwner } from "@/server/test/memory-db"
@@ -21,8 +23,15 @@ import {
   requestIntakeClarification,
   respondToIntakeClarification,
 } from "./intake"
-import { deleteNotifications, markNotificationsRead } from "./notification"
-import { setNotificationPreference } from "./notification-preference"
+import {
+  deleteNotifications,
+  markNotificationsRead,
+  telegramPendingCap,
+} from "./notification"
+import {
+  setNotificationPreference,
+  setTelegramNotificationPreference,
+} from "./notification-preference"
 import {
   emitOverdueUpdateReminders,
   listPendingDecisions,
@@ -35,11 +44,17 @@ import {
   moveTeamToWorkspace,
   previewTeamWorkspaceMove,
 } from "./team-workspace-move"
+import {
+  confirmTelegramConnection,
+  startTelegramConnection,
+} from "./telegram-connection"
+import { telegramDecisionSuspended } from "./telegram-delivery"
 
 // A frozen clock: every cadence assertion compares against this instant.
 const NOW = new Date("2026-10-15T12:00:00.000Z")
 const DAY = 86_400_000
 const ago = (days: number) => new Date(NOW.getTime() - days * DAY)
+const authSecret = "test-server-secret-0123456789abcdef-32"
 
 /** One draft waiting on the run's requester, through the real commands. */
 async function seedPendingDraft(
@@ -684,6 +699,104 @@ describe("emitOverdueUpdateReminders", () => {
       now: NOW,
     })
     expect(capped.examined).toBeLessThanOrEqual(pendingDecisionsBatchMax)
+  })
+
+  test("an occurrence refused by the queue cap keeps one event and gets its row when a slot opens", async () => {
+    // F1 durable admission: with the link's parked quota full, the pass
+    // writes the event (and the inbox row) but no queue row; the next
+    // pass re-offers the Telegram admission against the SAME event — no
+    // second event, no second notice, one row, no duplicate — and once the
+    // row exists the occurrence stops being a candidate.
+    const db = createMemoryDb()
+    const owner = await seedOwner(db)
+    await seedOverdueProject(db, owner, "Refused once", owner.userId, ago(9))
+    const { code } = await startTelegramConnection(db, owner.actor, {
+      now: NOW,
+    })
+    const confirmed = await confirmTelegramConnection(db, {
+      authSecret,
+      chatId: "6123456789",
+      code,
+      now: NOW,
+    })
+    await setTelegramNotificationPreference(db, owner.actor, {
+      enabled: true,
+      event: "project_update_overdue",
+      now: NOW,
+    })
+    const [linkRow] = await db
+      .select({ authVersion: telegramConnection.authVersion })
+      .from(telegramConnection)
+      .where(eq(telegramConnection.id, confirmed.connectionId))
+    // A parked wall fills the link's parked quota exactly.
+    const wall = Array.from(
+      { length: telegramPendingCap },
+      (_, index) => `requeue-wall-${index}`,
+    )
+    await db.insert(activityEvent).values(
+      wall.map((id) => ({
+        createdAt: ago(1),
+        id,
+        issueId: null,
+        payload: "{}",
+        targetId: owner.workspaceId,
+        targetType: "workspace",
+        type: "issue.commented",
+        workspaceId: owner.workspaceId,
+      })),
+    )
+    await db.insert(telegramDelivery).values(
+      wall.map((eventId) => ({
+        authVersion: linkRow?.authVersion ?? "",
+        connectionId: confirmed.connectionId,
+        createdAt: ago(1),
+        eventId,
+        id: generateId(),
+        lastError: telegramDecisionSuspended,
+        nextAttemptAt: NOW,
+        userId: owner.userId,
+        workspaceId: owner.workspaceId,
+      })),
+    )
+
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 1,
+      examined: 1,
+    })
+    const events = await eventsOfType(db, "project.update_overdue")
+    expect(events).toHaveLength(1)
+    const overdueEventId = events[0]?.id as string
+    const queuedRows = async () =>
+      (
+        await db
+          .select({ id: telegramDelivery.id })
+          .from(telegramDelivery)
+          .where(eq(telegramDelivery.eventId, overdueEventId))
+      ).length
+    expect(await queuedRows()).toBe(0)
+
+    // The sweep closes one parked row: the pass re-offers the admission
+    // and the row lands on the same event.
+    await db
+      .update(telegramDelivery)
+      .set({ lastError: "link_ineligible", status: "failed" })
+      .where(eq(telegramDelivery.eventId, "requeue-wall-0"))
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 1,
+    })
+    expect(await queuedRows()).toBe(1)
+    expect(await eventsOfType(db, "project.update_overdue")).toHaveLength(1)
+    expect(
+      await noticesFor(db, owner.userId, "project.update_overdue"),
+    ).toHaveLength(1)
+
+    // A third pass finds the debt paid: not a candidate, still one row.
+    expect(await emitOverdueUpdateReminders(db, { now: NOW })).toEqual({
+      emitted: 0,
+      examined: 0,
+    })
+    expect(await queuedRows()).toBe(1)
   })
 })
 
