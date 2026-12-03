@@ -500,6 +500,62 @@ describe("linkGithubPr", () => {
     expect(await eventTypes(db, created.id)).toEqual([GITHUB_PR_LINKED_EVENT])
   })
 
+  test("reconfirming after a repository rename starts a fresh occurrence", async () => {
+    const { created, db, owner } = await seed()
+    const { verify } = stubs()
+    const renamedUrl = "https://github.com/zomme/cinzel-renamed/pull/42"
+    const access = { actor: owner.actor, issueId: created.id }
+    const first = await linkGithubPr(db, {
+      ...access,
+      now: NOW,
+      readGrant: stubs().readGrant,
+      url: URL_A,
+      verify,
+    })
+    await db
+      .update(issueGithubPr)
+      .set({
+        checkState: "succeeded",
+        headSha: "a".repeat(40),
+        lastReadAt: NOW,
+        prState: "open",
+      })
+      .where(eq(issueGithubPr.id, first.id))
+
+    const readGrant: GithubPrGrantReader = async ({ repo }) =>
+      repo === "cinzel-renamed" ? GRANT : null
+    const read = { ...access, now: LATER, readGrant }
+    await expect(loadGithubPrLink(db, read)).resolves.toEqual({
+      availability: "unavailable",
+      linkId: first.id,
+    })
+
+    const confirmed = await linkGithubPr(db, {
+      ...read,
+      url: renamedUrl,
+      verify,
+    })
+    expect(confirmed.id).not.toBe(first.id)
+    expect(confirmed).toMatchObject({
+      canonicalUrl: renamedUrl,
+      checkState: null,
+      headSha: null,
+      lastReadAt: null,
+      nextReadAt: LATER,
+      prNumber: 42,
+      prState: null,
+      quality: "awaiting",
+    })
+    await expect(loadGithubPrLink(db, read)).resolves.toEqual(confirmed)
+    expect(await linkRows(db)).toMatchObject([
+      { id: confirmed.id, prUrl: renamedUrl },
+    ])
+    expect(await eventTypes(db, created.id)).toEqual([
+      GITHUB_PR_LINKED_EVENT,
+      GITHUB_PR_LINKED_EVENT,
+    ])
+  })
+
   test("confirming an unavailable PR creates a fresh occurrence without returning the old CI", async () => {
     const { created, db, owner } = await seed()
     const args = {

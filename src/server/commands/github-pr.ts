@@ -254,7 +254,8 @@ function reusableLink(
     row.failStreak < GITHUB_PR_FAIL_LIMIT &&
     row.installationId === grant.installationId &&
     row.repositoryId === grant.repositoryId &&
-    row.prNumber === ref.number
+    row.prNumber === ref.number &&
+    row.prUrl === ref.url
   )
 }
 
@@ -423,6 +424,7 @@ export async function linkGithubPr(
                 eq(issueGithubPr.installationId, grant.installationId),
                 eq(issueGithubPr.repositoryId, grant.repositoryId),
                 eq(issueGithubPr.prNumber, ref.number),
+                eq(issueGithubPr.prUrl, ref.url),
                 eq(issueGithubPr.availability, "available"),
                 lt(issueGithubPr.failStreak, GITHUB_PR_FAIL_LIMIT),
               ) as SQL,
