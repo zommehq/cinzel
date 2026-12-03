@@ -57,11 +57,9 @@ export const githubRepoNameMax = 100
 /** The canonical URL of an accepted ref never exceeds this length. */
 export const githubPrCanonicalUrlMax = 256
 
-// Owner/repo segment: alphanumerics and internal hyphens, up to 100 chars.
-// Anything else (dots, underscores, percent escapes, unicode) is rejected
-// rather than normalized: a name GitHub would resolve differently than the
-// persisted path is an ambiguous shape.
-const NAME = /^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$/
+// GitHub allows dots and underscores in repository names, but not in owners.
+const OWNER_NAME = /^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$/
+const REPOSITORY_NAME = /^[a-z0-9._-]{1,100}$/
 // A PR route with exactly the four segments and an optional single trailing
 // slash. Anything deeper (`/files`, `/commits`, double slashes) is a
 // different route. Dot segments are already resolved by `new URL`.
@@ -99,7 +97,7 @@ export function parseGithubPrUrl(input: string): GithubPrRef | null {
   const owner = route[1].toLowerCase()
   const repo = route[2].toLowerCase()
   const rawNumber = route[3]
-  if (!NAME.test(owner) || !NAME.test(repo)) return null
+  if (!OWNER_NAME.test(owner) || !REPOSITORY_NAME.test(repo)) return null
   if (!NUMBER.test(rawNumber)) return null
   const number = Number(rawNumber)
   if (!Number.isSafeInteger(number) || number < 1) return null

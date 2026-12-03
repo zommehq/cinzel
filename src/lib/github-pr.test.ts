@@ -36,6 +36,11 @@ describe("parseGithubPrUrl", () => {
     ],
     // Internal hyphens are part of GitHub's own name rule.
     ["https://github.com/my-org/my-repo/pull/7", ref(7, "my-org", "my-repo")],
+    [
+      "https://github.com/my-org/Schema.Tools_v2/pull/9",
+      ref(9, "my-org", "schema.tools_v2"),
+    ],
+    ["https://github.com/a/.github/pull/1", ref(1, "a", ".github")],
     // Dot segments resolve before the route match; the result is unambiguous.
     ["https://github.com/x/y/../z/pull/3", ref(3, "x", "z")],
   ])("accepts %s", (input, expected) => {
@@ -70,8 +75,7 @@ describe("parseGithubPrUrl", () => {
     "https://github.com/a/b/c/pull/1",
     "https://github.com//b/pull/1",
     "https://github.com/a//pull/1",
-    // Names outside GitHub's character rules (dots, underscores, escapes,
-    // unicode, hyphen edges).
+    // Owner names have stricter rules than repository names.
     "https://github.com/a.b/c/pull/1",
     "https://github.com/a_b/c/pull/1",
     "https://github.com/a%2Fb/c/pull/1",
@@ -79,6 +83,10 @@ describe("parseGithubPrUrl", () => {
     "https://github.com/-a/b/pull/1",
     "https://github.com/a-/b/pull/1",
     `https://github.com/${"a".repeat(101)}/b/pull/1`,
+    // Repository names cannot escape their URL segment.
+    "https://github.com/a/%2Fb/pull/1",
+    "https://github.com/a/../pull/1",
+    `https://github.com/a/${"r".repeat(101)}/pull/1`,
     // Numbers: zero, sign, padding, fractions, overflow, garbage.
     "https://github.com/a/b/pull/0",
     "https://github.com/a/b/pull/-1",
